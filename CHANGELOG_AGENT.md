@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-11-29 — el domingo el gráfico vuelve a mostrar el viernes
+
+- Causa: el GET de M5 pedía solo `CLOSED_BARS` (150 × 5 min = 12,5 h) hasta el momento de la lectura. El domingo esa ventana cae entera en el hueco del fin de semana, Exness responde 0 velas y la caché se publica vacía (`candles=0`, `stale=True`). El panel pinta «sin datos».
+- El pedido de M5 ahora cubre `MAX_CANDLE_BARS` (900 velas, 75 h) y la caché sigue guardando solo las 150 más recientes. M15 y H1, que se arman con esas M5, vuelven con ellas. M1 pide como mucho 900 minutos.
+- Sin cambio de env, estrategia, frenos, secretos ni operaciones.
+
+
 ## 2026-11-29 — el gráfico en vivo añade GBPUSD y la temporalidad
 
 - Los pares salen de `LONDON_SYMBOL` y `FIX_SYMBOLS`: USDJPY, GBPUSD, EURUSD. No hay una segunda lista fija en la gráfica.

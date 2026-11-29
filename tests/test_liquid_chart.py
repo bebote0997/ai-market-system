@@ -13,7 +13,7 @@ from pathlib import Path
 
 from execution.chart_cache import (CLOSED_BARS, ChartCache, aggregate_m5, chart_cache_enabled,
                                    chart_symbols, position_from_desk)
-from execution.exness_m5 import BAR, floor_m5_utc
+from execution.exness_m5 import BAR, MAX_CANDLE_BARS, floor_m5_utc
 from execution.exness_stream import QuoteBook
 from ui.auth import issue_remember_token
 from ui.liquid.chart_feed import ChartFeedMiddleware, answer
@@ -138,7 +138,7 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(query["price_type"], ["bid"])
         self.assertEqual(query["instrument"], ["USDJPY"])
         self.assertEqual(query["to"], [boundary.strftime("%Y-%m-%dT%H:%M:%SZ")])
-        self.assertEqual(query["from"], [(boundary - BAR * CLOSED_BARS).strftime("%Y-%m-%dT%H:%M:%SZ")])
+        self.assertEqual(query["from"], [(boundary - BAR * MAX_CANDLE_BARS).strftime("%Y-%m-%dT%H:%M:%SZ")])
 
     def test_a_dropped_feed_freezes_last_update_and_marks_stale(self):
         book = _book()
@@ -198,6 +198,35 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(payload["symbols"]["USDJPY"]["last_update"])
         self.assertTrue(payload["symbols"]["USDJPY"]["stale"])
         self.assertIn("m1", payload["symbols"]["GBPUSD"])
+
+    def test_sunday_afternoon_still_reads_friday_m5(self):
+        """12.5 h ending Sunday 14:30 ET is only the weekend gap. 75 h still reaches Friday."""
+        from urllib.parse import parse_qs
+        from zoneinfo import ZoneInfo
+        from execution.exness_stream import QuoteBook
+        at = datetime(2026, 11, 29, 14, 30, tzinfo=ZoneInfo("America/New_York"))
+        end = floor_m5_utc(at)
+        friday = datetime(2026, 11, 27, 21, 55, tzinfo=timezone.utc)
+        price = Decimal("150.100")
+        client = _Client({"candles": [{
+            "time": friday.isoformat(), "open": format(price, "f"),
+            "high": format(price + Decimal("0.020"), "f"),
+            "low": format(price - Decimal("0.010"), "f"), "close": format(price, "f"),
+        }]})
+        cache = ChartCache(interval=0)
+        cache.refresh(at, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
+        self.assertEqual(len(client.paths), 1)
+        query = parse_qs(client.paths[0].split("?", 1)[1])
+        self.assertEqual(query["timeframe"], ["M5"])
+        start = datetime.strptime(query["from"][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        stop = datetime.strptime(query["to"][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        self.assertGreaterEqual(stop - start, timedelta(hours=75))
+        self.assertEqual(start, end - BAR * MAX_CANDLE_BARS)
+        self.assertLessEqual(start, friday)
+        view = cache.view("USDJPY", "M5")
+        self.assertGreater(len(view["candles"]), 0)
+        self.assertEqual(view["candles"][-1]["time"], friday.isoformat())
+        self.assertTrue(view["stale"])
 
     def test_unset_flag_is_on_and_zero_does_not_call_the_broker(self):
         self.assertTrue(chart_cache_enabled({}))
