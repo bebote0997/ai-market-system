@@ -777,7 +777,7 @@ class OperationalRuntime:
         return fresh
 
     def refresh_chart_cache(self, at):
-        """Publish the read-only M5 cache. The poll already runs every few seconds; the cache itself waits 30 s.
+        """Publish the read-only chart cache. The poll already runs every few seconds; the cache itself waits 30 s.
 
         A missing session, or ``AI_FLOOR_CHART_CACHE=0``, does nothing. Orders, size and windows stay as they are.
         """

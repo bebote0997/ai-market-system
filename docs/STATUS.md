@@ -1,6 +1,8 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-11-28 (rama `fix/liquid-chart-g3-asset-cache`, sobre `93d5526`). Los scripts de la gráfica se piden con un hash de contenido para que una caché de 24 h no deje el JS viejo. Sin cambio de env, estrategia, frenos ni secretos._
+_Última actualización: 2026-11-29 (rama `cursor/liquid-chart-gbpusd-tf-70f5`, sobre `2db3a06`). El gráfico en vivo añade GBPUSD. La lista sale de `LONDON_SYMBOL` y `FIX_SYMBOLS` (USDJPY, GBPUSD, EURUSD), no de una lista aparte. Hay selector M1 / M5 / M15 / H1, con M5 por defecto. M15 y H1 se arman con las velas M5. M1 es un pedido propio, solo del par que está en pantalla. En Londres [02:00, 05:00) ET y en los primeros 5 min del fix de las 16:00 no se pide vela. Sigue un GET como mucho cada 30 s, y no entra si la ventana de 2/s ya está llena. El JS sigue con hash. Sin cambio de env, estrategia, frenos ni secretos._
+
+_Anterior: 2026-11-28 (rama `fix/liquid-chart-g3-asset-cache`, sobre `93d5526`). Los scripts de la gráfica se piden con un hash de contenido para que una caché de 24 h no deje el JS viejo. Sin cambio de env, estrategia, frenos ni secretos._
 
 _Anterior: 2026-11-28 (rama `fix/liquid-chart-g3`, sobre `ab5f1b3`). Fase G3 de la gráfica: rótulo según mercado cerrado o socket caído, eje y lecturas en ET, y en 414 px la barra inferior no cubre el TP. Sin cambio de env, estrategia, frenos ni secretos._
 

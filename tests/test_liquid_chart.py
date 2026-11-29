@@ -11,7 +11,8 @@ import time
 import unittest
 from pathlib import Path
 
-from execution.chart_cache import CLOSED_BARS, SYMBOLS, ChartCache, chart_cache_enabled, position_from_desk
+from execution.chart_cache import (CLOSED_BARS, ChartCache, aggregate_m5, chart_cache_enabled,
+                                   chart_symbols, position_from_desk)
 from execution.exness_m5 import BAR, floor_m5_utc
 from execution.exness_stream import QuoteBook
 from ui.auth import issue_remember_token
@@ -176,19 +177,27 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(view["stale"])
         self.assertIsNone(view["bid"])
         self.assertIsNone(view["position"])
-        # A second due refresh walks the other symbol; the first series stays in the published flag.
+        # The next due refreshes walk the combo pairs. The first series stays in the flag.
         later = NOW + timedelta(seconds=30)
         cache.refresh(later, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
+        pound = cache.view("GBPUSD")
+        self.assertGreaterEqual(len(pound["candles"]), 2)
+        self.assertEqual(pound["last_update"], later.isoformat())
+        self.assertTrue(pound["stale"])
+        third = later + timedelta(seconds=30)
+        cache.refresh(third, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
         euro = cache.view("EURUSD")
         self.assertGreaterEqual(len(euro["candles"]), 2)
-        self.assertEqual(euro["last_update"], later.isoformat())
+        self.assertEqual(euro["last_update"], third.isoformat())
         self.assertTrue(euro["stale"])
         published = {}
         cache.publish(type("S", (), {"set_flag": lambda self, key, value: published.update({key: value})})())
         payload = json.loads(published["chart_feed"])
+        self.assertEqual(tuple(payload["symbols"]), chart_symbols())
         self.assertTrue(payload["symbols"]["USDJPY"]["candles"])
         self.assertTrue(payload["symbols"]["USDJPY"]["last_update"])
         self.assertTrue(payload["symbols"]["USDJPY"]["stale"])
+        self.assertIn("m1", payload["symbols"]["GBPUSD"])
 
     def test_unset_flag_is_on_and_zero_does_not_call_the_broker(self):
         self.assertTrue(chart_cache_enabled({}))
@@ -269,12 +278,17 @@ class EndpointTests(unittest.TestCase):
         for secret in (ACCOUNT, HOST, KEY, PASSWORD, TICKET, "1.00000", "9.00000", "https://", "position_id"):
             self.assertNotIn(secret, text, secret)
         payload = json.loads(text)
-        self.assertEqual(set(payload), {"symbol", "candles", "bid", "ask", "position", "last_update", "stale"})
+        self.assertEqual(set(payload), {"symbol", "timeframe", "candles", "bid", "ask", "position", "last_update", "stale"})
+        self.assertEqual(payload["timeframe"], "M5")
         self.assertEqual(set(payload["position"]), {"entry", "stop", "target", "side", "floating"})
 
     def test_unknown_symbol_is_404_and_the_published_flag_is_what_the_browser_reads(self):
-        status, _body = self._get("GBPUSD")
+        status, _body = self._get("XAUUSD")
         self.assertEqual(status, 404)
+        status, payload = self._get("GBPUSD")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["symbol"], "GBPUSD")
+        self.assertEqual(payload["timeframe"], "M5")
         from execution.exness_brakes import SqliteFlags
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "exness_state.db")
@@ -338,7 +352,14 @@ class OrderPathTests(unittest.TestCase):
             self.assertNotIn(banned, text, banned)
         poll = inspect.getsource(OperationalRuntime.process_operator_requests)
         self.assertLess(poll.index("self.pace_exness(at)"), poll.index("self.refresh_chart_cache(at)"))
-        self.assertEqual(SYMBOLS, ("USDJPY", "EURUSD"))
+        from execution.session_combo import FIX_SYMBOLS, LONDON_SYMBOL
+        from unittest.mock import patch
+        self.assertEqual(chart_symbols(), (LONDON_SYMBOL, *FIX_SYMBOLS))
+        self.assertEqual(chart_symbols(), ("USDJPY", "GBPUSD", "EURUSD"))
+        with patch("execution.session_combo.LONDON_SYMBOL", "ZZZUSD"), \
+                patch("execution.session_combo.FIX_SYMBOLS", ("AAAUSD", "BBBUSD")):
+            self.assertEqual(chart_symbols(), ("ZZZUSD", "AAAUSD", "BBBUSD"))
+            self.assertNotIn("USDJPY", chart_symbols())
 
 
 
@@ -381,6 +402,11 @@ class PositionsChartTests(unittest.TestCase):
         self.assertIn(f'src="{asset_src("lightweight-charts.js")}"', html)
         self.assertIn(f'src="{asset_src("chart.js")}"', html)
         self.assertIn('data-chart-symbol="EURUSD"', html)
+        self.assertIn('data-chart-symbol="GBPUSD"', html)
+        self.assertIn('data-timeframe="M5"', html)
+        self.assertIn('data-chart-tf="M5" aria-current="page"', html)
+        for frame in ("M1", "M5", "M15", "H1"):
+            self.assertIn(f'data-chart-tf="{frame}"', html)
         self.assertNotIn("data-panel=\"Gráfica\"", html)
         self.assertEqual(html.count("<section data-panel="), 5)
         for banned in ("close_market", "operate", "cantidad", "quantity", "type=\"number\"", "method=\"post\""):
@@ -405,6 +431,9 @@ class PositionsChartTests(unittest.TestCase):
         source = (ROOT / "ui" / "static" / "liquid" / "chart.js").read_text(encoding="utf-8")
         self.assertIn("5000", source)
         self.assertIn("/chart/", source)
+        self.assertIn("?timeframe=", source)
+        self.assertIn("data-chart-tf", source)
+        self.assertNotIn('next !== "USDJPY"', source)
         self.assertIn("credentials: \"same-origin\"", source)
         self.assertIn("createPriceLine", source)
         self.assertIn("axisPressedMouseMove: false", source)
@@ -540,6 +569,230 @@ class AssetTests(unittest.TestCase):
         self.assertGreaterEqual(SECTIONS.count("Posiciones"), 1)
 
 
+
+
+class TimeframeTests(unittest.TestCase):
+    """M15 and H1 are folded from M5. M1 is one extra GET, and only for the pair on screen."""
+
+    def test_higher_timeframes_keep_real_ohlc_and_drop_a_gap(self):
+        start = datetime(2026, 11, 25, 11, 0, tzinfo=timezone.utc)
+        rows = []
+        for index in range(12):
+            opened = start + BAR * index
+            price = Decimal("1.20000") + (Decimal(index) / Decimal("10000"))
+            rows.append({"time": opened.isoformat(), "open": format(price, "f"),
+                         "high": format(price + Decimal("0.00030"), "f"),
+                         "low": format(price - Decimal("0.00020"), "f"),
+                         "close": format(price + Decimal("0.00010"), "f")})
+        m15 = aggregate_m5(rows, "M15")
+        self.assertEqual(len(m15), 4)
+        self.assertEqual(m15[0]["time"], start.isoformat())
+        self.assertEqual(m15[0]["open"], rows[0]["open"])
+        self.assertEqual(m15[0]["close"], rows[2]["close"])
+        self.assertEqual(m15[0]["high"], rows[2]["high"])
+        self.assertEqual(m15[0]["low"], rows[0]["low"])
+        hour = aggregate_m5(rows, "H1")
+        self.assertEqual(len(hour), 1)
+        self.assertEqual(hour[0]["open"], rows[0]["open"])
+        self.assertEqual(hour[0]["close"], rows[-1]["close"])
+        partial = [row for row in rows if not row["time"].startswith("2026-11-25T11:20")]
+        broken = aggregate_m5(partial, "M15")
+        self.assertEqual([row["time"][11:16] for row in broken], ["11:00", "11:30", "11:45"])
+        tail = aggregate_m5(rows[:11], "M15")
+        self.assertEqual(len(tail), 4)
+        self.assertEqual(tail[-1]["close"], rows[10]["close"])
+
+    def test_the_endpoint_folds_m15_and_h1_without_another_get(self):
+        boundary = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+        client = _Client(_bars(12, boundary))
+        cache = ChartCache(interval=0)
+        from execution.exness_stream import QuoteBook
+        cache.refresh(boundary, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
+        self.assertEqual(len(client.paths), 1)
+        self.assertIn("timeframe=M5", client.paths[0])
+        headers = _headers(_token(boundary.timestamp()))
+        env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true"}
+        status, raw = answer("GET", "/chart/USDJPY.json?timeframe=M15", headers, env,
+                             now=boundary.timestamp(), cache=cache)
+        self.assertEqual(status, 200)
+        payload = json.loads(raw.decode("ascii"))
+        self.assertEqual(payload["timeframe"], "M15")
+        self.assertEqual(len(payload["candles"]), 4)
+        self.assertEqual(len(client.paths), 1)
+        _status, raw = answer("GET", "/chart/USDJPY.json", headers, env, now=boundary.timestamp(),
+                              cache=cache, query="timeframe=H1")
+        body = json.loads(raw.decode("ascii"))
+        self.assertEqual(body["timeframe"], "H1")
+        self.assertEqual(len(body["candles"]), 1)
+        _status, raw = answer("GET", "/chart/USDJPY.json", headers, env, now=boundary.timestamp(),
+                              cache=cache, query="timeframe=NOPE")
+        body = json.loads(raw.decode("ascii"))
+        self.assertEqual(body["timeframe"], "M5")
+        self.assertEqual(len(body["candles"]), 12)
+        from execution.exness_brakes import SqliteFlags
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "exness_state.db")
+            cache.publish(SqliteFlags(path))
+            stored = {**env, "AI_FLOOR_EXNESS_STATE_DB_PATH": path}
+            _status, raw = answer("GET", "/chart/USDJPY.json?timeframe=M15", headers, stored,
+                                  now=boundary.timestamp())
+            flagged = json.loads(raw.decode("ascii"))
+            self.assertEqual(flagged["timeframe"], "M15")
+            self.assertEqual(len(flagged["candles"]), 4)
+            self.assertNotIn("m1", flagged)
+            _status, raw = answer("GET", "/chart/USDJPY.json?timeframe=M1", headers, stored,
+                                  now=boundary.timestamp())
+            self.assertEqual(json.loads(raw.decode("ascii"))["candles"], [])
+
+    def test_a_visible_m1_is_one_request_and_does_not_fill_m5(self):
+        from urllib.parse import parse_qs
+        from execution.exness_stream import QuoteBook
+        at = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+        client = _Client(_bars(4, floor_m5_utc(at)))
+        cache = ChartCache(interval=0)
+        cache.note("GBPUSD", "M1", at)
+        cache.refresh(at, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
+        self.assertEqual(len(client.paths), 1)
+        query = parse_qs(client.paths[0].split("?", 1)[1])
+        self.assertEqual(query["timeframe"], ["M1"])
+        self.assertEqual(query["instrument"], ["GBPUSD"])
+        self.assertEqual(query["price_type"], ["bid"])
+        m1 = cache.view("GBPUSD", "M1")
+        m5 = cache.view("GBPUSD", "M5")
+        self.assertGreaterEqual(len(m1["candles"]), 2)
+        self.assertEqual(m5["candles"], [])
+
+    def test_m15_on_screen_refreshes_that_pairs_m5_only(self):
+        from urllib.parse import parse_qs
+        at = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+        client = _Client(_bars(6, floor_m5_utc(at)))
+        cache = ChartCache(interval=0)
+        cache.note("EURUSD", "M15", at)
+        cache.refresh(at, client=client, quotes=_book(at), desk={"positions": [], "orders": []})
+        self.assertEqual(len(client.paths), 1)
+        query = parse_qs(client.paths[0].split("?", 1)[1])
+        self.assertEqual(query["instrument"], ["EURUSD"])
+        self.assertEqual(query["timeframe"], ["M5"])
+        folded = cache.view("EURUSD", "M15")
+        self.assertGreaterEqual(len(folded["candles"]), 1)
+        for row in folded["candles"]:
+            self.assertIn(datetime.fromisoformat(row["time"]).minute, (0, 15, 30, 45))
+
+    def test_a_stale_view_falls_back_to_the_m5_rotation(self):
+        from urllib.parse import parse_qs
+        from execution.exness_stream import QuoteBook
+        at = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+        client = _Client(_bars(2, floor_m5_utc(at)))
+        cache = ChartCache(interval=0)
+        cache.note("EURUSD", "M1", at - timedelta(seconds=120))
+        cache.refresh(at, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
+        query = parse_qs(client.paths[0].split("?", 1)[1])
+        self.assertEqual(query["instrument"], ["USDJPY"])
+        self.assertEqual(query["timeframe"], ["M5"])
+
+    def test_the_panel_view_is_what_the_cycle_fetches(self):
+        import os
+        from unittest.mock import patch
+        from urllib.parse import parse_qs
+        from execution.exness_brakes import SqliteFlags
+        from execution.exness_stream import QuoteBook
+        at = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+        headers = _headers(_token(at.timestamp()))
+        env_base = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "exness_state.db")
+            SqliteFlags(path)
+            env = {**env_base, "AI_FLOOR_EXNESS_STATE_DB_PATH": path}
+            status, _raw = answer("GET", "/chart/GBPUSD.json?timeframe=M1", headers, env, now=at.timestamp())
+            self.assertEqual(status, 200)
+            saved = json.loads(SqliteFlags(path).get_flag("chart_view"))
+            self.assertEqual(saved["symbol"], "GBPUSD")
+            self.assertEqual(saved["timeframe"], "M1")
+            client = _Client(_bars(3, floor_m5_utc(at)))
+            cache = ChartCache(interval=0)
+            with patch.dict(os.environ, {"AI_FLOOR_EXNESS_STATE_DB_PATH": path}):
+                cache.refresh(at, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
+            query = parse_qs(client.paths[0].split("?", 1)[1])
+            self.assertEqual(query["instrument"], ["GBPUSD"])
+            self.assertEqual(query["timeframe"], ["M1"])
+            self.assertEqual(len(client.paths), 1)
+
+    def test_london_and_the_fix_keep_the_candle_budget(self):
+        from zoneinfo import ZoneInfo
+        from execution.exness_stream import QuoteBook
+        ny, lon = ZoneInfo("America/New_York"), ZoneInfo("Europe/London")
+        client = _Client({"candles": []})
+        cache = ChartCache(interval=0)
+        desk = {"positions": [], "orders": []}
+        for at in (datetime(2026, 11, 25, 2, 0, tzinfo=ny),
+                   datetime(2026, 11, 25, 4, 59, tzinfo=ny),
+                   datetime(2026, 11, 25, 16, 0, tzinfo=lon),
+                   datetime(2026, 11, 25, 16, 4, tzinfo=lon)):
+            cache.note("USDJPY", "M1", at)
+            cache.refresh(at, client=client, quotes=QuoteBook(), desk=desk)
+        self.assertEqual(client.paths, [])
+        cache.refresh(datetime(2026, 11, 25, 5, 0, tzinfo=ny), client=client, quotes=QuoteBook(), desk=desk)
+        self.assertEqual(len(client.paths), 1)
+        other = ChartCache(interval=0)
+        other.refresh(datetime(2026, 11, 25, 16, 5, tzinfo=lon), client=client, quotes=QuoteBook(), desk=desk)
+        self.assertEqual(len(client.paths), 2)
+        weekend = ChartCache(interval=0)
+        weekend.refresh(datetime(2026, 11, 29, 15, 0, tzinfo=ny), client=client, quotes=QuoteBook(), desk=desk)
+        self.assertEqual(len(client.paths), 3)
+
+    def test_a_full_candle_window_sends_nothing(self):
+        from execution.exness_stream import QuoteBook
+
+        class Busy(_Client):
+            def __init__(self):
+                super().__init__({"candles": []})
+                self._recent = {"candles": [0, 10]}
+
+            def _mono_ms(self):
+                return 100
+
+        client = Busy()
+        cache = ChartCache(interval=0)
+        at = datetime(2026, 11, 25, 17, 0, tzinfo=timezone.utc)
+        cache.note("GBPUSD", "M1", at)
+        cache.refresh(at, client=client, quotes=QuoteBook(), desk={"positions": [], "orders": []})
+        self.assertEqual(client.paths, [])
+
+    def test_an_open_gbpusd_is_the_default_pair(self):
+        from ui.liquid.render import _chart_default_symbol
+        chosen = _chart_default_symbol({"positions": {"state": "rows", "rows": [{"symbol": "GBPUSD"}]}})
+        self.assertEqual(chosen, "GBPUSD")
+        self.assertEqual(_chart_default_symbol({"positions": {"state": "empty"}}), "USDJPY")
+
+    def test_middleware_passes_the_timeframe_query(self):
+        import os
+        from unittest.mock import patch
+        token = _token()
+        sent = []
+
+        async def app(scope, receive, send):
+            raise AssertionError("dashboard")
+
+        async def once():
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            await ChartFeedMiddleware(app)({
+                "type": "http", "method": "GET", "path": "/chart/GBPUSD.json",
+                "query_string": b"timeframe=H1",
+                "headers": [(b"cookie", f"aif_remember={token}".encode("ascii"))],
+            }, receive, send)
+
+        with patch.dict(os.environ, {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true"}):
+            asyncio.run(once())
+        self.assertEqual(sent[0]["status"], 200)
+        payload = json.loads(sent[1]["body"].decode("ascii"))
+        self.assertEqual(payload["symbol"], "GBPUSD")
+        self.assertEqual(payload["timeframe"], "H1")
+        self.assertIn("query_string", inspect.getsource(ChartFeedMiddleware.__call__))
 
 
 if __name__ == "__main__":

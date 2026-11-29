@@ -117,6 +117,16 @@
     return bid + (read ? "última lectura " + read : "última lectura");
   }
 
+  function listed(card, attr) {
+    var out = {};
+    if (!card) return out;
+    card.querySelectorAll("[" + attr + "]").forEach(function (btn) {
+      var name = (btn.getAttribute(attr) || "").toUpperCase();
+      if (name) out[name] = true;
+    });
+    return out;
+  }
+
   function bars(rows) {
     var out = [];
     (rows || []).forEach(function (row) {
@@ -153,7 +163,14 @@
     var card = el.closest(".live-chart-card") || el.parentElement;
     var statusEl = card ? card.querySelector("[data-chart-status]") : null;
     var posEl = card ? card.querySelector("[data-chart-position]") : null;
-    var symbol = (el.getAttribute("data-symbol") || "USDJPY").toUpperCase();
+    var symbol = (el.getAttribute("data-symbol") || "").toUpperCase();
+    if (!listed(card, "data-chart-symbol")[symbol]) {
+      var first = card && card.querySelector("[data-chart-symbol]");
+      symbol = first ? (first.getAttribute("data-chart-symbol") || "").toUpperCase() : symbol;
+    }
+    var timeframe = (el.getAttribute("data-timeframe") || "M5").toUpperCase();
+    if (!listed(card, "data-chart-tf")[timeframe]) timeframe = "M5";
+    var requestId = 0;
     var colors = themeColors();
     var chart = api.createChart(el, {
       autoSize: true,
@@ -258,13 +275,15 @@
 
     function paint(data) {
       if (!data) return;
+      if (data.timeframe && String(data.timeframe).toUpperCase() !== timeframe) return;
       var next = bars(data.candles);
       if (next.length) {
         series.setData(next);
         lastBars = next;
         var vis = next.slice(-130);
+        var pad = timeframe === "M1" ? 60 : timeframe === "M15" ? 900 : timeframe === "H1" ? 3600 : 300;
         try {
-          chart.timeScale().setVisibleRange({ from: vis[0].time, to: next[next.length - 1].time + 300 });
+          chart.timeScale().setVisibleRange({ from: vis[0].time, to: next[next.length - 1].time + pad });
         } catch (err) {}
       }
       drawLines(data.position || null);
@@ -272,44 +291,77 @@
       setStatus(chartStatus(data, new Date()));
     }
 
-    function select(next) {
+    function mark(attr, value) {
+      if (!card) return;
+      card.querySelectorAll("[" + attr + "]").forEach(function (btn) {
+        if ((btn.getAttribute(attr) || "").toUpperCase() === value) btn.setAttribute("aria-current", "page");
+        else btn.removeAttribute("aria-current");
+      });
+    }
+
+    function clearSeries() {
+      lastBars = [];
+      try { series.setData([]); } catch (err) {}
+      clearLines();
+    }
+
+    function selectSymbol(next) {
       symbol = next;
       el.setAttribute("data-symbol", next);
-      if (card) {
-        card.querySelectorAll("[data-chart-symbol]").forEach(function (btn) {
-          if (btn.getAttribute("data-chart-symbol") === next) btn.setAttribute("aria-current", "page");
-          else btn.removeAttribute("aria-current");
-        });
-      }
+      mark("data-chart-symbol", next);
       precision = symbol.indexOf("JPY") >= 0 ? 3 : 5;
       series.applyOptions({
         priceFormat: { type: "price", precision: precision, minMove: Math.pow(10, -precision) }
       });
+      clearSeries();
+    }
+
+    function selectTf(next) {
+      timeframe = next;
+      el.setAttribute("data-timeframe", next);
+      el.setAttribute("aria-label", "Gráfico " + next);
+      mark("data-chart-tf", next);
+      clearSeries();
     }
 
     if (card && !card.dataset.chartClicks) {
       card.dataset.chartClicks = "1";
       card.addEventListener("click", function (event) {
-        var btn = event.target.closest("[data-chart-symbol]");
-        if (!btn) return;
+        var symbolBtn = event.target.closest("[data-chart-symbol]");
+        if (symbolBtn) {
+          event.preventDefault();
+          var next = (symbolBtn.getAttribute("data-chart-symbol") || "").toUpperCase();
+          if (!listed(card, "data-chart-symbol")[next] || next === symbol) return;
+          selectSymbol(next);
+          tick();
+          return;
+        }
+        var tfBtn = event.target.closest("[data-chart-tf]");
+        if (!tfBtn) return;
         event.preventDefault();
-        var next = (btn.getAttribute("data-chart-symbol") || "").toUpperCase();
-        if (next !== "USDJPY" && next !== "EURUSD") return;
-        if (next === symbol) return;
-        select(next);
+        var tf = (tfBtn.getAttribute("data-chart-tf") || "").toUpperCase();
+        if (!listed(card, "data-chart-tf")[tf] || tf === timeframe) return;
+        selectTf(tf);
         tick();
       });
     }
 
     function tick() {
-      fetch("/chart/" + encodeURIComponent(symbol) + ".json", {
+      var mine = ++requestId;
+      var asked = timeframe;
+      var pair = symbol;
+      fetch("/chart/" + encodeURIComponent(pair) + ".json?timeframe=" + encodeURIComponent(asked), {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store"
       }).then(function (res) {
         if (!res.ok) throw new Error("chart");
         return res.json();
-      }).then(paint).catch(function () {
+      }).then(function (data) {
+        if (mine !== requestId || pair !== symbol || asked !== timeframe) return;
+        paint(data);
+      }).catch(function () {
+        if (mine !== requestId) return;
         setStatus(chartStatus({ candles: lastBars, stale: true, last_update: null }, new Date()));
       });
     }

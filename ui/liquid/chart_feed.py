@@ -1,17 +1,21 @@
 """``GET /chart/<SYMBOL>.json`` for the Liquid Glass panel.
 
 The browser talks only to this process. The body is the cache the cycle already
-published (candles, bid/ask, position, ``last_update``, ``stale``). POST, PUT,
-PATCH and DELETE answer 405. The same panel password guards the GET: the
-``aif_remember`` cookie issued at login. The body has no key, account id or host.
+published (candles, bid/ask, position, ``last_update``, ``stale``). ``?timeframe=``
+selects M1, M5, M15 or H1; a missing or unknown value is M5. M15 and H1 are
+built from the stored M5 bars. POST, PUT, PATCH and DELETE answer 405. The
+same panel password guards the GET: the ``aif_remember`` cookie issued at
+login. The body has no key, account id or host.
 """
 import json
 import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import parse_qs
 
-from execution.chart_cache import FLAG, SYMBOLS, _empty
+from execution.chart_cache import (DEFAULT_TIMEFRAME, FLAG, TIMEFRAMES, _empty, aggregate_m5,
+                                   chart_symbols, remember_chart_view)
 from ui.auth import REMEMBER_COOKIE, password_strong_enough, remember_token_valid, remote_dashboard_enabled
 
 
@@ -98,16 +102,46 @@ def _text(value):
     return text
 
 
-def _clean_view(symbol, row):
+def _timeframe_from(query):
+    if isinstance(query, (bytes, bytearray)):
+        query = query.decode("ascii", "ignore")
+    parsed = parse_qs(str(query or ""), keep_blank_values=False)
+    raw = (parsed.get("timeframe") or parsed.get("tf") or [""])[0]
+    name = str(raw).strip().upper()
+    return name if name in TIMEFRAMES else DEFAULT_TIMEFRAME
+
+
+def _candle_rows(row, timeframe):
+    """Candles for ``timeframe``. M15 and H1 fold the published M5 bars. M1 is its own series."""
     if not isinstance(row, dict):
-        return _empty(symbol)
+        return []
+    source_tf = row.get("timeframe") if row.get("timeframe") in TIMEFRAMES else DEFAULT_TIMEFRAME
+    if timeframe == "M1":
+        if source_tf == "M1":
+            return row.get("candles") or []
+        stored = row.get("m1")
+        return stored if isinstance(stored, list) else []
+    if timeframe in ("M15", "H1"):
+        if source_tf == timeframe:
+            return row.get("candles") or []
+        return aggregate_m5(row.get("candles") or [], timeframe)
+    if source_tf == "M5":
+        return row.get("candles") or []
+    return row.get("candles") or []
+
+
+def _clean_view(symbol, row, timeframe=DEFAULT_TIMEFRAME):
+    timeframe = timeframe if timeframe in TIMEFRAMES else DEFAULT_TIMEFRAME
+    if not isinstance(row, dict):
+        return _empty(symbol, timeframe)
     candles = []
-    for item in row.get("candles") or []:
+    for item in _candle_rows(row, timeframe):
         cleaned = _clean_candle(item)
         if cleaned is not None:
             candles.append(cleaned)
     return {
         "symbol": symbol,
+        "timeframe": timeframe,
         "candles": candles,
         "bid": _text(row.get("bid")),
         "ask": _text(row.get("ask")),
@@ -117,20 +151,21 @@ def _clean_view(symbol, row):
     }
 
 
-def published_view(env, symbol):
+def published_view(env, symbol, timeframe=DEFAULT_TIMEFRAME):
     """The cycle's flag, or an explicit stale empty view. Never calls the broker."""
     from ui.exness_present import _flags
+    timeframe = timeframe if timeframe in TIMEFRAMES else DEFAULT_TIMEFRAME
     raw = _flags(env).get(FLAG)
     if not isinstance(raw, str) or not raw.startswith("{"):
-        return _empty(symbol)
+        return _empty(symbol, timeframe)
     try:
         payload = json.loads(raw)
     except ValueError:
-        return _empty(symbol)
+        return _empty(symbol, timeframe)
     symbols = payload.get("symbols") if isinstance(payload, dict) else None
     if not isinstance(symbols, dict):
-        return _empty(symbol)
-    return _clean_view(symbol, symbols.get(symbol))
+        return _empty(symbol, timeframe)
+    return _clean_view(symbol, symbols.get(symbol), timeframe)
 
 
 def _body(payload):
@@ -151,9 +186,12 @@ def asset_answer(method, path):
     return 200, target.read_bytes(), "application/javascript; charset=utf-8"
 
 
-def answer(method, path, headers, env, *, now=None, cache=None):
+def answer(method, path, headers, env, *, now=None, cache=None, query=""):
     """``(status, body_bytes)`` for ``/chart/...``, or None when the path is not the chart."""
-    path = str(path or "").split("?", 1)[0]
+    raw = str(path or "")
+    if "?" in raw and not query:
+        raw, query = raw.split("?", 1)
+    path = raw.split("?", 1)[0]
     if not path.startswith("/chart/"):
         return None
     if str(method or "").upper() != "GET":
@@ -162,10 +200,15 @@ def answer(method, path, headers, env, *, now=None, cache=None):
         return 401, _body({"error": "unauthorized"})
     found = _PATH.match(path)
     symbol = found.group(1).upper() if found is not None else ""
-    if symbol not in SYMBOLS:
+    if symbol not in chart_symbols():
         return 404, _body({"error": "not_found"})
-    view = cache.view(symbol) if cache is not None else published_view(env, symbol)
-    return 200, _body(_clean_view(symbol, view))
+    timeframe = _timeframe_from(query)
+    if cache is not None and hasattr(cache, "note"):
+        from execution.chart_cache import _as_time
+        cache.note(symbol, timeframe, _as_time(now))
+    remember_chart_view(env, symbol, timeframe, now)
+    view = cache.view(symbol, timeframe) if cache is not None else published_view(env, symbol, timeframe)
+    return 200, _body(_clean_view(symbol, view, timeframe))
 
 
 class ChartFeedMiddleware:
@@ -194,7 +237,8 @@ class ChartFeedMiddleware:
         if not path.startswith("/chart/"):
             await self.app(scope, receive, send)
             return
-        status, body = answer(method, path, scope.get("headers") or (), os.environ)
+        query = scope.get("query_string") or b""
+        status, body = answer(method, path, scope.get("headers") or (), os.environ, query=query)
         if status is None:
             await self.app(scope, receive, send)
             return
