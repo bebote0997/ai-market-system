@@ -6,6 +6,7 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 
+from execution.chart_cache import DEFAULT_TIMEFRAME, TIMEFRAMES, chart_symbols
 from ui.liquid.model import MISSING
 
 _ROOT = Path(__file__).resolve().parents[1] / "static" / "liquid"
@@ -396,28 +397,36 @@ def _inicio(view):
 
 
 def _chart_default_symbol(view):
-    """USDJPY unless the open book already has EURUSD or USDJPY."""
+    """The open book's pair when it is on the chart, otherwise the London pair."""
+    symbols = chart_symbols()
     block = view.get("positions") or {}
     if block.get("state") == "rows":
         for row in block.get("rows") or []:
             symbol = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
-            if symbol in ("USDJPY", "EURUSD"):
+            if symbol in symbols:
                 return symbol
-    return "USDJPY"
+    return symbols[0] if symbols else ""
 
 
 def _live_chart_card(view):
+    symbols = chart_symbols()
     chosen = _chart_default_symbol(view)
     buttons = "".join(
-        f'<button type="button" data-chart-symbol="{symbol}"'
-        f'{" aria-current=\"page\"" if symbol == chosen else ""}>{symbol}</button>'
-        for symbol in ("USDJPY", "EURUSD"))
+        f'<button type="button" data-chart-symbol="{_e(symbol)}"'
+        f'{" aria-current=\"page\"" if symbol == chosen else ""}>{_e(symbol)}</button>'
+        for symbol in symbols)
+    frames = "".join(
+        f'<button type="button" data-chart-tf="{tf}"'
+        f'{" aria-current=\"page\"" if tf == DEFAULT_TIMEFRAME else ""}>{tf}</button>'
+        for tf in TIMEFRAMES)
     return (
         '<article class="card live-chart-card"><h2>Gráfico en vivo</h2>'
         f'<div class="chart-toolbar"><div class="filters">{buttons}</div>'
+        f'<div class="filters">{frames}</div>'
         '<p class="hint chart-status" data-chart-status></p></div>'
         '<p class="hint chart-position" data-chart-position>Sin posición · 0.00 USC</p>'
-        f'<div class="live-chart" data-symbol="{chosen}" role="img" aria-label="Gráfico M5"></div>'
+        f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{DEFAULT_TIMEFRAME}" '
+        f'role="img" aria-label="Gráfico {DEFAULT_TIMEFRAME}"></div>'
         '<p class="chart-note">Powered by <a href="https://www.tradingview.com" '
         'target="_blank" rel="noopener noreferrer">TradingView</a></p></article>'
     )

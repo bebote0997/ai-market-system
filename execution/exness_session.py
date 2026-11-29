@@ -145,9 +145,12 @@ class ExnessSession:
                 cache(False)
 
     def refresh_chart(self, at):
-        """One closed M5 GET, at most every 30 s, on the cycle's client. No order is sent.
+        """One closed-candle GET, at most every 30 s, on the cycle's client. No order is sent.
 
-        ``AI_FLOOR_CHART_CACHE=0`` skips the read. Unset leaves it on and does not change ``manage``.
+        M15 and H1 are folded from the M5 bars. M1 is its own GET, and only while the
+        panel is showing M1. London ``[02:00, 05:00)`` ET and the first five minutes of
+        the 16:00 fix are left to the combo. ``AI_FLOOR_CHART_CACHE=0`` skips the read.
+        Unset leaves it on and does not change ``manage``.
         """
         from execution.chart_cache import ChartCache, chart_cache_enabled
         if not chart_cache_enabled(self._env):

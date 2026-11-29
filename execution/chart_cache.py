@@ -1,10 +1,20 @@
-"""Read-only M5 cache for the Liquid Glass chart. It does not send orders.
+"""Read-only candle cache for the Liquid Glass chart. It does not send orders.
 
-Closed candles come from one ``GET /v1/market-data/accounts/{id}/candles``
-(``timeframe=M5``, ``price_type=bid``) at most every ``GAP_SECONDS``. The call
-goes through the same ``ExnessClient`` as the cycle, so the 2/s candle window
-is shared. If that window is already full, this refresh does not send. The
-candle that is still open is built from ticks already on the quote book.
+The pairs are the session combo's, read from ``LONDON_SYMBOL`` and
+``FIX_SYMBOLS`` (USDJPY, then GBPUSD, then EURUSD). This module does not
+keep a second list.
+
+Closed M5 bars come from one ``GET /v1/market-data/accounts/{id}/candles``
+(``timeframe=M5``, ``price_type=bid``) at most every ``GAP_SECONDS``. M15 and
+H1 are built from those M5 bars, so they do not take a request. M1 is its own
+GET, and only while the panel is showing M1 for that pair. The call goes
+through the same ``ExnessClient`` as the cycle, so the 2/s candle window is
+shared. If that window is already full, this refresh does not send. During
+London ``[02:00, 05:00)`` America/New_York and the first five minutes of the
+16:00 Europe/London fix, the combo owns that window and this cache does not
+send.
+
+The candle that is still open is built from ticks already on the quote book.
 When the quote feed is down, ``last_update`` stays where it was and ``stale``
 is true. Missing numbers stay null.
 
@@ -12,24 +22,42 @@ is true. Missing numbers stay null.
 unset variable, leaves the cache on. Nothing here changes order size or the
 entry windows.
 """
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import logging
+import os
+from pathlib import Path
 from threading import RLock
+from urllib.parse import urlencode
 
 from execution.exness_client import (TWO_PER_SECOND_WINDOW_MS, operation_limit, safe_detail)
-from execution.exness_m5 import BAR, candle_request_path, floor_m5_utc, parse_candle_payload
+from execution.exness_m5 import BAR, candle_request_path, candles_path, floor_m5_utc, parse_candle_payload
+from execution.exness_m5 import _price, _stamp
 
 
 LOG = logging.getLogger("ai_floor.chart_cache")
 FLAG_ENV = "AI_FLOOR_CHART_CACHE"
 FLAG = "chart_feed"
-SYMBOLS = ("USDJPY", "EURUSD")
+VIEW_FLAG = "chart_view"
 CLOSED_BARS = 150
-GAP_SECONDS = 30  # inside the 30–60 s budget: one candle GET, then the other symbol
+GAP_SECONDS = 30  # one candle GET per gap; the next pair waits its turn
+VIEW_FRESH_SECONDS = 90  # a panel poll is 5 s; after this the cache walks every pair again
+TIMEFRAMES = ("M1", "M5", "M15", "H1")
+DEFAULT_TIMEFRAME = "M5"
+_M5_PER_BAR = {"M15": 3, "H1": 12}
 _CANDLE_KEYS = ("time", "open", "high", "low", "close")
 _POSITION_KEYS = ("entry", "stop", "target", "side", "floating")
+
+
+def chart_symbols():
+    """London pair, then each fix pair, once. Read on each call so the combo stays the source."""
+    from execution.session_combo import FIX_SYMBOLS, LONDON_SYMBOL
+    ordered = []
+    for symbol in (LONDON_SYMBOL, *tuple(FIX_SYMBOLS)):
+        if isinstance(symbol, str) and symbol and symbol not in ordered:
+            ordered.append(symbol)
+    return tuple(ordered)
 
 
 def chart_cache_enabled(env):
@@ -43,6 +71,29 @@ def chart_cache_enabled(env):
 
 def _aware(at):
     return at is not None and getattr(at, "tzinfo", None) is not None and at.utcoffset() is not None
+
+
+def _as_time(now):
+    if isinstance(now, datetime):
+        return now if _aware(now) else None
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        try:
+            return datetime.fromtimestamp(now, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return datetime.now(timezone.utc)
+
+
+def floor_bar(at, timeframe):
+    """UTC open of the bar that contains ``at``. M5 matches ``floor_m5_utc``."""
+    if timeframe == "M5":
+        return floor_m5_utc(at)
+    utc = at.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    if timeframe == "H1":
+        return utc.replace(minute=0)
+    if timeframe == "M15":
+        return utc.replace(minute=(utc.minute // 15) * 15)
+    return utc.replace(minute=0) if timeframe != "M1" else utc
 
 
 def _number_text(value, *, positive=False):
@@ -126,9 +177,169 @@ def _candle_room(client):
         return False
 
 
-def _empty(symbol):
-    return {"symbol": symbol, "candles": [], "bid": None, "ask": None, "position": None,
-            "last_update": None, "stale": True}
+def _empty(symbol, timeframe=DEFAULT_TIMEFRAME):
+    timeframe = timeframe if timeframe in TIMEFRAMES else DEFAULT_TIMEFRAME
+    return {"symbol": symbol, "timeframe": timeframe, "candles": [], "bid": None, "ask": None,
+            "position": None, "last_update": None, "stale": True}
+
+
+def _ohlc(start, bucket):
+    ordered = sorted(bucket, key=lambda row: row.get("time") or "")
+    try:
+        opens = [Decimal(row["open"]) for row in ordered]
+        highs = [Decimal(row["high"]) for row in ordered]
+        lows = [Decimal(row["low"]) for row in ordered]
+        closes = [Decimal(row["close"]) for row in ordered]
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return None
+    if not opens:
+        return None
+    return {"time": start, "open": format(opens[0], "f"), "high": format(max(highs), "f"),
+            "low": format(min(lows), "f"), "close": format(closes[-1], "f")}
+
+
+def aggregate_m5(candles, timeframe):
+    """M15 or H1 from M5 rows. A finished bucket needs every M5 bar. The latest bucket stays."""
+    need = _M5_PER_BAR.get(timeframe)
+    if need is None:
+        return []
+    groups = {}
+    order = []
+    for row in candles or []:
+        if not isinstance(row, dict):
+            continue
+        stamp = row.get("time")
+        if not isinstance(stamp, str) or not stamp.strip():
+            continue
+        try:
+            opened = datetime.fromisoformat(stamp.strip())
+        except ValueError:
+            continue
+        if not _aware(opened):
+            continue
+        start = floor_bar(opened, timeframe).isoformat()
+        if start not in groups:
+            order.append(start)
+            groups[start] = []
+        groups[start].append(row)
+    if not order:
+        return []
+    last = order[-1]
+    out = []
+    for start in order:
+        bucket = groups[start]
+        if start != last and len(bucket) != need:
+            continue
+        merged = _ohlc(start, bucket)
+        if merged is not None:
+            out.append(merged)
+    return out[-CLOSED_BARS:]
+
+
+def _state_path(env):
+    try:
+        from execution.launch_reset import state_db_path
+        path = state_db_path(env)
+    except Exception:  # noqa: BLE001 - a missing path only skips the view hint
+        return None
+    return path if isinstance(path, Path) else None
+
+
+def remember_chart_view(env, symbol, timeframe, now):
+    """Remember the pair and timeframe on screen. Does not create the state file and sends nothing."""
+    if symbol not in chart_symbols() or timeframe not in TIMEFRAMES:
+        return
+    path = _state_path(env if env is not None else os.environ)
+    if path is None or not path.is_file():
+        return
+    at = _as_time(now)
+    if at is None:
+        return
+    body = json.dumps(
+        {"symbol": symbol, "timeframe": timeframe, "at": at.astimezone(timezone.utc).isoformat()},
+        separators=(",", ":"), ensure_ascii=True)
+    try:
+        from execution.exness_brakes import SqliteFlags
+        SqliteFlags(path).set_flag(VIEW_FLAG, body)
+    except Exception:  # noqa: BLE001 - the chart still serves the bars it already has
+        return
+
+
+def _saved_view(at):
+    path = _state_path(os.environ)
+    if path is None or not path.is_file():
+        return None
+    try:
+        from execution.exness_brakes import SqliteFlags
+        raw = SqliteFlags(path).get_flag(VIEW_FLAG)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    symbol, timeframe, stamp = payload.get("symbol"), payload.get("timeframe"), payload.get("at")
+    if symbol not in chart_symbols() or timeframe not in TIMEFRAMES or not isinstance(stamp, str):
+        return None
+    try:
+        seen = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    if not _aware(seen):
+        return None
+    try:
+        age = (at - seen).total_seconds()
+    except TypeError:
+        return None
+    if age < -120 or age > VIEW_FRESH_SECONDS:
+        return None
+    return symbol, timeframe
+
+
+def _request_path(account, symbol, start, end, timeframe):
+    if timeframe == "M5":
+        return candle_request_path(account, symbol, start, end)
+    query = {"instrument": symbol, "timeframe": timeframe, "price_type": "bid",
+             "from": start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "to": end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    return candles_path(account) + "?" + urlencode(query)
+
+
+def _closed_rows(payload, timeframe, end):
+    """``(rows, reason)`` for a closed-bar GET. Bars that are still open are dropped."""
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return None, "schema_unknown"
+    if isinstance(payload, list):
+        payload = {"candles": payload}
+    rows = payload.get("candles") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return None, "schema_unknown"
+    limit = end.isoformat()
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None, "schema_unknown"
+        opened = _stamp(row.get("time") if row.get("time") is not None else row.get("open_time"))
+        prices = [_price(row.get(name)) for name in ("open", "high", "low", "close")]
+        if opened is None or any(price is None for price in prices):
+            return None, "schema_unknown"
+        open_, high, low, close = prices
+        if high < max(open_, close, low) or low > min(open_, close, high):
+            return None, "schema_unknown"
+        stamp = floor_bar(opened, timeframe).isoformat()
+        if stamp >= limit:
+            continue
+        out.append({"time": stamp, "open": format(open_, "f"), "high": format(high, "f"),
+                    "low": format(low, "f"), "close": format(close, "f")})
+    out.sort(key=lambda item: item["time"])
+    return out, None
 
 
 class ChartCache:
@@ -136,28 +347,52 @@ class ChartCache:
         if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval < 0:
             raise ValueError("interval")
         self.interval = float(interval)
-        self._closed = {symbol: [] for symbol in SYMBOLS}
+        self._closed = {}
+        self._m1 = {}
         self._forming = {}
+        self._forming_m1 = {}
         self._bid = {}
         self._ask = {}
-        self._position = {symbol: None for symbol in SYMBOLS}
+        self._position = {}
         self._last_update = {}
-        self._stale = {symbol: True for symbol in SYMBOLS}
+        self._stale = {}
         self._last_get = None
         self._turn = 0
+        self._want = None
         self._lock = RLock()
 
-    def view(self, symbol):
-        if symbol not in SYMBOLS:
-            return _empty(symbol)
+    def note(self, symbol, timeframe, at):
+        """The pair and timeframe the panel just served. Same process as ``refresh``."""
+        if symbol not in chart_symbols() or timeframe not in TIMEFRAMES or not _aware(at):
+            return
         with self._lock:
-            candles = [dict(row) for row in self._closed[symbol]]
-            forming = self._forming.get(symbol)
-            if forming is not None and all(row["time"] != forming["time"] for row in candles):
-                candles.append(dict(forming))
+            self._want = {"symbol": symbol, "timeframe": timeframe, "at": at}
+
+    def _series(self, symbol):
+        candles = [dict(row) for row in self._closed.get(symbol, [])]
+        forming = self._forming.get(symbol)
+        if forming is not None and all(row["time"] != forming["time"] for row in candles):
+            candles.append(dict(forming))
+        return candles
+
+    def view(self, symbol, timeframe=DEFAULT_TIMEFRAME):
+        timeframe = timeframe if timeframe in TIMEFRAMES else DEFAULT_TIMEFRAME
+        if symbol not in chart_symbols():
+            return _empty(symbol, timeframe)
+        with self._lock:
+            if timeframe == "M1":
+                candles = [dict(row) for row in self._m1.get(symbol, [])]
+                forming = self._forming_m1.get(symbol)
+                if forming is not None and all(row["time"] != forming["time"] for row in candles):
+                    candles.append(dict(forming))
+            elif timeframe == "M5":
+                candles = self._series(symbol)
+            else:
+                candles = aggregate_m5(self._series(symbol), timeframe)
             position = self._position.get(symbol)
             return {
                 "symbol": symbol,
+                "timeframe": timeframe,
                 "candles": candles,
                 "bid": self._bid.get(symbol),
                 "ask": self._ask.get(symbol),
@@ -167,7 +402,12 @@ class ChartCache:
             }
 
     def publish(self, store):
-        body = {"symbols": {symbol: self.view(symbol) for symbol in SYMBOLS}}
+        symbols = {}
+        for symbol in chart_symbols():
+            row = self.view(symbol, "M5")
+            row["m1"] = self.view(symbol, "M1")["candles"]
+            symbols[symbol] = row
+        body = {"symbols": symbols}
         store.set_flag(FLAG, json.dumps(body, separators=(",", ":"), ensure_ascii=True))
 
     def refresh(self, at, *, client=None, quotes=None, desk=None):
@@ -176,15 +416,17 @@ class ChartCache:
         with self._lock:
             self._observe(at, quotes)
             if isinstance(desk, dict):
-                for symbol in SYMBOLS:
+                for symbol in chart_symbols():
                     self._position[symbol] = position_from_desk(symbol, desk)
             self._pull(at, client)
 
     def _observe(self, at, quotes):
         boundary = floor_m5_utc(at)
+        minute = floor_bar(at, "M1")
         connected = quotes is not None and getattr(quotes, "connected", False) is True
-        for symbol in SYMBOLS:
-            self._finalize(symbol, boundary)
+        for symbol in chart_symbols():
+            self._close_forming(self._forming, self._closed, symbol, boundary)
+            self._close_forming(self._forming_m1, self._m1, symbol, minute)
             slot = quotes.quote(symbol) if connected else None
             if slot is None or slot.tick_at is None or slot.bid is None or slot.ask is None or slot.ask < slot.bid:
                 self._stale[symbol] = True
@@ -199,30 +441,34 @@ class ChartCache:
             self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
             if _aware(slot.tick_at):
                 self._on_tick(symbol, bid, slot.tick_at)
-            self._finalize(symbol, boundary)
+            self._close_forming(self._forming, self._closed, symbol, boundary)
+            self._close_forming(self._forming_m1, self._m1, symbol, minute)
 
     def _on_tick(self, symbol, bid, tick_at):
-        key = floor_m5_utc(tick_at).isoformat()
-        current = self._forming.get(symbol)
+        self._bump(self._forming, symbol, floor_m5_utc(tick_at).isoformat(), bid)
+        self._bump(self._forming_m1, symbol, floor_bar(tick_at, "M1").isoformat(), bid)
+
+    def _bump(self, forming, symbol, key, bid):
+        current = forming.get(symbol)
         if current is None or current["time"] != key:
-            self._forming[symbol] = {"time": key, "open": bid, "high": bid, "low": bid, "close": bid}
+            forming[symbol] = {"time": key, "open": bid, "high": bid, "low": bid, "close": bid}
             return
         current["high"] = format(max(Decimal(current["high"]), Decimal(bid)), "f")
         current["low"] = format(min(Decimal(current["low"]), Decimal(bid)), "f")
         current["close"] = bid
 
-    def _finalize(self, symbol, boundary):
-        current = self._forming.get(symbol)
+    def _close_forming(self, forming, closed, symbol, boundary):
+        current = forming.get(symbol)
         if current is None or not current["time"] < boundary.isoformat():
             return
-        self._push_closed(symbol, current)
-        self._forming.pop(symbol, None)
+        self._push(closed, symbol, current)
+        forming.pop(symbol, None)
 
-    def _push_closed(self, symbol, row):
-        closed = [item for item in self._closed[symbol] if item["time"] != row["time"]]
-        closed.append({key: row[key] for key in _CANDLE_KEYS})
-        closed.sort(key=lambda item: item["time"])
-        self._closed[symbol] = closed[-CLOSED_BARS:]
+    def _push(self, closed, symbol, row):
+        rows = [item for item in closed.get(symbol, []) if item["time"] != row["time"]]
+        rows.append({key: row[key] for key in _CANDLE_KEYS})
+        rows.sort(key=lambda item: item["time"])
+        closed[symbol] = rows[-CLOSED_BARS:]
 
     def _due(self, at):
         last = self._last_get
@@ -234,39 +480,85 @@ class ChartCache:
             return False
         return gap >= self.interval
 
+    def _fresh_want(self, at):
+        want = self._want
+        if isinstance(want, dict) and want.get("symbol") in chart_symbols() and want.get("timeframe") in TIMEFRAMES:
+            if _aware(want.get("at")):
+                try:
+                    age = (at - want["at"]).total_seconds()
+                except TypeError:
+                    age = None
+                if age is not None and -120 <= age <= VIEW_FRESH_SECONDS:
+                    return want["symbol"], want["timeframe"]
+        return _saved_view(at)
+
     def _pull(self, at, client):
         if client is None or not self._due(at) or not _candle_room(client):
             return
-        # Closed M5 bars are still fetched when the quote socket is down (weekend, or
-        # a deploy after the close). Only the in-progress bar needs live ticks.
-        live = [symbol for symbol in SYMBOLS if not self._stale.get(symbol, True)]
-        roster = live or list(SYMBOLS)
-        symbol = roster[self._turn % len(roster)]
+        from execution.session_combo import entry_window
+        if entry_window(at):
+            return
+        symbols = chart_symbols()
+        if not symbols:
+            return
+        want = self._fresh_want(at)
+        if want is not None:
+            symbol, shown = want
+            timeframe = "M1" if shown == "M1" else "M5"
+        else:
+            live = [symbol for symbol in symbols if not self._stale.get(symbol, True)]
+            roster = live or list(symbols)
+            symbol = roster[self._turn % len(roster)]
+            timeframe = "M5"
+            self._turn += 1
         account = getattr(client, "account_id", None)
         if not isinstance(account, str) or not account.isdigit():
             return
-        boundary = floor_m5_utc(at)
-        path = candle_request_path(account, symbol, boundary - BAR * CLOSED_BARS, boundary)
+        if timeframe == "M1":
+            end = floor_bar(at, "M1")
+            start = end - timedelta(minutes=1) * CLOSED_BARS
+        else:
+            end = floor_m5_utc(at)
+            start = end - BAR * CLOSED_BARS
+            timeframe = "M5"
+        path = _request_path(account, symbol, start, end, timeframe)
         self._last_get = at
-        self._turn += 1
         try:
             payload = client.get_json(path)
         except Exception as exc:  # noqa: BLE001 - the host stays out of the log; candles stay as they were
-            LOG.warning("component=chart_cache event=CHART_GAP symbol=%s detail=%s", symbol, safe_detail(exc))
+            LOG.warning("component=chart_cache event=CHART_GAP symbol=%s timeframe=%s detail=%s",
+                        symbol, timeframe, safe_detail(exc))
             return
-        bars, reason = parse_candle_payload(payload, symbol)
-        if reason:
-            LOG.info("component=chart_cache event=CHART_GAP symbol=%s reason=%s", symbol, reason)
-            return
-        self._merge(symbol, bars, boundary)
+        if timeframe == "M1":
+            rows, reason = _closed_rows(payload, "M1", end)
+            if reason or rows is None:
+                LOG.info("component=chart_cache event=CHART_GAP symbol=%s timeframe=M1 reason=%s", symbol, reason)
+                return
+            self._merge_rows(self._m1, symbol, rows, end)
+        else:
+            bars, reason = parse_candle_payload(payload, symbol)
+            if reason:
+                LOG.info("component=chart_cache event=CHART_GAP symbol=%s timeframe=M5 reason=%s", symbol, reason)
+                return
+            self._merge(symbol, bars, end)
         if not self._last_update.get(symbol):
             self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
-        LOG.info("component=chart_cache event=CHART_CACHE symbol=%s candles=%s stale=%s",
-                 symbol, len(self._closed[symbol]), self._stale.get(symbol, True))
+        held = self._m1 if timeframe == "M1" else self._closed
+        LOG.info("component=chart_cache event=CHART_CACHE symbol=%s timeframe=%s candles=%s stale=%s",
+                 symbol, timeframe, len(held.get(symbol, [])), self._stale.get(symbol, True))
+
+    def _merge_rows(self, store, symbol, rows, end):
+        limit = end.isoformat()
+        have = {row["time"]: row for row in store.get(symbol, [])}
+        for row in rows:
+            if row["time"] >= limit:
+                continue
+            have[row["time"]] = {key: row[key] for key in _CANDLE_KEYS}
+        store[symbol] = [have[key] for key in sorted(have) if key < limit][-CLOSED_BARS:]
 
     def _merge(self, symbol, bars, boundary):
         limit = boundary.isoformat()
-        have = {row["time"]: row for row in self._closed[symbol]}
+        have = {row["time"]: row for row in self._closed.get(symbol, [])}
         for bar in bars:
             if bar.open_time >= boundary:
                 continue

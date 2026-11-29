@@ -1,5 +1,14 @@
 # Agent Changelog
 
+## 2026-11-29 — el gráfico en vivo añade GBPUSD y la temporalidad
+
+- Los pares salen de `LONDON_SYMBOL` y `FIX_SYMBOLS`: USDJPY, GBPUSD, EURUSD. No hay una segunda lista fija en la gráfica.
+- Selector M1 / M5 / M15 / H1, con M5 por defecto. `GET /chart/<PAR>.json?timeframe=` acepta esas cuatro; un valor desconocido queda en M5. M15 y H1 se arman con las velas M5 cerradas. M1 es un GET aparte, y solo mientras ese par está en pantalla.
+- Sigue un pedido como mucho cada 30 s, por el mismo cliente. Si la ventana de 2/s ya está llena, no envía. En [02:00, 05:00) ET y en los primeros 5 min del fix de las 16:00 de Londres no compite con las velas del combo.
+- El rótulo de mercado cerrado y el eje en ET se quedan. `chart.js` sigue pidiéndose con el hash de `asset_src`.
+- Sin cambio de env, estrategia, frenos, secretos ni operaciones.
+
+
 ## 2026-11-28 — la gráfica G3 versiona chart.js para no servir el script en caché
 
 - Causa confirmada: `GET /liquid-assets/chart.js` ya devolvía el JS de G3 (mismo hash que el repo, con «mercado cerrado» y el formateo ET), pero el HTML lo pedía en una URL sin versión y el middleware lo enviaba con `Cache-Control: public, max-age=86400`. Recargar la página no cambia esa URL, así que el navegador seguía con el script de G2 («sin datos · última lectura 00:54» y el eje en UTC). El CSS va en línea, por eso el layout a 414 px sí se actualizó. El JSON no faltaba: las velas se pintaban con los mismos campos.
