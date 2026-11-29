@@ -5,9 +5,12 @@ The pairs are the session combo's, read from ``LONDON_SYMBOL`` and
 keep a second list.
 
 Closed M5 bars come from one ``GET /v1/market-data/accounts/{id}/candles``
-(``timeframe=M5``, ``price_type=bid``) at most every ``GAP_SECONDS``. M15 and
-H1 are built from those M5 bars, so they do not take a request. M1 is its own
-GET, and only while the panel is showing M1 for that pair. The call goes
+(``timeframe=M5``, ``price_type=bid``) at most every ``GAP_SECONDS``. The
+request spans ``MAX_CANDLE_BARS`` (900 bars, 75 hours) so a Sunday read still
+reaches Friday; only the latest ``CLOSED_BARS`` are kept. M15 and H1 are
+built from those M5 bars, so they do not take a request. M1 is its own GET,
+at most 900 one-minute bars, and only while the panel is showing M1 for that
+pair. The call goes
 through the same ``ExnessClient`` as the cycle, so the 2/s candle window is
 shared. If that window is already full, this refresh does not send. During
 London ``[02:00, 05:00)`` America/New_York and the first five minutes of the
@@ -32,7 +35,8 @@ from threading import RLock
 from urllib.parse import urlencode
 
 from execution.exness_client import (TWO_PER_SECOND_WINDOW_MS, operation_limit, safe_detail)
-from execution.exness_m5 import BAR, candle_request_path, candles_path, floor_m5_utc, parse_candle_payload
+from execution.exness_m5 import (BAR, MAX_CANDLE_BARS, candle_request_path, candles_path, floor_m5_utc,
+                                 parse_candle_payload)
 from execution.exness_m5 import _price, _stamp
 
 
@@ -516,10 +520,10 @@ class ChartCache:
             return
         if timeframe == "M1":
             end = floor_bar(at, "M1")
-            start = end - timedelta(minutes=1) * CLOSED_BARS
+            start = end - timedelta(minutes=MAX_CANDLE_BARS)
         else:
             end = floor_m5_utc(at)
-            start = end - BAR * CLOSED_BARS
+            start = end - BAR * MAX_CANDLE_BARS
             timeframe = "M5"
         path = _request_path(account, symbol, start, end, timeframe)
         self._last_get = at
