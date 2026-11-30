@@ -7,8 +7,16 @@ from decimal import Decimal
 
 
 def _text(value):
+    if isinstance(value, bool) or value is None:
+        return None
     if isinstance(value, Decimal):
         return format(value, "f")
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return format(Decimal(str(value)), "f")
+    if isinstance(value, int):
+        return format(Decimal(value), "f")
     if isinstance(value, str) and value.strip():
         return value.strip()
     return None
@@ -29,6 +37,7 @@ def desk_from_book(book, at):
             "side": getattr(item, "side", None),
             "volume": _text(getattr(item, "volume", None)),
             "open_price": _text(getattr(item, "price", None)),
+            "profit": _text(getattr(item, "profit", None)),
         })
         stop, target = _text(getattr(item, "stop", None)), _text(getattr(item, "target", None))
         if stop is not None or target is not None:

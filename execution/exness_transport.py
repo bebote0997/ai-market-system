@@ -30,6 +30,7 @@ class Position:
     target: Optional[Decimal] = None
     comment: str = ""
     opened_at: Optional[datetime] = None
+    profit: float | None = None  # display only, from the snapshot already read; sizing does not use it
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,20 @@ class ExnessTransport(Protocol):
     def read_state(self) -> Book: ...
 
     def submit(self, command: Command) -> CommandResult: ...
+
+
+def _snapshot_profit(item):
+    """Unrealized P/L already on the position snapshot. Same keys as ``ui.liquid.live``.
+
+    Display only. A missing or unreadable value stays ``None`` and is not turned into zero.
+    """
+    if not isinstance(item, dict):
+        return None
+    raw = item.get("profit", item.get("unrealized_pnl", item.get("floating_pnl")))
+    number = _dec(raw)
+    if number is None:
+        return None
+    return float(number)
 
 
 def _dec(value):
@@ -255,7 +270,8 @@ class FakeExnessTransport:
                 result = CommandResult("REJECTED", command.idempotency_key, None, "position_not_found")
             elif command.volume is not None and command.volume < found.volume:
                 self.positions = [Position(found.ticket, found.symbol, found.side, found.volume - command.volume,
-                                           found.price, found.stop, found.target, found.comment, found.opened_at)
+                                           found.price, found.stop, found.target, found.comment, found.opened_at,
+                                           found.profit)
                                   if p.ticket == found.ticket else p for p in self.positions]
                 result = CommandResult("ACCEPTED", command.idempotency_key, command.position_ref, "partial")
             elif command.volume is not None and command.volume > found.volume:
@@ -368,7 +384,7 @@ class RestExnessTransport:
                                       stop if stop is not None else linked_stop,
                                       target if target is not None else linked_target,
                                       comment if isinstance(comment, str) else "",
-                                      _opened_at(item)))
+                                      _opened_at(item), _snapshot_profit(item)))
         for item in snapshot.get("orders") or []:
             if not isinstance(item, dict):
                 continue

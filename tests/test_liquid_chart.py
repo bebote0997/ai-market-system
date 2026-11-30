@@ -111,6 +111,26 @@ class ProtectionTests(unittest.TestCase):
         other = {"positions": [{**_desk()["positions"][0], "instrument": "GBPUSD"}], "orders": []}
         self.assertIsNone(position_from_desk("EURUSD", other))
 
+    def test_desk_profit_reaches_the_chart_payload(self):
+        from execution.exness_desk import desk_from_book
+        from execution.exness_transport import Position
+        held = Position("55", "EURUSD", "LONG", Decimal("0.01"), Decimal("1.08000"), profit=1.25)
+        desk = desk_from_book(type("B", (), {"positions": (held,), "balance": None})(), NOW)
+        self.assertEqual(desk["positions"][0]["profit"], "1.25")
+        flat = Position("56", "USDJPY", "SHORT", Decimal("0.01"), Decimal("150"), profit=0.0)
+        zero = desk_from_book(type("B", (), {"positions": (flat,), "balance": None})(), NOW)
+        self.assertEqual(zero["positions"][0]["profit"], "0.0")
+        cache = ChartCache(interval=0)
+        cache.refresh(NOW, client=_Client(_bars(2, floor_m5_utc(NOW))), quotes=_book(), desk=desk)
+        self.assertEqual(cache.view("EURUSD")["position"]["floating"], "1.25")
+        env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true"}
+        status, raw = answer("GET", "/chart/EURUSD.json", _headers(_token(NOW.timestamp())), env,
+                             now=NOW.timestamp(), cache=cache)
+        self.assertEqual(status, 200)
+        payload = json.loads(raw.decode("ascii"))
+        self.assertEqual(payload["position"]["floating"], "1.25")
+        self.assertNotEqual(payload["position"]["floating"], None)
+
 
 class CacheTests(unittest.TestCase):
     def test_closed_candles_are_capped_and_the_open_bar_comes_from_the_tick(self):

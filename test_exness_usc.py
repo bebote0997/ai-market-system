@@ -77,7 +77,22 @@ class UscMappingTests(unittest.TestCase):
         self.assertEqual(book.positions[0].side, "LONG")
         self.assertEqual(book.positions[0].price, Decimal("1.10000"))
         self.assertEqual(book.positions[0].comment, "combo-fix-2026-01-15-EURUSD")
+        self.assertIsNone(book.positions[0].profit)
         self.assertEqual((book.orders[0].ticket, book.orders[0].side, book.orders[0].kind), ("9", "SHORT", "limit"))
+
+    def test_snapshot_profit_uses_the_same_keys_as_the_panel(self):
+        snapshot = "/v1/trading/accounts/99/snapshot"
+
+        def read(extra):
+            routes = live_routes()
+            routes[snapshot]["positions"][0].update(extra)
+            return RestExnessTransport(Map(routes)).read_state().positions[0].profit
+
+        self.assertEqual(read({"profit": "12.50"}), 12.5)
+        self.assertEqual(read({"unrealized_pnl": "-3.25"}), -3.25)
+        self.assertEqual(read({"floating_pnl": "4"}), 4.0)
+        self.assertIsNone(read({"profit": True}))
+        self.assertIsNone(read({}))
 
     def test_usdjpy_rate_uses_only_an_in_hand_quote(self):
         missing, reason = spec_from_conditions(JPY, "USC")

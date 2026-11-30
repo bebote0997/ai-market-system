@@ -1,6 +1,8 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-11-29 (rama `cursor/chart-sunday-span-70f5`, sobre `bce2f4e`). El domingo el GET de M5 pedía solo 12,5 h y caía entero en el hueco del fin de semana, así que Exness devolvía 0 velas y el gráfico salía «sin datos». Ahora pide 900 velas M5 (75 h) y guarda las 150 más recientes; M15 y H1 salen de esas. M1 pide como mucho 900 minutos. Sin cambio de env, estrategia, frenos ni secretos._
+_Última actualización: 2026-11-30 (rama `cursor/chart-floating-profit-70f5`, sobre `9585772`). El P/G flotante bajo el gráfico salía 0.00 USC: el snapshot ya trae `profit`, pero `Position` no lo guardaba y el escritorio no lo copiaba. Ahora se lee del mismo snapshot (`profit` / `unrealized_pnl` / `floating_pnl`) y el panel lo muestra en el gráfico y en el P/G flotante, sin un GET nuevo. Sin cambio de env, estrategia, frenos ni órdenes._
+
+_Anterior: 2026-11-29 (rama `cursor/chart-sunday-span-70f5`, sobre `bce2f4e`). El domingo el GET de M5 pedía solo 12,5 h y caía entero en el hueco del fin de semana, así que Exness devolvía 0 velas y el gráfico salía «sin datos». Ahora pide 900 velas M5 (75 h) y guarda las 150 más recientes; M15 y H1 salen de esas. M1 pide como mucho 900 minutos. Sin cambio de env, estrategia, frenos ni secretos._
 
 _Anterior: 2026-11-29 (rama `cursor/liquid-chart-gbpusd-tf-70f5`, sobre `2db3a06`). El gráfico en vivo añade GBPUSD. La lista sale de `LONDON_SYMBOL` y `FIX_SYMBOLS` (USDJPY, GBPUSD, EURUSD), no de una lista aparte. Hay selector M1 / M5 / M15 / H1, con M5 por defecto. M15 y H1 se arman con las velas M5. M1 es un pedido propio, solo del par que está en pantalla. En Londres [02:00, 05:00) ET y en los primeros 5 min del fix de las 16:00 no se pide vela. Sigue un GET como mucho cada 30 s, y no entra si la ventana de 2/s ya está llena. El JS sigue con hash. Sin cambio de env, estrategia, frenos ni secretos._
 

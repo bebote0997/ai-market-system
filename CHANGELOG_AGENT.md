@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-11-30 — el P/G flotante del gráfico sale del snapshot
+
+- Causa: la línea bajo el gráfico (`chart.js` `money()`) pintaba «0.00 USC». `Position` no tenía `profit` y `desk_from_book` no lo copiaba, así que `position_from_desk` recibía `None`.
+- El snapshot que el ciclo ya pide se parsea con las mismas claves que el panel (`profit`, `unrealized_pnl`, `floating_pnl`). El valor viaja en el escritorio y en `GET /chart`. Equity y el P/G de hoy ya salían de ese snapshot; el P/G flotante de las tarjetas usa el mismo campo y el fragmento de 20 s lo vuelve a leer. Sin un GET nuevo.
+- Sin cambio de env, estrategia, frenos, órdenes ni secretos.
+
+
 ## 2026-11-29 — el domingo el gráfico vuelve a mostrar el viernes
 
 - Causa: el GET de M5 pedía solo `CLOSED_BARS` (150 × 5 min = 12,5 h) hasta el momento de la lectura. El domingo esa ventana cae entera en el hueco del fin de semana, Exness responde 0 velas y la caché se publica vacía (`candles=0`, `stale=True`). El panel pinta «sin datos».

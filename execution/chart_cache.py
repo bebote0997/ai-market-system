@@ -548,8 +548,10 @@ class ChartCache:
         if not self._last_update.get(symbol):
             self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
         held = self._m1 if timeframe == "M1" else self._closed
-        LOG.info("component=chart_cache event=CHART_CACHE symbol=%s timeframe=%s candles=%s stale=%s",
-                 symbol, timeframe, len(held.get(symbol, [])), self._stale.get(symbol, True))
+        shown = self._position.get(symbol) or {}
+        LOG.info("component=chart_cache event=CHART_CACHE symbol=%s timeframe=%s candles=%s stale=%s floating=%s",
+                 symbol, timeframe, len(held.get(symbol, [])), self._stale.get(symbol, True),
+                 "yes" if shown.get("floating") else "no")
 
     def _merge_rows(self, store, symbol, rows, end):
         limit = end.isoformat()
