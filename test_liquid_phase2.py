@@ -54,6 +54,23 @@ class FloatingTests(unittest.TestCase):
         self.assertIn("1.50", row["floating"])
         self.assertIn("1.50", view["positions"]["floating"])
 
+    def test_snapshot_profit_is_the_floating_kpi_without_another_read(self):
+        """Equity, today's P/L and the open P/L come from the snapshot the cycle already stored."""
+        view = _view(snapshot={
+            "account_state": {"balance": "100.00", "equity": "102.40", "currency": "USC"},
+            "positions": [{
+                "position_id": "55", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",
+                "open_price": "1.08000", "profit": "2.40",
+            }],
+            "orders": [],
+        })
+        self.assertIn("102.40", view["kpis"]["equity"]["text"])
+        self.assertIn("2.40", view["positions"]["rows"][0]["floating"])
+        self.assertIn("2.40", view["positions"]["floating"])
+        page = (ROOT / "ui/liquid/page.py").read_text(encoding="utf-8")
+        self.assertIn('run_every="20s"', page)
+        self.assertIn("panel_marks", page)
+
     def test_broker_is_called_at_most_once_per_thirty_seconds(self):
         calls = {"n": 0}
 
