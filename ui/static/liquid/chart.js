@@ -314,6 +314,7 @@
         priceFormat: { type: "price", precision: precision, minMove: Math.pow(10, -precision) }
       });
       clearSeries();
+      if (window.__aifRememberChart) window.__aifRememberChart();
     }
 
     function selectTf(next) {
@@ -322,6 +323,7 @@
       el.setAttribute("aria-label", "Gráfico " + next);
       mark("data-chart-tf", next);
       clearSeries();
+      if (window.__aifRememberChart) window.__aifRememberChart();
     }
 
     if (card && !card.dataset.chartClicks) {

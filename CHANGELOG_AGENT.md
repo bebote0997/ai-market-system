@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-01 — el refresco del panel ya no borra el par ni la pestaña
+
+- Causa: `st.fragment(run_every="20s")` volvía a pintar todo el HTML, incluido el gráfico. El par y la temporalidad solo vivían en el DOM; el servidor siempre devolvía USDJPY y M5. Cada 20 s la página parecía recargarse y el gráfico volvía al par por defecto. `panel.js` sí guardaba la pestaña y el scroll, no el gráfico.
+- El cascarón se pinta una vez. El fragmento de 20 s solo publica los números (`aif-live-slot`) y el navegador los escribe en su sitio. Si se abre o se cierra una posición, se sustituye solo esa lista. El par, la temporalidad, la pestaña y el rango quedan en `sessionStorage` y en la URL (`replaceState`, sin recargar). Un reload del navegador los recupera, también en Safari. El P/G flotante del #125 sigue llegando por el sondeo del gráfico.
+- Sin cambio de env, estrategia, frenos, órdenes ni secretos.
+
+
 ## 2026-12-01 — el P/G flotante del gráfico se mueve con el bid/ask
 
 - Tras el #124 el flotante llegaba a `/chart`, pero solo se recalculaba dentro de `manage`. Fuera de la ventana de entrada eso ocurre cada ~15 min, y el sondeo de ~5 s reutilizaba el escritorio viejo.

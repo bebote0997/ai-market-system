@@ -81,28 +81,137 @@
   var tabKey = "aif-liquid-section";
   var scrollKey = "aif-liquid-scroll";
   var mainKey = "aif-liquid-main-scroll";
+  var chartKey = "aif-liquid-chart";
+  var tfKey = "aif-liquid-tf";
+  var rangeKey = "aif-liquid-range";
+  function writeUrl() {
+    try {
+      var params = new URLSearchParams(window.location.search);
+      var current = root.querySelector("[data-nav][aria-current='page']");
+      var chart = root.querySelector(".live-chart");
+      if (current) params.set("tab", current.getAttribute("data-nav") || "");
+      if (chart) {
+        params.set("chart", chart.getAttribute("data-symbol") || "");
+        params.set("tf", chart.getAttribute("data-timeframe") || "M5");
+      }
+      var next = window.location.pathname + "?" + params.toString() + window.location.hash;
+      window.history.replaceState(window.history.state, "", next);
+    } catch (err) {}
+  }
   function remember() {
     var current = root.querySelector("[data-nav][aria-current='page']");
     var main = root.querySelector(".main");
+    var chart = root.querySelector(".live-chart");
+    var range = root.querySelector("[data-range][aria-current='page']");
     try {
       if (current) sessionStorage.setItem(tabKey, current.getAttribute("data-nav"));
       sessionStorage.setItem(scrollKey, String(window.scrollY || 0));
       if (main) sessionStorage.setItem(mainKey, String(main.scrollTop || 0));
+      if (chart) {
+        sessionStorage.setItem(chartKey, chart.getAttribute("data-symbol") || "");
+        sessionStorage.setItem(tfKey, chart.getAttribute("data-timeframe") || "M5");
+      }
+      if (range) sessionStorage.setItem(rangeKey, range.getAttribute("data-range") || "30");
     } catch (err) {}
+    writeUrl();
+  }
+  window.__aifRememberChart = remember;
+  function restoreChart() {
+    var chart = root.querySelector(".live-chart");
+    if (!chart) return;
+    var symbol = "";
+    var tf = "";
+    try {
+      var params = new URLSearchParams(window.location.search);
+      symbol = params.get("chart") || sessionStorage.getItem(chartKey) || "";
+      tf = params.get("tf") || sessionStorage.getItem(tfKey) || "";
+    } catch (err) {}
+    symbol = String(symbol || "").toUpperCase();
+    tf = String(tf || "").toUpperCase();
+    var card = chart.closest(".live-chart-card") || root;
+    if (symbol && card.querySelector('[data-chart-symbol="' + symbol + '"]')) {
+      chart.setAttribute("data-symbol", symbol);
+      card.querySelectorAll("[data-chart-symbol]").forEach(function (btn) {
+        if ((btn.getAttribute("data-chart-symbol") || "").toUpperCase() === symbol) btn.setAttribute("aria-current", "page");
+        else btn.removeAttribute("aria-current");
+      });
+    }
+    if (tf && card.querySelector('[data-chart-tf="' + tf + '"]')) {
+      chart.setAttribute("data-timeframe", tf);
+      chart.setAttribute("aria-label", "Gráfico " + tf);
+      card.querySelectorAll("[data-chart-tf]").forEach(function (btn) {
+        if ((btn.getAttribute("data-chart-tf") || "").toUpperCase() === tf) btn.setAttribute("aria-current", "page");
+        else btn.removeAttribute("aria-current");
+      });
+    }
   }
   function restore() {
     var name = null;
     var y = 0;
     var inner = 0;
+    var range = null;
     try {
-      name = sessionStorage.getItem(tabKey);
+      var params = new URLSearchParams(window.location.search);
+      name = params.get("tab") || sessionStorage.getItem(tabKey);
       y = Number(sessionStorage.getItem(scrollKey) || "0");
       inner = Number(sessionStorage.getItem(mainKey) || "0");
+      range = sessionStorage.getItem(rangeKey);
     } catch (err) {}
     if (name === "Inicio" || name === "Posiciones" || name === "Historial" || name === "Riesgo" || name === "Sistema") show(name);
+    restoreChart();
+    if (range && root.querySelector('[data-range="' + range + '"]')) paint(range);
     var main = root.querySelector(".main");
     if (main && inner) main.scrollTop = inner;
     if (y) window.scrollTo(0, y);
+  }
+  function applyLive() {
+    var slot = document.getElementById("aif-live-slot");
+    if (!slot) return;
+    var raw = slot.getAttribute("data-live") || "";
+    if (!raw || raw === window.__aifLiveStamp) return;
+    var data;
+    try { data = JSON.parse(raw); } catch (err) { return; }
+    window.__aifLiveStamp = raw;
+    function paintKpi(key, item) {
+      if (!item) return;
+      root.querySelectorAll('[data-kpi="' + key + '"] .value').forEach(function (node) {
+        node.innerHTML = item.html || "";
+        node.className = "value" + (item.tone ? " " + item.tone : "");
+      });
+    }
+    var kpis = data.kpis || {};
+    Object.keys(kpis).forEach(function (key) { paintKpi(key, kpis[key]); });
+    paintKpi("positions-floating", data.positions_floating);
+    paintKpi("active", data.active);
+    var stamp = data.tickets != null ? String(data.tickets) : (data.rows || []).map(function (row) {
+      return row && row.ticket ? String(row.ticket) : "";
+    }).join("|");
+    function swapSlot(name, html) {
+      if (html == null) return;
+      root.querySelectorAll('[data-live-slot="' + name + '"]').forEach(function (box) {
+        if (box.getAttribute("data-tickets") === stamp) return;
+        box.innerHTML = html;
+        box.setAttribute("data-tickets", stamp);
+      });
+    }
+    swapSlot("positions", data.positions_html);
+    swapSlot("book", data.book_html);
+    (data.rows || []).forEach(function (row) {
+      if (!row || !row.ticket) return;
+      root.querySelectorAll('[data-ticket="' + row.ticket + '"][data-live-field="floating"]').forEach(function (node) {
+        node.textContent = row.floating || "";
+        node.className = row.tone || "";
+      });
+      root.querySelectorAll('[data-ticket="' + row.ticket + '"][data-live-field="current"]').forEach(function (node) {
+        node.textContent = row.current || "";
+      });
+    });
+  }
+  if (!window.__aifLiveWatch && typeof MutationObserver === "function") {
+    window.__aifLiveWatch = 1;
+    new MutationObserver(function () { applyLive(); }).observe(document.body, {
+      subtree: true, childList: true, attributes: true, attributeFilter: ["data-live"]
+    });
   }
   applyTheme();
   root.querySelectorAll("[data-theme-toggle]").forEach(function (toggle) {
@@ -122,9 +231,16 @@
       remember();
     });
   });
-  window.addEventListener("scroll", remember, {passive: true});
+  function rememberScroll() {
+    var main = root.querySelector(".main");
+    try {
+      sessionStorage.setItem(scrollKey, String(window.scrollY || 0));
+      if (main) sessionStorage.setItem(mainKey, String(main.scrollTop || 0));
+    } catch (err) {}
+  }
+  window.addEventListener("scroll", rememberScroll, {passive: true});
   var scroller = root.querySelector(".main");
-  if (scroller) scroller.addEventListener("scroll", remember, {passive: true});
+  if (scroller) scroller.addEventListener("scroll", rememberScroll, {passive: true});
   var burger = root.querySelector("[data-menu]");
   if (burger) burger.addEventListener("click", function () {
     menu(root.getAttribute("data-open") !== "1");
@@ -201,4 +317,8 @@
   });
   paint("30");
   restore();
+  applyLive();
+  root.querySelectorAll("[data-range]").forEach(function (button) {
+    button.addEventListener("click", remember);
+  });
 })();
