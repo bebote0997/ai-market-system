@@ -27,6 +27,10 @@
     root.removeAttribute("data-open");
     var bd = root.querySelector(".aif-backdrop");
     if (bd) bd.setAttribute("hidden", "");
+    if (name === "Posiciones" && window.__aifChartRefit) {
+      window.__aifChartRefit();
+      window.setTimeout(window.__aifChartRefit, 0);
+    }
   }
   function menu(open) {
     var bd = root.querySelector(".aif-backdrop");

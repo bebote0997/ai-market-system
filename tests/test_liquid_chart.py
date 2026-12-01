@@ -490,6 +490,14 @@ class PositionsChartTests(unittest.TestCase):
         self.assertIn("sin datos", source)
         self.assertIn("mercado cerrado · última vela", source)
         self.assertIn("method: \"GET\"", source)
+        self.assertIn("series.setData(next)", source)
+        self.assertIn("autoSize: false", source)
+        self.assertIn("chart.resize", source)
+        self.assertIn("el.clientWidth", source)
+        self.assertIn("lastBars[0].time", source)
+        self.assertIn("window.__aifChartRefit", source)
+        self.assertNotIn("slice(-130)", source)
+        self.assertNotIn("series.update", source)
         for banned in ("close_market", "mutate", "submit_plan", "open_market", "method: \"POST\"", "fetch("):
             if banned == "fetch(":
                 self.assertIn('fetch("/chart/"', source)
@@ -726,6 +734,26 @@ class TimeframeTests(unittest.TestCase):
         self.assertGreaterEqual(len(folded["candles"]), 1)
         for row in folded["candles"]:
             self.assertIn(datetime.fromisoformat(row["time"]).minute, (0, 15, 30, 45))
+
+    def test_an_open_chart_does_not_starve_the_other_pairs(self):
+        """A 5 s poll keeps one pair fresh. The other pairs still get the spare GETs."""
+        from urllib.parse import parse_qs
+        at = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
+        client = _Client(_bars(4, floor_m5_utc(at)))
+        cache = ChartCache(interval=0)
+        seen = []
+        for step in range(4):
+            when = at + timedelta(seconds=step)
+            cache.note("USDJPY", "M5", when)
+            client.paths.clear()
+            cache.refresh(when, client=client, quotes=_book(at), desk={"positions": [], "orders": []})
+            self.assertEqual(len(client.paths), 1)
+            query = parse_qs(client.paths[0].split("?", 1)[1])
+            seen.append((query["instrument"][0], query["timeframe"][0]))
+        self.assertEqual(seen[0], ("USDJPY", "M5"))
+        self.assertIn(("GBPUSD", "M5"), seen)
+        self.assertIn(("EURUSD", "M5"), seen)
+        self.assertEqual(sum(1 for item in seen if item == ("USDJPY", "M5")), 2)
 
     def test_a_stale_view_falls_back_to_the_m5_rotation(self):
         from urllib.parse import parse_qs
