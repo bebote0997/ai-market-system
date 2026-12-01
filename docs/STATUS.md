@@ -1,6 +1,8 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-11-30 (rama `cursor/chart-floating-profit-70f5`, sobre `9585772`). El P/G flotante bajo el gráfico salía 0.00 USC: el snapshot ya trae `profit`, pero `Position` no lo guardaba y el escritorio no lo copiaba. Ahora se lee del mismo snapshot (`profit` / `unrealized_pnl` / `floating_pnl`) y el panel lo muestra en el gráfico y en el P/G flotante, sin un GET nuevo. Sin cambio de env, estrategia, frenos ni órdenes._
+_Última actualización: 2026-12-01 (rama `cursor/chart-live-floating-70f5`, sobre `54b8f0b`). El P/G flotante del gráfico se recalcula en cada refresco con el bid/ask que ya está en memoria (`floating_pnl`, LONG al bid y SHORT al ask). Si no hay cotización fresca, se queda el profit del escritorio. El panel de 20 s lee ese mismo valor de la caché. Sin un GET nuevo ni un `manage` fuera de su ventana. Sin cambio de env, estrategia, frenos ni órdenes._
+
+_Anterior: 2026-11-30 (rama `cursor/chart-floating-profit-70f5`, sobre `9585772`). El P/G flotante bajo el gráfico salía 0.00 USC: el snapshot ya trae `profit`, pero `Position` no lo guardaba y el escritorio no lo copiaba. Ahora se lee del mismo snapshot (`profit` / `unrealized_pnl` / `floating_pnl`) y el panel lo muestra en el gráfico y en el P/G flotante, sin un GET nuevo. Sin cambio de env, estrategia, frenos ni órdenes._
 
 _Anterior: 2026-11-29 (rama `cursor/chart-sunday-span-70f5`, sobre `bce2f4e`). El domingo el GET de M5 pedía solo 12,5 h y caía entero en el hueco del fin de semana, así que Exness devolvía 0 velas y el gráfico salía «sin datos». Ahora pide 900 velas M5 (75 h) y guarda las 150 más recientes; M15 y H1 salen de esas. M1 pide como mucho 900 minutos. Sin cambio de env, estrategia, frenos ni secretos._
 

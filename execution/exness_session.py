@@ -162,7 +162,8 @@ class ExnessSession:
         client = getattr(transport, "_client", None)
         quotes = getattr(transport, "quotes", None)
         try:
-            cache.refresh(at, client=client, quotes=quotes, desk=getattr(self, "desk", None))
+            cache.refresh(at, client=client, quotes=quotes, desk=getattr(self, "desk", None),
+                          book=getattr(self.broker, "_read_cache", None))
         except Exception as exc:  # noqa: BLE001 - a chart read must not stop the poll
             LOG.warning("component=exness event=CHART_CACHE_FAILED error_type=%s detail=%s",
                         type(exc).__name__, safe_detail(exc))

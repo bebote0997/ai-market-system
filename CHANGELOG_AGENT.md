@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-01 — el P/G flotante del gráfico se mueve con el bid/ask
+
+- Tras el #124 el flotante llegaba a `/chart`, pero solo se recalculaba dentro de `manage`. Fuera de la ventana de entrada eso ocurre cada ~15 min, y el sondeo de ~5 s reutilizaba el escritorio viejo.
+- Cada refresco del gráfico marca la posición abierta con `floating_pnl` y la cotización que ya está en memoria (LONG al bid, SHORT al ask). Sin cotización fresca se conserva el profit del escritorio. El fragmento de 20 s del panel lee ese mismo valor de `chart_feed`. Sin un GET nuevo y sin llamar a `manage` fuera de su ventana.
+- Sin cambio de env, estrategia, frenos, órdenes ni secretos.
+
+
 ## 2026-11-30 — el P/G flotante del gráfico sale del snapshot
 
 - Causa: la línea bajo el gráfico (`chart.js` `money()`) pintaba «0.00 USC». `Position` no tenía `profit` y `desk_from_book` no lo copiaba, así que `position_from_desk` recibía `None`.

@@ -772,6 +772,47 @@ def _brake_state_line(flags, brakes, equity, currency):
     return f"equity {shown} · límite diario {money_line(brakes.get('daily'), 'USC')} · freno {halt}"
 
 
+def apply_chart_feed(view, raw):
+    """Put the chart cache's recomputed floating P/L on the panel rows. No broker read."""
+    if not isinstance(view, dict):
+        return view
+    positions = view.get("positions")
+    if not isinstance(positions, dict) or positions.get("state") != "rows":
+        return view
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return view
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return view
+    symbols = payload.get("symbols") if isinstance(payload, dict) else None
+    if not isinstance(symbols, dict):
+        return view
+    currency = view.get("currency") or "USC"
+    profits = []
+    rows = positions.get("rows") or []
+    priced = 0
+    for row in rows:
+        symbol = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
+        block = symbols.get(symbol)
+        held = block.get("position") if isinstance(block, dict) else None
+        if not isinstance(held, dict):
+            continue
+        amount = _money(held.get("floating"))
+        if amount is None:
+            continue
+        text, tone = _signed(amount, currency)
+        row["floating"] = text
+        row["floating_tone"] = tone
+        profits.append(amount)
+        priced += 1
+    if rows and priced == len(rows):
+        text, tone = _signed(sum(profits, Decimal(0)), currency)
+        positions["floating"] = text
+        positions["floating_tone"] = tone
+    return view
+
+
 def _apply_marks(positions, marks, currency):
     """Precio y P/L flotante de una lectura ya hecha. No inventa un precio que no vino."""
     if not isinstance(marks, dict) or not isinstance(positions, dict):

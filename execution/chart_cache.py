@@ -414,7 +414,7 @@ class ChartCache:
         body = {"symbols": symbols}
         store.set_flag(FLAG, json.dumps(body, separators=(",", ":"), ensure_ascii=True))
 
-    def refresh(self, at, *, client=None, quotes=None, desk=None):
+    def refresh(self, at, *, client=None, quotes=None, desk=None, book=None):
         if not _aware(at):
             return
         with self._lock:
@@ -422,7 +422,37 @@ class ChartCache:
             if isinstance(desk, dict):
                 for symbol in chart_symbols():
                     self._position[symbol] = position_from_desk(symbol, desk)
+                    self._reprice(symbol, book)
             self._pull(at, client)
+
+    def _reprice(self, symbol, book):
+        """Mark an open position from the quote already in memory. No broker read.
+
+        LONG uses the bid and SHORT the ask, the same way ``floating_pnl`` does.
+        A stale or missing quote leaves the desk profit in place.
+        """
+        position = self._position.get(symbol)
+        if position is None or book is None or self._stale.get(symbol, True):
+            return
+        bid, ask = self._bid.get(symbol), self._ask.get(symbol)
+        if bid is None or ask is None:
+            return
+        row = next((item for item in getattr(book, "positions", ()) or ()
+                    if str(getattr(item, "symbol", "") or "") == symbol), None)
+        if row is None:
+            return
+        side = getattr(row, "side", None)
+        try:
+            mark = Decimal(bid) if side == "LONG" else Decimal(ask) if side == "SHORT" else None
+        except (ArithmeticError, ValueError):
+            return
+        specs = getattr(book, "specs", None)
+        spec = specs.get(symbol) if isinstance(specs, dict) else None
+        from execution.exness_sizing import floating_pnl
+        profit = floating_pnl(side, getattr(row, "price", None), mark, getattr(row, "volume", None), spec)
+        if profit is None:
+            return
+        position["floating"] = format(profit, "f")
 
     def _observe(self, at, quotes):
         boundary = floor_m5_utc(at)

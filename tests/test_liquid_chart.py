@@ -844,5 +844,99 @@ class TimeframeTests(unittest.TestCase):
         self.assertIn("query_string", inspect.getsource(ChartFeedMiddleware.__call__))
 
 
+class LiveFloatingTests(unittest.TestCase):
+    """A tick already in memory moves the floating P/L. No new snapshot read."""
+
+    def _spec(self):
+        from execution.exness_sizing import InstrumentSpec
+        return InstrumentSpec(Decimal("0.01"), Decimal("0.01"), 5, Decimal("1000"), Decimal("100"))
+
+    def _held(self, symbol, side, entry="1.08000"):
+        from execution.exness_transport import Position
+        return Position("55", symbol, side, Decimal("0.01"), Decimal(entry))
+
+    def _book(self, quotes, *rows):
+        return type("B", (), {"positions": rows, "specs": {row.symbol: self._spec() for row in rows},
+                              "quotes": quotes})()
+
+    def _desk(self, symbol, side, profit):
+        return {"positions": [{
+            "position_id": "55", "instrument": symbol, "side": side, "volume": "0.01",
+            "open_price": "1.08000", "profit": profit,
+        }], "orders": []}
+
+    def _expected(self, side, entry, mark):
+        from execution.exness_sizing import floating_pnl
+        return format(floating_pnl(side, Decimal(entry), Decimal(mark), Decimal("0.01"), self._spec()), "f")
+
+    def test_a_tick_changes_the_chart_floating_without_a_new_read(self):
+        from execution.exness_stream import QuoteBook
+        quotes = QuoteBook()
+        long_row = self._held("EURUSD", "LONG")
+        book = self._book(quotes, long_row)
+        desk = self._desk("EURUSD", "LONG", "9.99")
+        cache = ChartCache()
+        quotes.note_tick(Decimal("1.08100"), Decimal("1.08120"), NOW, symbol="EURUSD")
+        cache.refresh(NOW, client=None, quotes=quotes, desk=desk, book=book)
+        first = self._expected("LONG", "1.08000", "1.08100")
+        self.assertEqual(cache.view("EURUSD")["position"]["floating"], first)
+        self.assertNotEqual(first, "9.99")
+        quotes.note_tick(Decimal("1.08200"), Decimal("1.08220"), NOW + timedelta(seconds=5), symbol="EURUSD")
+        cache.refresh(NOW + timedelta(seconds=5), client=None, quotes=quotes, desk=desk, book=book)
+        second = self._expected("LONG", "1.08000", "1.08200")
+        self.assertNotEqual(second, first)
+        self.assertGreater(Decimal(second), 0)
+        env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true"}
+        status, raw = answer("GET", "/chart/EURUSD.json", _headers(_token(NOW.timestamp())), env,
+                             now=NOW.timestamp(), cache=cache)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw.decode("ascii"))["position"]["floating"], second)
+
+    def test_no_position_has_no_floating_and_a_stale_quote_keeps_the_desk(self):
+        from execution.exness_stream import QuoteBook
+        quotes = QuoteBook()
+        quotes.note_tick(Decimal("1.08100"), Decimal("1.08120"), NOW, symbol="EURUSD")
+        cache = ChartCache()
+        cache.refresh(NOW, client=None, quotes=quotes, desk={"positions": [], "orders": []}, book=self._book(quotes))
+        self.assertIsNone(cache.view("EURUSD")["position"])
+        held = self._held("EURUSD", "LONG")
+        desk = self._desk("EURUSD", "LONG", "9.99")
+        book = self._book(quotes, held)
+        quotes.mark_disconnected()
+        cache.refresh(NOW + timedelta(seconds=5), client=None, quotes=quotes, desk=desk, book=book)
+        self.assertEqual(cache.view("EURUSD")["position"]["floating"], "9.99")
+        empty = QuoteBook()
+        cache.refresh(NOW + timedelta(seconds=10), client=None, quotes=empty, desk=desk, book=self._book(empty, held))
+        self.assertEqual(cache.view("EURUSD")["position"]["floating"], "9.99")
+
+    def test_long_and_short_signs_follow_floating_pnl(self):
+        from execution.exness_stream import QuoteBook
+        quotes = QuoteBook()
+        long_row = self._held("EURUSD", "LONG")
+        short_row = self._held("GBPUSD", "SHORT")
+        book = self._book(quotes, long_row, short_row)
+        desk = {"positions": [
+            {"position_id": "55", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",
+             "open_price": "1.08000", "profit": "0"},
+            {"position_id": "56", "instrument": "GBPUSD", "side": "SHORT", "volume": "0.01",
+             "open_price": "1.08000", "profit": "0"},
+        ], "orders": []}
+        quotes.note_tick(Decimal("1.08100"), Decimal("1.08120"), NOW, symbol="EURUSD")
+        quotes.note_tick(Decimal("1.07900"), Decimal("1.07920"), NOW, symbol="GBPUSD")
+        cache = ChartCache()
+        cache.refresh(NOW, client=None, quotes=quotes, desk=desk, book=book)
+        long_pnl = Decimal(cache.view("EURUSD")["position"]["floating"])
+        short_pnl = Decimal(cache.view("GBPUSD")["position"]["floating"])
+        self.assertGreater(long_pnl, 0)
+        self.assertEqual(cache.view("EURUSD")["position"]["floating"], self._expected("LONG", "1.08000", "1.08100"))
+        self.assertGreater(short_pnl, 0)
+        self.assertEqual(cache.view("GBPUSD")["position"]["floating"], self._expected("SHORT", "1.08000", "1.07920"))
+        quotes.note_tick(Decimal("1.07900"), Decimal("1.07920"), NOW, symbol="EURUSD")
+        quotes.note_tick(Decimal("1.08100"), Decimal("1.08120"), NOW, symbol="GBPUSD")
+        cache.refresh(NOW + timedelta(seconds=5), client=None, quotes=quotes, desk=desk, book=book)
+        self.assertLess(Decimal(cache.view("EURUSD")["position"]["floating"]), 0)
+        self.assertLess(Decimal(cache.view("GBPUSD")["position"]["floating"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
