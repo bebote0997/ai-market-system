@@ -43,6 +43,7 @@ class RefreshTests(unittest.TestCase):
         self.assertIn("sessionStorage", script)
         self.assertIn("replaceState", script)
         self.assertIn("aif-live-slot", script)
+        self.assertIn("__aifChartRefit", script)
         self.assertIn('params.get("chart") || sessionStorage.getItem(chartKey)', script)
         self.assertIn('data-live-slot="', script)
         self.assertNotIn("location.reload", script)

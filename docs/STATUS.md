@@ -1,6 +1,8 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-12-01 (rama `cursor/liquid-keep-selection-70f5`, sobre `ae71a41`). El panel ya no reescribe todo el HTML cada 20 s. El gráfico, el par y la temporalidad se quedan; solo se actualizan los números y, si cambia el libro, la lista de posiciones. La selección también queda en sessionStorage y en la URL. Sin cambio de env, estrategia, frenos ni órdenes._
+_Última actualización: 2026-12-01 (rama `cursor/chart-history-rotation-70f5`, sobre `23c617b`). El gráfico pinta otra vez las velas que ya están en la caché: el canvas se redimensiona al salir de una pestaña oculta y el rango va de la primera vela a la última. El par en pantalla ya no se queda con todos los GET de velas; los otros pares siguen su turno de M5. Sin cambio de env, estrategia, frenos ni órdenes._
+
+_Anterior: 2026-12-01 (rama `cursor/liquid-keep-selection-70f5`, sobre `ae71a41`, merge `23c617b`). El panel ya no reescribe todo el HTML cada 20 s. El gráfico, el par y la temporalidad se quedan; solo se actualizan los números y, si cambia el libro, la lista de posiciones. La selección también queda en sessionStorage y en la URL. Sin cambio de env, estrategia, frenos ni órdenes._
 
 _Anterior: 2026-12-01 (rama `cursor/chart-live-floating-70f5`, sobre `54b8f0b`). El P/G flotante del gráfico se recalcula en cada refresco con el bid/ask que ya está en memoria (`floating_pnl`, LONG al bid y SHORT al ask). Si no hay cotización fresca, se queda el profit del escritorio. El panel de 20 s lee ese mismo valor de la caché. Sin un GET nuevo ni un `manage` fuera de su ventana. Sin cambio de env, estrategia, frenos ni órdenes._
 

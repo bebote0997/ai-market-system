@@ -10,7 +10,8 @@ request spans ``MAX_CANDLE_BARS`` (900 bars, 75 hours) so a Sunday read still
 reaches Friday; only the latest ``CLOSED_BARS`` are kept. M15 and H1 are
 built from those M5 bars, so they do not take a request. M1 is its own GET,
 at most 900 one-minute bars, and only while the panel is showing M1 for that
-pair. The call goes
+pair. The on-screen pair takes every other GET; the ones in between walk the
+other pairs' M5, so an open chart does not freeze them. The call goes
 through the same ``ExnessClient`` as the cycle, so the 2/s candle window is
 shared. If that window is already full, this refresh does not send. During
 London ``[02:00, 05:00)`` America/New_York and the first five minutes of the
@@ -46,7 +47,7 @@ FLAG = "chart_feed"
 VIEW_FLAG = "chart_view"
 CLOSED_BARS = 150
 GAP_SECONDS = 30  # one candle GET per gap; the next pair waits its turn
-VIEW_FRESH_SECONDS = 90  # a panel poll is 5 s; after this the cache walks every pair again
+VIEW_FRESH_SECONDS = 90  # on-screen pair takes every other GET; after this, every GET walks the roster
 TIMEFRAMES = ("M1", "M5", "M15", "H1")
 DEFAULT_TIMEFRAME = "M5"
 _M5_PER_BAR = {"M15": 3, "H1": 12}
@@ -363,6 +364,8 @@ class ChartCache:
         self._last_get = None
         self._turn = 0
         self._want = None
+        self._served_want = None
+        self._prefer_want = False
         self._lock = RLock()
 
     def note(self, symbol, timeframe, at):
@@ -536,15 +539,28 @@ class ChartCache:
         if not symbols:
             return
         want = self._fresh_want(at)
-        if want is not None:
+        # The open chart polls every 5 s, so its view never ages out. It still gets
+        # every other GET (M1 only while that is on screen). The GETs in between
+        # walk the other pairs' M5. One request per interval, same as before.
+        if want is None:
+            self._served_want = None
+        serve_on_screen = want is not None and (want != self._served_want or self._prefer_want)
+        if serve_on_screen:
             symbol, shown = want
             timeframe = "M1" if shown == "M1" else "M5"
+            self._served_want = want
+            self._prefer_want = False
         else:
-            live = [symbol for symbol in symbols if not self._stale.get(symbol, True)]
-            roster = live or list(symbols)
+            if want is None:
+                live = [symbol for symbol in symbols if not self._stale.get(symbol, True)]
+                roster = live or list(symbols)
+            else:
+                roster = [symbol for symbol in symbols if symbol != want[0]] or list(symbols)
             symbol = roster[self._turn % len(roster)]
             timeframe = "M5"
             self._turn += 1
+            if want is not None:
+                self._prefer_want = True
         account = getattr(client, "account_id", None)
         if not isinstance(account, str) or not account.isdigit():
             return

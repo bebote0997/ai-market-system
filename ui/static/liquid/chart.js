@@ -173,7 +173,11 @@
     var requestId = 0;
     var colors = themeColors();
     var chart = api.createChart(el, {
-      autoSize: true,
+      // autoSize ignores resize() and stays 0×0 if the tab was hidden at bind.
+      // The 20 s shell used to rebuild the chart after the tab was showing.
+      autoSize: false,
+      width: el.clientWidth || 320,
+      height: el.clientHeight || 260,
       layout: {
         background: { type: "solid", color: "transparent" },
         textColor: colors.ink,
@@ -206,7 +210,33 @@
     });
     var lines = [];
     var lastBars = [];
+    var sized = {w: 0, h: 0};
     window.__aifChart = chart;
+
+    function barPad() {
+      return timeframe === "M1" ? 60 : timeframe === "M15" ? 900 : timeframe === "H1" ? 3600 : 300;
+    }
+
+    function reveal() {
+      var w = el.clientWidth || 0;
+      var h = el.clientHeight || 0;
+      if (w < 2 || h < 2 || !lastBars.length) return;
+      if (w !== sized.w || h !== sized.h) {
+        sized = {w: w, h: h};
+        try { chart.resize(w, h); } catch (err) {}
+      }
+      try {
+        chart.timeScale().setVisibleRange({
+          from: lastBars[0].time,
+          to: lastBars[lastBars.length - 1].time + barPad()
+        });
+      } catch (err) {}
+    }
+    window.__aifChartRefit = function () {
+      if (window.__aifChart !== chart) return;
+      sized = {w: 0, h: 0};
+      reveal();
+    };
 
     function scaleMargins() {
       var narrow = (el.clientWidth || window.innerWidth || 1280) <= 414;
@@ -280,11 +310,7 @@
       if (next.length) {
         series.setData(next);
         lastBars = next;
-        var vis = next.slice(-130);
-        var pad = timeframe === "M1" ? 60 : timeframe === "M15" ? 900 : timeframe === "H1" ? 3600 : 300;
-        try {
-          chart.timeScale().setVisibleRange({ from: vis[0].time, to: next[next.length - 1].time + pad });
-        } catch (err) {}
+        reveal();
       }
       drawLines(data.position || null);
       setPosition(data.position || null);
@@ -370,6 +396,9 @@
 
     tick();
     window.__aifChartTimer = setInterval(tick, POLL_MS);
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(function () { reveal(); }).observe(el);
+    }
 
     if (!window.__aifChartThemeWatch && typeof MutationObserver === "function") {
       window.__aifChartThemeWatch = 1;

@@ -1,5 +1,14 @@
 # Agent Changelog
 
+## 2026-12-01 — el gráfico vuelve a pintar el historial y no congela los otros pares
+
+- Causa 1: tras el #126 el gráfico se crea una sola vez. `autoSize: true` ignora `resize()` y, si la pestaña estaba oculta (o el hueco medía 0), el canvas se quedaba en 0×0. `setVisibleRange` solo enseñaba las últimas 130 velas y, con ancho 0, no se veía el historial. El GET de 5 s ya trae las 150 velas (`setData`, no un append). El servidor seguía logueando `candles=150`.
+- El canvas se mide con el ancho real (`autoSize: false` y `chart.resize`). Al mostrar Posiciones, y en cada sondeo, el rango visible va de la primera vela a la última. Cambiar de par o de temporalidad sigue pidiendo el JSON completo.
+- Causa 2: el sondeo de 5 s deja la vista «fresca» para siempre (`VIEW_FRESH_SECONDS`). `_pull` le daba el único GET de 30 s a ese par, así que EURUSD y GBPUSD dejaban de salir en `CHART_CACHE`. Antes el HTML se destruía cada 20 s y la vista caducaba, y el turno volvía a recorrer los tres.
+- El par en pantalla sigue llevándose un GET de cada dos (M1 solo si está en pantalla). El otro GET recorre el M5 de los demás. Sigue siendo un pedido cada 30 s.
+- Sin cambio de env, estrategia, frenos, órdenes ni secretos.
+
+
 ## 2026-12-01 — el refresco del panel ya no borra el par ni la pestaña
 
 - Causa: `st.fragment(run_every="20s")` volvía a pintar todo el HTML, incluido el gráfico. El par y la temporalidad solo vivían en el DOM; el servidor siempre devolvía USDJPY y M5. Cada 20 s la página parecía recargarse y el gráfico volvía al par por defecto. `panel.js` sí guardaba la pestaña y el scroll, no el gráfico.
