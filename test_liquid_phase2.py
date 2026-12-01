@@ -32,12 +32,77 @@ class RefreshTests(unittest.TestCase):
         page = (ROOT / "ui/liquid/page.py").read_text(encoding="utf-8")
         script = (ROOT / "ui/static/liquid/panel.js").read_text(encoding="utf-8")
         self.assertIn('run_every="20s"', page)
-        self.assertIn("fragment(load(", page)
+        self.assertIn("live_island(load(", page)
+        self.assertLess(page.index("st.markdown(_CHROME"), page.index("body = fragment(load("))
+        self.assertLess(page.index("body = fragment(load("), page.index("def _tick"))
+        self.assertIn('paint(run_every="20s")(_tick)()', page)
         self.assertIn("aif-liquid-section", script)
+        self.assertIn("aif-liquid-chart", script)
+        self.assertIn("aif-liquid-tf", script)
         self.assertIn("aif-liquid-scroll", script)
         self.assertIn("sessionStorage", script)
+        self.assertIn("replaceState", script)
+        self.assertIn("aif-live-slot", script)
+        self.assertIn('params.get("chart") || sessionStorage.getItem(chartKey)', script)
+        self.assertIn('data-live-slot="', script)
         self.assertNotIn("location.reload", script)
         self.assertNotIn("location.href", script)
+
+    def test_the_shell_keeps_the_pair_and_the_tick_is_only_numbers(self):
+        from ui.liquid.page import render
+        from ui.liquid.render import fragment, live_island
+        from test_liquid_glass import _view
+        view = _view()
+        shell = fragment(view, section="Posiciones", chart_symbol="EURUSD", chart_tf="M15")
+        island = live_island(view)
+        self.assertIn('data-symbol="EURUSD"', shell)
+        self.assertIn('data-timeframe="M15"', shell)
+        self.assertIn('data-chart-tf="M15" aria-current="page"', shell)
+        self.assertIn("live-chart", shell)
+        self.assertNotIn("live-chart", island)
+        self.assertIn('data-live-slot="positions"', shell)
+        self.assertIn('id="aif-live-slot"', island)
+        self.assertIn("positions_floating", island)
+        self.assertIn("positions_html", island)
+        self.assertIn("book_html", island)
+        self.assertNotIn("<script", island)
+
+        class State(dict):
+            pass
+
+        drawn = []
+
+        class App:
+            def __init__(self):
+                self.session_state = State()
+                self.query_params = {"tab": "Posiciones", "chart": "EURUSD", "tf": "M15"}
+
+            def markdown(self, body, **kwargs):
+                drawn.append(body)
+
+            def html(self, body, **kwargs):
+                drawn.append(body)
+
+            def fragment(self, **kwargs):
+                self.ran_every = kwargs.get("run_every")
+
+                def wrap(fn):
+                    def inner():
+                        fn()
+                    return inner
+                return wrap
+
+        app = App()
+        render(app, "Inicio")
+        self.assertEqual(app.ran_every, "20s")
+        self.assertEqual(app.session_state["liquid_chart"], "EURUSD")
+        self.assertEqual(app.session_state["liquid_tf"], "M15")
+        self.assertEqual(app.session_state["liquid_tab"], "Posiciones")
+        shells = [piece for piece in drawn if "live-chart" in piece]
+        islands = [piece for piece in drawn if piece.startswith("<div id=\"aif-live-slot\"")]
+        self.assertEqual(len(shells), 1)
+        self.assertEqual(len(islands), 1)
+        self.assertLess(drawn.index(shells[0]), drawn.index(islands[0]))
 
 
 class FloatingTests(unittest.TestCase):

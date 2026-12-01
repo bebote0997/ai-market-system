@@ -84,20 +84,48 @@ def _draw(st, body):
         st.markdown(body, unsafe_allow_html=True)
 
 
+def _choice(st, name, fallback, allowed):
+    """Query param, then session state. The browser also keeps the same keys in sessionStorage."""
+    params = getattr(st, "query_params", None)
+    raw = None
+    if params is not None:
+        try:
+            raw = params.get(name)
+        except Exception:  # noqa: BLE001
+            raw = None
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else None
+    state = getattr(st, "session_state", None)
+    if not isinstance(raw, str) or raw not in allowed:
+        saved = state.get("liquid_" + name) if isinstance(state, dict) or hasattr(state, "get") else None
+        raw = saved if isinstance(saved, str) and saved in allowed else fallback
+    if state is not None:
+        try:
+            state["liquid_" + name] = raw
+        except Exception:  # noqa: BLE001
+            pass
+    return raw
+
+
 def render(st, section):
-    """Panel a sangre. Se refresca cada 20 s sin tocar la pestaña ni el scroll del navegador."""
+    """Shell once. Every 20 s only the live numbers are replaced, not the chart or the tab."""
+    from execution.chart_cache import TIMEFRAMES, chart_symbols
     from ui.liquid.live import panel_marks
-    from ui.liquid.render import fragment
+    from ui.liquid.render import fragment, live_island
     st.markdown(_CHROME, unsafe_allow_html=True)
-    chosen = section if section in PAGES else "Inicio"
+    symbols = chart_symbols()
+    tab = _choice(st, "tab", section if section in PAGES else "Inicio", PAGES)
+    symbol = _choice(st, "chart", symbols[0] if symbols else "", symbols)
+    timeframe = _choice(st, "tf", "M5", TIMEFRAMES)
+    body = fragment(load(live_reader=panel_marks), section=tab, chart_symbol=symbol, chart_tf=timeframe)
+    _draw(st, body)
 
-    def _paint():
-        body = fragment(load(live_reader=panel_marks), section=chosen)
-        _draw(st, body)
+    def _tick():
+        _draw(st, live_island(load(live_reader=panel_marks)))
 
-    # El fragmento vuelve a leer la foto. El script del panel restaura pestaña y scroll.
+    # The fragment replaces only the data island. The chart keeps its pair and timeframe.
     paint = getattr(st, "fragment", None)
     if callable(paint):
-        paint(run_every="20s")(_paint)()
+        paint(run_every="20s")(_tick)()
     else:
-        _paint()
+        _tick()

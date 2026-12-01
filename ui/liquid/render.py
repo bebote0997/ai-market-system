@@ -1,6 +1,7 @@
 """Pantallas Liquid Glass estáticas. Sin movimiento. Navegación, tema, filtros y CSV quedan en el navegador."""
 import base64
 import hashlib
+import json
 from decimal import Decimal
 from functools import lru_cache
 from html import escape
@@ -149,11 +150,12 @@ def _value(text):
     return _e(raw)
 
 
-def _kpi(label, item):
+def _kpi(label, item, key=""):
     tone = item.get("tone") if item.get("tone") in ("pos", "neg") else ""
     minor = f'<div class="minor">{_e(item.get("minor"))}</div>' if item.get("minor") else ""
     note = f'<div class="hint">{_e(item["note"])}</div>' if item.get("note") else ""
-    return (f'<article class="card kpi"><div class="label">{_e(label)}</div>'
+    marker = f' data-kpi="{_e(key)}"' if key else ""
+    return (f'<article class="card kpi"{marker}><div class="label">{_e(label)}</div>'
             f'<div class="value {tone}">{_value(item.get("main") or item["text"])}</div>{minor}'
             f'<div class="hint">{_e(item["sub"])}</div>{note}</article>')
 
@@ -181,7 +183,7 @@ def _position_cards(rows):
         cards.append(_mini(title, (
             ("Lotes", _e(row["lots"])), ("Entrada", _e(row["entry"])), ("Precio actual", _e(row["current"])),
             ("SL", _e(row["sl"])), ("TP", _e(row["tp"])),
-            ("P/L flotante", f'<span class="{_e(row["floating_tone"])}">{_e(row["floating"])}</span>'),
+            ("P/L flotante", f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}">{_e(row["floating"])}</span>'),
             ("Ticket", _e(row["ticket"])), ("Cierre programado", _e(row["close"])),
         )))
     return f'<div class="row-cards">{"".join(cards)}</div>'
@@ -212,7 +214,7 @@ def _positions_table(rows, trades=False):
     for row in rows:
         cells = [_td(_e(row["symbol"])), _td(_side(row)), _td(_e(row["lots"])), _td(_e(row["entry"])),
                  _td(_e(row["current"])), _td(_e(row["sl"])), _td(_e(row["tp"])),
-                 _td(f'<span class="{_e(row["floating_tone"])}">{_e(row["floating"])}</span>')]
+                 _td(f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}">{_e(row["floating"])}</span>')]
         if not trades:
             cells += [_td(_e(row["ticket"]), True), _td(_e(row["close"]), True)]
         built.append(cells)
@@ -243,20 +245,24 @@ def _trade_table(rows, tagged=False):
             + _trade_cards(rows))
 
 
-def _positions_card(view, link=False):
+def _book_body(view):
+    """Inicio position list. The 20 s island replaces this markup, not the chart."""
     block = view["positions"]
     if block["state"] == "empty":
-        body = (f'<div class="empty"><i aria-hidden="true">▤</i><b>Sin posiciones abiertas</b>'
+        return (f'<div class="empty"><i aria-hidden="true">▤</i><b>Sin posiciones abiertas</b>'
                 f'<span class="hint">Libro: {_e(view["kpis"]["equity"]["sub"])}</span></div>')
-    elif block["state"] == "closed":
-        body = f'<div class="empty"><i aria-hidden="true">☾</i><b>{_e(block["note"])}</b></div>'
-    elif block["state"] != "rows":
-        body = f'<p class="na">{_e(MISSING)}</p><p class="hint">{_e(block["note"])}</p>'
-    else:
-        note = f'<p class="hint">{_e(block["note"])}</p>' if block["note"] else ""
-        body = note + _positions_table(block["rows"])
+    if block["state"] == "closed":
+        return f'<div class="empty"><i aria-hidden="true">☾</i><b>{_e(block["note"])}</b></div>'
+    if block["state"] != "rows":
+        return f'<p class="na">{_e(MISSING)}</p><p class="hint">{_e(block["note"])}</p>'
+    note = f'<p class="hint">{_e(block["note"])}</p>' if block["note"] else ""
+    return note + _positions_table(block["rows"])
+
+
+def _positions_card(view, link=False):
     link_html = '<button type="button" class="linkish" data-nav="Posiciones">Ver todas →</button>' if link else ""
-    return f'<article class="card"><h2 class="with-link"><span>Posiciones abiertas</span>{link_html}</h2>{body}</article>'
+    return (f'<article class="card"><h2 class="with-link"><span>Posiciones abiertas</span>{link_html}</h2>'
+            f'{_live_slot("book", view, _book_body(view))}</article>')
 
 
 def _steps(steps, horizontal=False, pills=True):
@@ -378,7 +384,7 @@ def _config(view):
 def _kpis(view, keys, kind="five"):
     labels = {"balance": "Balance", "equity": "Equity", "today": "P/L de hoy", "total": "P/L total",
               "cycle": "Día del ciclo", "trades": "Operaciones"}
-    return f'<div class="kpis {kind}">{"".join(_kpi(labels[key], view["kpis"][key]) for key in keys)}</div>'
+    return f'<div class="kpis {kind}">{"".join(_kpi(labels[key], view["kpis"][key], key) for key in keys)}</div>'
 
 
 def _inicio(view):
@@ -408,34 +414,42 @@ def _chart_default_symbol(view):
     return symbols[0] if symbols else ""
 
 
-def _live_chart_card(view):
+def _live_chart_card(view, symbol=None, timeframe=None):
     symbols = chart_symbols()
-    chosen = _chart_default_symbol(view)
+    chosen = symbol if symbol in symbols else _chart_default_symbol(view)
+    frame = timeframe if timeframe in TIMEFRAMES else DEFAULT_TIMEFRAME
     buttons = "".join(
-        f'<button type="button" data-chart-symbol="{_e(symbol)}"'
-        f'{" aria-current=\"page\"" if symbol == chosen else ""}>{_e(symbol)}</button>'
-        for symbol in symbols)
+        f'<button type="button" data-chart-symbol="{_e(name)}"'
+        f'{" aria-current=\"page\"" if name == chosen else ""}>{_e(name)}</button>'
+        for name in symbols)
     frames = "".join(
-        f'<button type="button" data-chart-tf="{tf}"'
-        f'{" aria-current=\"page\"" if tf == DEFAULT_TIMEFRAME else ""}>{tf}</button>'
-        for tf in TIMEFRAMES)
+        f'<button type="button" data-chart-tf="{name}"'
+        f'{" aria-current=\"page\"" if name == frame else ""}>{name}</button>'
+        for name in TIMEFRAMES)
     return (
         '<article class="card live-chart-card"><h2>Gráfico en vivo</h2>'
         f'<div class="chart-toolbar"><div class="filters">{buttons}</div>'
         f'<div class="filters">{frames}</div>'
         '<p class="hint chart-status" data-chart-status></p></div>'
         '<p class="hint chart-position" data-chart-position>Sin posición · 0.00 USC</p>'
-        f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{DEFAULT_TIMEFRAME}" '
-        f'role="img" aria-label="Gráfico {DEFAULT_TIMEFRAME}"></div>'
+        f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{_e(frame)}" '
+        f'role="img" aria-label="Gráfico {_e(frame)}"></div>'
         '<p class="chart-note">Powered by <a href="https://www.tradingview.com" '
         'target="_blank" rel="noopener noreferrer">TradingView</a></p></article>'
     )
 
 
-def _positions_page(view):
+def _ticket_stamp(view):
+    rows = (view.get("positions") or {}).get("rows") or []
+    return "|".join(str(row.get("ticket") or "") for row in rows if isinstance(row, dict))
+
+
+def _live_slot(name, view, body):
+    return f'<div data-live-slot="{name}" data-tickets="{_e(_ticket_stamp(view))}">{body}</div>'
+
+
+def _positions_body(view):
     block = view["positions"]
-    head = (f'<div class="kpis three">{_kpi("P/L flotante", {"text": block["floating"], "main": block["floating"], "sub": "Suma de las abiertas", "tone": block["floating_tone"], "minor": ""})}'
-            f'{_kpi("Operaciones activas", {"text": view["active"], "main": view["active"], "sub": "Libro del panel", "tone": "", "minor": ""})}</div>')
     if block["state"] == "empty":
         body = '<article class="card"><h2>Posiciones</h2><p class="hint">Sin posiciones abiertas.</p></article>'
     elif block["state"] == "closed":
@@ -448,10 +462,24 @@ def _positions_page(view):
             fields = (("Par", row["symbol"]), ("Lado", row["side"]), ("Lotes", row["lots"]), ("Entrada", row["entry"]),
                       ("Precio actual", row["current"]), ("SL", row["sl"]), ("TP", row["tp"]),
                       ("P/L flotante", row["floating"]), ("Ticket", row["ticket"]), ("Cierre programado", row["close"]))
-            lines = "".join(f'<span>{_e(label)}</span><b>{_e(value)}</b>' for label, value in fields)
-            cards.append(f'<article class="card"><h2>{_e(row["symbol"])}</h2><div class="kv">{lines}</div></article>')
+            lines = []
+            for label, value in fields:
+                extra = ""
+                if label == "P/L flotante":
+                    extra = f' data-live-field="floating" data-ticket="{_e(row["ticket"])}" class="{_e(row["floating_tone"])}"'
+                elif label == "Precio actual":
+                    extra = f' data-live-field="current" data-ticket="{_e(row["ticket"])}"'
+                lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>')
+            cards.append(f'<article class="card"><h2>{_e(row["symbol"])}</h2><div class="kv">{"".join(lines)}</div></article>')
         body = "".join(cards)
-    return head + _live_chart_card(view) + body
+    return body
+
+
+def _positions_page(view, chart_symbol=None, chart_tf=None):
+    block = view["positions"]
+    head = (f'<div class="kpis three">{_kpi("P/L flotante", {"text": block["floating"], "main": block["floating"], "sub": "Suma de las abiertas", "tone": block["floating_tone"], "minor": ""}, "positions-floating")}'
+            f'{_kpi("Operaciones activas", {"text": view["active"], "main": view["active"], "sub": "Libro del panel", "tone": "", "minor": ""}, "active")}</div>')
+    return head + _live_chart_card(view, chart_symbol, chart_tf) + _live_slot("positions", view, _positions_body(view))
 
 
 def _stat(label, value, tone=""):
@@ -498,10 +526,37 @@ def _nav(current):
         for name in SECTIONS)
 
 
-def fragment(view, *, section="Inicio", theme=None):
+def live_island(view):
+    """Numbers the 20 s fragment may replace. The chart shell is not in here."""
+    kpis = {}
+    for key in ("balance", "equity", "today", "total", "cycle", "trades"):
+        item = (view.get("kpis") or {}).get(key) or {}
+        tone = item.get("tone") if item.get("tone") in ("pos", "neg") else ""
+        kpis[key] = {"html": _value(item.get("main") or item.get("text")), "tone": tone}
+    block = view.get("positions") or {}
+    float_tone = block.get("floating_tone") if block.get("floating_tone") in ("pos", "neg") else ""
+    rows = []
+    for row in block.get("rows") or []:
+        if not isinstance(row, dict):
+            continue
+        rows.append({"ticket": str(row.get("ticket") or ""), "floating": str(row.get("floating") or ""),
+                     "tone": row.get("floating_tone") if row.get("floating_tone") in ("pos", "neg") else "",
+                     "current": str(row.get("current") or "")})
+    payload = {"kpis": kpis,
+               "positions_floating": {"html": _value(block.get("floating")), "tone": float_tone},
+               "active": {"html": _value(view.get("active")), "tone": ""},
+               "rows": rows,
+               "tickets": _ticket_stamp(view),
+               "positions_html": _positions_body(view) if view.get("positions") else "",
+               "book_html": _book_body(view) if view.get("positions") else ""}
+    raw = _e(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
+    return f'<div id="aif-live-slot" data-live="{raw}" hidden></div>'
+
+
+def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=None):
     """One self-contained panel. ``theme`` is only for a labelled screenshot."""
     chosen = section if section in SECTIONS else "Inicio"
-    panels = {"Inicio": _inicio(view), "Posiciones": _positions_page(view), "Historial": _history_page(view),
+    panels = {"Inicio": _inicio(view), "Posiciones": _positions_page(view, chart_symbol, chart_tf), "Historial": _history_page(view),
               "Riesgo": _strategy_card(view, horizontal=True) + _brakes_card(view),
               "Sistema": _system_card(view) + _config(view)}
     body = "".join(f'<section data-panel="{_e(name)}"{"" if name == chosen else " hidden"}>{panels[name]}</section>'
