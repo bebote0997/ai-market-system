@@ -71,6 +71,26 @@ class FloatingTests(unittest.TestCase):
         self.assertIn('run_every="20s"', page)
         self.assertIn("panel_marks", page)
 
+    def test_the_20s_panel_shows_the_chart_cache_floating(self):
+        from ui.liquid.model import apply_chart_feed
+        view = _view(snapshot={
+            "account_state": {"balance": "100.00", "equity": "101.00", "currency": "USC"},
+            "positions": [{
+                "position_id": "55", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",
+                "open_price": "1.08000", "profit": "1.00",
+            }],
+            "orders": [],
+        })
+        self.assertIn("1.00", view["positions"]["floating"])
+        raw = json.dumps({"symbols": {"EURUSD": {"position": {
+            "entry": "1.08000", "stop": None, "target": None, "side": "LONG", "floating": "2.40"}}}})
+        apply_chart_feed(view, raw)
+        self.assertIn("2.40", view["positions"]["rows"][0]["floating"])
+        self.assertIn("2.40", view["positions"]["floating"])
+        page = (ROOT / "ui/liquid/page.py").read_text(encoding="utf-8")
+        self.assertIn("apply_chart_feed", page)
+        self.assertIn("chart_feed", page)
+
     def test_broker_is_called_at_most_once_per_thirty_seconds(self):
         calls = {"n": 0}
 

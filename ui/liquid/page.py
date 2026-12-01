@@ -40,8 +40,9 @@ def _system(now):
 def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None):
     """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo."""
     import os
+    from execution.chart_cache import FLAG as CHART_FLAG
     from ui.exness_present import _flags
-    from ui.liquid.model import build_dashboard
+    from ui.liquid.model import apply_chart_feed, build_dashboard
     from ui.liquid.snapshot import latest
     env = os.environ if env is None else env
     now = now or datetime.now(timezone.utc)
@@ -52,8 +53,10 @@ def load(env=None, now=None, book=None, account_reader=None, curve=None, live_re
             marks = live_reader(env, now)
         except Exception:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
             marks = None
-    return build_dashboard(env=env, now=now, flags=_flags(env), account_reader=account_reader, book=book,
+    flags = _flags(env)
+    view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
                            health=health, errors=errors, curve=curve, snapshot=latest(env), marks=marks)
+    return apply_chart_feed(view, flags.get(CHART_FLAG))
 
 
 _CHROME = """<style>
