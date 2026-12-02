@@ -966,5 +966,41 @@ class LiveFloatingTests(unittest.TestCase):
         self.assertLess(Decimal(cache.view("GBPUSD")["position"]["floating"]), 0)
 
 
+class SessionRepriceTests(unittest.TestCase):
+    """The poll calls ``refresh_chart`` outside ``manage``, where the broker's read cache is already None."""
+
+    def test_floating_keeps_moving_between_cycles(self):
+        from execution.exness_session import ExnessSession
+        from execution.exness_sizing import InstrumentSpec, floating_pnl
+        from execution.exness_transport import Position
+        quotes = QuoteBook()
+        spec = InstrumentSpec(Decimal("0.01"), Decimal("0.01"), 5, Decimal("1000"), Decimal("100"))
+        held = Position("55", "EURUSD", "LONG", Decimal("0.01"), Decimal("1.08000"), profit=9.99)
+        book = type("B", (), {"positions": (held,), "specs": {"EURUSD": spec}, "quotes": quotes,
+                              "balance": None})()
+        broker = type("Broker", (), {})()
+        broker._read_cache = book
+        broker._transport = type("T", (), {"_client": None, "quotes": quotes})()
+        broker._brakes = None
+        session = ExnessSession.__new__(ExnessSession)
+        session._env = {}
+        session.broker = broker
+
+        def expected(mark):
+            return format(floating_pnl("LONG", Decimal("1.08000"), Decimal(mark), Decimal("0.01"), spec), "f")
+
+        quotes.note_tick(Decimal("1.08100"), Decimal("1.08120"), NOW, symbol="EURUSD")
+        session._remember_desk(NOW)  # the end of ``manage``
+        broker._read_cache = None  # ``cache_account_reads(False)`` right after
+        cache = session.refresh_chart(NOW)
+        first = cache.view("EURUSD")["position"]["floating"]
+        self.assertEqual(first, expected("1.08100"))
+        quotes.note_tick(Decimal("1.08200"), Decimal("1.08220"), NOW + timedelta(seconds=5), symbol="EURUSD")
+        cache = session.refresh_chart(NOW + timedelta(seconds=5))
+        second = cache.view("EURUSD")["position"]["floating"]
+        self.assertEqual(second, expected("1.08200"))
+        self.assertNotEqual(second, first)
+
+
 if __name__ == "__main__":
     unittest.main()
