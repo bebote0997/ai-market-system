@@ -2,7 +2,7 @@
 import base64
 import hashlib
 import json
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import lru_cache
 from html import escape
 from pathlib import Path
@@ -53,6 +53,29 @@ def _script():
 
 def _e(value):
     return escape(MISSING if value is None else str(value), quote=True)
+
+
+_PRICE_QUANTUM = Decimal("0.001")
+
+
+def _price3(value):
+    """Entrada y salida del Historial: 3 decimales, medio hacia arriba.
+
+    Solo el texto que se pinta. El número guardado no se toca. Si no es un
+    precio (``sin datos``, un motivo, un lote), se deja igual.
+    """
+    if value is None:
+        return MISSING
+    text = str(value).strip()
+    if text == MISSING:
+        return MISSING
+    try:
+        amount = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return str(value)
+    if not amount.is_finite():
+        return str(value)
+    return format(amount.quantize(_PRICE_QUANTUM, rounding=ROUND_HALF_UP), "f")
 
 
 def _bar(item):
@@ -198,7 +221,8 @@ def _trade_cards(rows):
             continue
         title = f'{_e(row["day"])} {_e(row["symbol"])} {_side(row)}'
         cards.append(_mini(title, (
-            ("Lotes", _e(row["lots"])), ("Entrada", _e(row.get("entry", MISSING))), ("Salida", _e(row["exit_price"])),
+            ("Lotes", _e(row["lots"])), ("Entrada", _e(_price3(row.get("entry", MISSING)))),
+            ("Salida", _e(_price3(row["exit_price"]))),
             ("Motivo de salida", _e(row["reason"])),
             ("Resultado", f'<span class="{_e(row["pnl_tone"])}">{_e(row["pnl"])}</span>'),
         )))
@@ -221,6 +245,14 @@ def _positions_table(rows, trades=False):
     return _table(headers, built) + _position_cards(rows)
 
 
+def _history_value(row, key):
+    """Campo de una fila del Historial. Entrada y salida, a 3 decimales."""
+    raw = row.get(key, MISSING)
+    if key in ("entry", "exit_price"):
+        return _price3(raw)
+    return raw
+
+
 def _trade_table(rows, tagged=False):
     headers = ("FECHA", "PAR", "LADO", "LOTES", "ENTRADA", "SALIDA", "MOTIVO DE SALIDA", "RESULTADO USC")
     built = []
@@ -229,13 +261,15 @@ def _trade_table(rows, tagged=False):
         if tagged:
             pairs = (("epoch", "epoch"), ("fecha", "day"), ("par", "symbol"), ("lado", "side"), ("lotes", "lots"),
                      ("entrada", "entry"), ("salida", "exit_price"), ("motivo", "reason"), ("resultado", "pnl"))
-            attrs = " data-trade=\"1\" " + " ".join(f'data-{name}="{_e(row.get(key, MISSING))}"' for name, key in pairs)
+            # El CSV del navegador copia data-entrada y data-salida tal cual.
+            attrs = " data-trade=\"1\" " + " ".join(
+                f'data-{name}="{_e(_history_value(row, key))}"' for name, key in pairs)
         if row["symbol"] == MISSING:
             built.append((attrs + ' class="skip"', f'<td>{_e(row["day"])}</td><td colspan="7">Sin operación · '
                           f'{_e(row.get("kind", ""))} · {_e(row.get("state", MISSING))}</td>'))
             continue
-        cells = (_e(row["day"]), _e(row["symbol"]), _side(row), _e(row["lots"]), _e(row.get("entry", MISSING)),
-                 _e(row["exit_price"]), _e(row["reason"]),
+        cells = (_e(row["day"]), _e(row["symbol"]), _side(row), _e(row["lots"]),
+                 _e(_price3(row.get("entry", MISSING))), _e(_price3(row["exit_price"])), _e(row["reason"]),
                  f'<span class="{_e(row["pnl_tone"])}">{_e(row["pnl"])}</span>')
         numeric = (False, False, False, True, True, True, False, True)
         built.append((attrs, "".join(f'<td{" class=\"num\"" if num else ""}>{cell}</td>' for cell, num in zip(cells, numeric))))

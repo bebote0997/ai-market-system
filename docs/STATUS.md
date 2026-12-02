@@ -1,6 +1,8 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-12-01 (rama `cursor/chart-history-rotation-70f5`, sobre `23c617b`). El gráfico pinta otra vez las velas que ya están en la caché: el canvas se redimensiona al salir de una pestaña oculta y el rango va de la primera vela a la última. El par en pantalla ya no se queda con todos los GET de velas; los otros pares siguen su turno de M5. Sin cambio de env, estrategia, frenos ni órdenes._
+_Última actualización: 2026-12-02 (rama `cursor/historial-price-decimals-6391`, sobre `3efe415`). En Historial → Detalle de operaciones, la entrada y la salida se pintan con 3 decimales (160.88899999999998 → 160.889), en la tabla, en la tarjeta del móvil y en el CSV. El mismo formato sale en las últimas operaciones de Inicio, que usan esa tabla. El valor guardado no cambia. Sin cambio de env, estrategia, frenos ni órdenes._
+
+_Anterior: 2026-12-01 (rama `cursor/chart-history-rotation-70f5`, sobre `23c617b`). El gráfico pinta otra vez las velas que ya están en la caché: el canvas se redimensiona al salir de una pestaña oculta y el rango va de la primera vela a la última. El par en pantalla ya no se queda con todos los GET de velas; los otros pares siguen su turno de M5. Sin cambio de env, estrategia, frenos ni órdenes._
 
 _Anterior: 2026-12-01 (rama `cursor/liquid-keep-selection-70f5`, sobre `ae71a41`, merge `23c617b`). El panel ya no reescribe todo el HTML cada 20 s. El gráfico, el par y la temporalidad se quedan; solo se actualizan los números y, si cambia el libro, la lista de posiciones. La selección también queda en sessionStorage y en la URL. Sin cambio de env, estrategia, frenos ni órdenes._
 

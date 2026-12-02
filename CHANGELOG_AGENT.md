@@ -1,5 +1,11 @@
 # Agent Changelog
 
+## 2026-12-02 — entrada y salida del Historial con 3 decimales
+
+- En Detalle de operaciones el precio se pintaba con el flotante crudo (`160.88899999999998`). La tabla de escritorio, la tarjeta del móvil y los atributos que copia «Exportar CSV» ahora muestran 3 decimales, medio hacia arriba (`160.889`). Lotes, motivo y resultado no se redondean. Las últimas operaciones de Inicio usan la misma tabla.
+- El valor de la flag y el de la fila del modelo siguen igual. Sin cambio de env, estrategia, frenos, órdenes ni secretos.
+
+
 ## 2026-12-01 — el gráfico vuelve a pintar el historial y no congela los otros pares
 
 - Causa 1: tras el #126 el gráfico se crea una sola vez. `autoSize: true` ignora `resize()` y, si la pestaña estaba oculta (o el hueco medía 0), el canvas se quedaba en 0×0. `setVisibleRange` solo enseñaba las últimas 130 velas y, con ancho 0, no se veía el historial. El GET de 5 s ya trae las 150 velas (`setData`, no un append). El servidor seguía logueando `candles=150`.
