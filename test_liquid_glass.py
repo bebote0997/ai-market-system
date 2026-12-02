@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from ui.liquid.model import MISSING, build_dashboard, linked_protection
 from ui.liquid.preview import BANNER, example_view
-from ui.liquid.render import _price3, document, fragment
+from ui.liquid.render import _history_price, document, fragment
 
 NOW = datetime(2026, 11, 20, 16, 0, tzinfo=timezone.utc)
 ENV = {"AI_FLOOR_BROKER": "exness", "AI_FLOOR_EXNESS_STATE_DB_PATH": "/nonexistent/exness.db"}
@@ -723,49 +723,78 @@ class EmptyBookTests(unittest.TestCase):
 
 
 class HistoryPriceFormatTests(unittest.TestCase):
-    """Detalle de operaciones paints entry and exit with 3 decimals. The stored row does not change."""
+    """JPY entry/exit use 3 decimals; every other pair uses 5. The stored row does not change."""
 
-    def test_price3_rounds_half_up_and_leaves_non_prices(self):
-        self.assertEqual(_price3("160.88899999999998"), "160.889")
-        self.assertEqual(_price3("160.817"), "160.817")
-        self.assertEqual(_price3("159.39"), "159.390")
-        self.assertEqual(_price3("160.8885"), "160.889")
-        self.assertEqual(_price3("160.8884"), "160.888")
-        self.assertEqual(_price3("1.30193"), "1.302")
-        self.assertEqual(_price3(MISSING), MISSING)
-        self.assertEqual(_price3(None), MISSING)
-        self.assertEqual(_price3(""), "")
-        self.assertEqual(_price3("cierre 11:00 ET"), "cierre 11:00 ET")
+    def test_jpy_is_three_decimals_and_the_rest_is_five(self):
+        for symbol in ("USDJPY", "EURJPY", "GBPJPY", "CADJPY", "AUDJPY", "usdjpy"):
+            self.assertEqual(_history_price("160.88899999999998", symbol), "160.889", symbol)
+        self.assertEqual(_history_price("160.817", "USDJPY"), "160.817")
+        self.assertEqual(_history_price("159.39", "EURJPY"), "159.390")
+        self.assertEqual(_history_price("160.8885", "GBPJPY"), "160.889")
+        self.assertEqual(_history_price("160.8884", "CADJPY"), "160.888")
+        self.assertEqual(_history_price("1.30193", "EURUSD"), "1.30193")
+        self.assertEqual(_history_price("1.3018", "GBPUSD"), "1.30180")
+        self.assertEqual(_history_price("1.301925", "EURUSD"), "1.30193")
+        self.assertEqual(_history_price("1.301924", "GBPUSD"), "1.30192")
+        self.assertEqual(_history_price(MISSING, "USDJPY"), MISSING)
+        self.assertEqual(_history_price(MISSING, "EURUSD"), MISSING)
+        self.assertEqual(_history_price(None, "USDJPY"), MISSING)
+        self.assertEqual(_history_price(None, "EURUSD"), MISSING)
+        self.assertEqual(_history_price(None, None), MISSING)
+        self.assertEqual(_history_price("", "USDJPY"), "")
+        self.assertEqual(_history_price("", "EURUSD"), "")
+        self.assertEqual(_history_price("cierre 11:00 ET", "USDJPY"), "cierre 11:00 ET")
 
-    def test_history_table_cards_and_csv_use_three_decimals(self):
+    def test_history_table_cards_csv_and_home_follow_the_pair(self):
         now = datetime(2026, 12, 2, 21, 0, tzinfo=timezone.utc)
-        flags = {"combo_lon_2026-12-02": json.dumps({
-            "status": "done", "exited": True, "symbol": "USDJPY", "side": "SHORT",
-            "position_id": "t-dec2", "volume": "1.2000000000000002",
-            "entry": "160.88899999999998", "exit_price": "160.817",
-            "pnl": "12.50", "exit_reason": "london_1100",
-            "opened_at": "2026-12-02T12:00:00+00:00",
-            "exit_at": "2026-12-02T16:00:00+00:00",
-        })}
+        flags = {
+            "combo_lon_2026-12-02": json.dumps({
+                "status": "done", "exited": True, "symbol": "USDJPY", "side": "SHORT",
+                "position_id": "t-dec2", "volume": "1.2000000000000002",
+                "entry": "160.88899999999998", "exit_price": "160.817",
+                "pnl": "12.50", "exit_reason": "london_1100",
+                "opened_at": "2026-12-02T12:00:00+00:00",
+                "exit_at": "2026-12-02T16:00:00+00:00",
+            }),
+            "combo_fix_2026-12-02": json.dumps({
+                "status": "done", "exited": True, "symbol": "EURUSD", "side": "LONG",
+                "position_id": "t-eur", "volume": "0.10",
+                "entry": "1.30193", "exit_price": "1.30180",
+                "pnl": "1.20", "exit_reason": "fix_30m",
+                "opened_at": "2026-12-02T16:00:00+00:00",
+                "exit_at": "2026-12-02T16:30:00+00:00",
+            }),
+        }
         view = _view(now=now, flags=flags)
-        row = view["history"]["rows"][0]
-        self.assertEqual(row["entry"], "160.88899999999998")
-        self.assertEqual(row["exit_price"], "160.817")
-        self.assertEqual(row["lots"], "1.2000000000000002")
+        by_symbol = {row["symbol"]: row for row in view["history"]["rows"]}
+        self.assertEqual(by_symbol["USDJPY"]["entry"], "160.88899999999998")
+        self.assertEqual(by_symbol["USDJPY"]["exit_price"], "160.817")
+        self.assertEqual(by_symbol["USDJPY"]["lots"], "1.2000000000000002")
+        self.assertEqual(by_symbol["EURUSD"]["entry"], "1.30193")
+        self.assertEqual(by_symbol["EURUSD"]["exit_price"], "1.3018")
         html = fragment(view, section="Historial")
         detail = html.split("<h2>Detalle de operaciones</h2>", 1)[1].split("<h2>Estadísticas del periodo</h2>", 1)[0]
         self.assertIn("<td class=\"num\">160.889</td>", detail)
         self.assertIn("<td class=\"num\">160.817</td>", detail)
+        self.assertIn("<td class=\"num\">1.30193</td>", detail)
+        self.assertIn("<td class=\"num\">1.30180</td>", detail)
         self.assertIn("<span>Entrada</span><b>160.889</b>", detail)
         self.assertIn("<span>Salida</span><b>160.817</b>", detail)
+        self.assertIn("<span>Entrada</span><b>1.30193</b>", detail)
+        self.assertIn("<span>Salida</span><b>1.30180</b>", detail)
         self.assertIn('data-entrada="160.889"', detail)
         self.assertIn('data-salida="160.817"', detail)
+        self.assertIn('data-entrada="1.30193"', detail)
+        self.assertIn('data-salida="1.30180"', detail)
         self.assertIn('data-lotes="1.2000000000000002"', detail)
         self.assertIn(">1.2000000000000002<", detail)
         self.assertNotIn("160.88899999999998", detail)
+        self.assertNotIn(">1.302<", detail)
         home = fragment(view, section="Inicio")
         self.assertIn("160.889", home)
+        self.assertIn("1.30193", home)
         self.assertNotIn("160.88899999999998", home)
+        self.assertNotIn(">1.302<", home)
 
 
 if __name__ == "__main__":

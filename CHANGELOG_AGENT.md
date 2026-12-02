@@ -1,8 +1,8 @@
 # Agent Changelog
 
-## 2026-12-02 — entrada y salida del Historial con 3 decimales
+## 2026-12-02 — entrada y salida del Historial según el par
 
-- En Detalle de operaciones el precio se pintaba con el flotante crudo (`160.88899999999998`). La tabla de escritorio, la tarjeta del móvil y los atributos que copia «Exportar CSV» ahora muestran 3 decimales, medio hacia arriba (`160.889`). Lotes, motivo y resultado no se redondean. Las últimas operaciones de Inicio usan la misma tabla.
+- En Detalle de operaciones el precio se pintaba con el flotante crudo (`160.88899999999998`). La tabla de escritorio, la tarjeta del móvil, los atributos que copia «Exportar CSV» y las últimas operaciones de Inicio ahora muestran 3 decimales si el símbolo contiene JPY (`160.889`) y 5 en el resto (`1.30193` sigue `1.30193`). Medio hacia arriba. Lotes, motivo y resultado no se redondean.
 - El valor de la flag y el de la fila del modelo siguen igual. Sin cambio de env, estrategia, frenos, órdenes ni secretos.
 
 

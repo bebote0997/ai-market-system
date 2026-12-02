@@ -55,14 +55,16 @@ def _e(value):
     return escape(MISSING if value is None else str(value), quote=True)
 
 
-_PRICE_QUANTUM = Decimal("0.001")
+_JPY_QUANTUM = Decimal("0.001")
+_FX_QUANTUM = Decimal("0.00001")
 
 
-def _price3(value):
-    """Entrada y salida del Historial: 3 decimales, medio hacia arriba.
+def _history_price(value, symbol):
+    """Entrada y salida del Historial. Solo el texto que se pinta.
 
-    Solo el texto que se pinta. El número guardado no se toca. Si no es un
-    precio (``sin datos``, un motivo, un lote), se deja igual.
+    Tres decimales si el símbolo contiene ``JPY`` (USDJPY, EURJPY, …) y cinco
+    en el resto. Medio hacia arriba. El número guardado no se toca. Si no es
+    un precio (``sin datos``, un motivo, un lote), se deja igual.
     """
     if value is None:
         return MISSING
@@ -75,7 +77,8 @@ def _price3(value):
         return str(value)
     if not amount.is_finite():
         return str(value)
-    return format(amount.quantize(_PRICE_QUANTUM, rounding=ROUND_HALF_UP), "f")
+    quantum = _JPY_QUANTUM if "JPY" in str(symbol or "").upper() else _FX_QUANTUM
+    return format(amount.quantize(quantum, rounding=ROUND_HALF_UP), "f")
 
 
 def _bar(item):
@@ -221,8 +224,9 @@ def _trade_cards(rows):
             continue
         title = f'{_e(row["day"])} {_e(row["symbol"])} {_side(row)}'
         cards.append(_mini(title, (
-            ("Lotes", _e(row["lots"])), ("Entrada", _e(_price3(row.get("entry", MISSING)))),
-            ("Salida", _e(_price3(row["exit_price"]))),
+            ("Lotes", _e(row["lots"])),
+            ("Entrada", _e(_history_price(row.get("entry", MISSING), row.get("symbol")))),
+            ("Salida", _e(_history_price(row["exit_price"], row.get("symbol")))),
             ("Motivo de salida", _e(row["reason"])),
             ("Resultado", f'<span class="{_e(row["pnl_tone"])}">{_e(row["pnl"])}</span>'),
         )))
@@ -246,10 +250,10 @@ def _positions_table(rows, trades=False):
 
 
 def _history_value(row, key):
-    """Campo de una fila del Historial. Entrada y salida, a 3 decimales."""
+    """Campo de una fila del Historial. Entrada y salida según el par."""
     raw = row.get(key, MISSING)
     if key in ("entry", "exit_price"):
-        return _price3(raw)
+        return _history_price(raw, row.get("symbol"))
     return raw
 
 
@@ -269,7 +273,8 @@ def _trade_table(rows, tagged=False):
                           f'{_e(row.get("kind", ""))} · {_e(row.get("state", MISSING))}</td>'))
             continue
         cells = (_e(row["day"]), _e(row["symbol"]), _side(row), _e(row["lots"]),
-                 _e(_price3(row.get("entry", MISSING))), _e(_price3(row["exit_price"])), _e(row["reason"]),
+                 _e(_history_price(row.get("entry", MISSING), row.get("symbol"))),
+                 _e(_history_price(row["exit_price"], row.get("symbol"))), _e(row["reason"]),
                  f'<span class="{_e(row["pnl_tone"])}">{_e(row["pnl"])}</span>')
         numeric = (False, False, False, True, True, True, False, True)
         built.append((attrs, "".join(f'<td{" class=\"num\"" if num else ""}>{cell}</td>' for cell, num in zip(cells, numeric))))
