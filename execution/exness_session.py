@@ -162,8 +162,11 @@ class ExnessSession:
         client = getattr(transport, "_client", None)
         quotes = getattr(transport, "quotes", None)
         try:
+            # ``manage`` turns the broker's read cache off when it ends, so outside it
+            # ``_read_cache`` is always None. The book ``manage`` last read is kept for the
+            # re-pricing between cycles. No broker call.
             cache.refresh(at, client=client, quotes=quotes, desk=getattr(self, "desk", None),
-                          book=getattr(self.broker, "_read_cache", None))
+                          book=getattr(self, "_chart_book", None))
         except Exception as exc:  # noqa: BLE001 - a chart read must not stop the poll
             LOG.warning("component=exness event=CHART_CACHE_FAILED error_type=%s detail=%s",
                         type(exc).__name__, safe_detail(exc))
@@ -187,6 +190,7 @@ class ExnessSession:
         if desk is not None:
             self._stamp_marks(desk, book)
             self.desk = desk
+            self._chart_book = book
 
     def _publish_state(self, at):
         """BRAKE_STATE, enlace y marcas, a partir del libro que este ciclo ya leyó. Sin otra llamada al broker."""
