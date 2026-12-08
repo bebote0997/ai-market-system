@@ -20,10 +20,14 @@ the lesser of 1% and $5 at that distance, the trade is not sent.
 
 An HTTP 200/202 from Exness is ``UNKNOWN`` (the body is an ack, not a fill). That ack is not a skip: the
 position is read again until it is visible, and only then is the leg ``filled``. Until that read confirms
-it, the leg stays ``submitted`` and nothing is logged as ``SIZE_SKIP`` or unfilled. A position that is open
+it, the leg stays ``submitted`` and nothing is logged as ``SIZE_SKIP`` or unfilled. If the book already
+shows that fill, the leg stays ``filled`` with its id and exit time: it is not put back to ``armed``.
+A ``False`` return from ``_commit`` always logs ``COMMIT_ABORTED`` and a reason. A position that is open
 still gets an ``sltp`` order when its stop (and take-profit, when the leg has one) is missing, even if the
 position id was not stored. The 11:00 ET exit closes the live ticket, including when ``combo_lon`` has no id.
 If that path did not close, ``_close_london_by_book`` reads the broker book and closes the matching USDJPY.
+Each cycle also closes a ``combo-fix-`` or ``combo-lon-`` position that is already past its exit, and records
+a combo position that left the book by reading the closing deal.
 """
 from datetime import datetime, time, timedelta
 from decimal import Decimal
@@ -343,17 +347,38 @@ def london_book_count(state, positions, linked, at, asked=()):
     return matches
 
 
+def _comment_day(comment, marker):
+    text = str(comment or "")
+    if not text.startswith(marker):
+        return None
+    try:
+        return datetime.strptime(text[len(marker):len(marker) + 10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
 def _london_exit_due(comment, at):
     """True when ``comment`` is ``combo-lon-YYYY-MM-DD-...`` and ``at`` is at or after 11:00 ET that day."""
-    text = str(comment or "")
-    marker = "combo-lon-"
-    if not text.startswith(marker):
-        return False
-    try:
-        day = datetime.strptime(text[len(marker):len(marker) + 10], "%Y-%m-%d").date()
-    except ValueError:
+    day = _comment_day(comment, "combo-lon-")
+    if day is None or not _aware(at):
         return False
     return at >= datetime.combine(day, time(11, 0), tzinfo=NY)
+
+
+def _combo_binding(comment, row):
+    """``(flag key, exit reason, exit_at)`` for a combo client id, or None.
+
+    Fix exit is the open time plus ``FIX_HOLD`` when that time is known. London is 11:00 ET.
+    """
+    fix_day = _comment_day(comment, "combo-fix-")
+    if fix_day is not None:
+        opened = getattr(row, "opened_at", None) if row is not None else None
+        exit_at = opened + FIX_HOLD if _aware(opened) else None
+        return fix_key(fix_day), "fix_30m", exit_at
+    lon_day = _comment_day(comment, "combo-lon-")
+    if lon_day is not None:
+        return london_key(lon_day), "london_1100", datetime.combine(lon_day, time(11, 0), tzinfo=NY)
+    return None
 
 
 def london_key(day):
@@ -379,19 +404,23 @@ class SessionCombo:
         if not _aware(at):
             return
         self._load_recent(at)
+        self._reconcile_absent()
         self._reconcile_submitted()
         self._exits(at)
-        if not bars and entry_window(at):
-            if not self._logged_bars:
-                self._logged_bars = True
-                _log("SESSION_COMBO_NO_BARS", reason="m5_unavailable")
-            return
-        if self._position_open() or not self._fresh():
-            return
-        self._london(at, bars)
-        if self._position_open():
-            return
-        self._fix(at, bars)
+        try:
+            if not bars and entry_window(at):
+                if not self._logged_bars:
+                    self._logged_bars = True
+                    _log("SESSION_COMBO_NO_BARS", reason="m5_unavailable")
+                return
+            if self._position_open() or not self._fresh():
+                return
+            self._london(at, bars)
+            if self._position_open():
+                return
+            self._fix(at, bars)
+        finally:
+            self._adopt_open_combo()
 
     def _load_recent(self, at):
         ny_day = _ny(at).date()
@@ -601,7 +630,6 @@ class SessionCombo:
                 return
             client = f"combo-fix-{day.isoformat()}-{symbol}"
             if self._commit(key, state, day, symbol, side, fill, stop, target, client, at + FIX_HOLD, at):
-                _log("FIX_ENTRY", symbol=symbol, side=side)
                 return
         if waiting or signaled:
             return
@@ -622,7 +650,7 @@ class SessionCombo:
 
     def _commit(self, key, state, day, symbol, side, entry, stop, target, client_id, exit_at, opened_at):
         if state["status"] in _TERMINAL:
-            return False
+            return self._abort_commit("already_terminal", symbol)
         state.update(status="submitted", client_id=client_id, exit_at=exit_at, symbol=symbol, side=side,
                      exited=False, opened_at=opened_at, position_id=None, stop=format(stop, "f"),
                      entry=format(entry, "f"),
@@ -633,39 +661,107 @@ class SessionCombo:
             state["volume"] = format(lots, "f")
         status = getattr(result, "status", None)
         if status == "ACCEPTED":
-            self._settle_fill(state, None, ticket=getattr(result, "broker_ref", None), lots=lots, opened_at=opened_at)
-            state["status"] = "filled"
-            self._put(key, state)
-            return True
+            return self._finish_commit_fill(
+                key, state, None, ticket=getattr(result, "broker_ref", None), lots=lots,
+                opened_at=opened_at, exit_at=exit_at)
         if status == "UNKNOWN" and getattr(result, "reason", None) == "book_unread":
-            # The read failed before any order. Stay armed so the next tick can send.
+            # The read failed before any order. Stay armed only when the book does not already show the fill.
+            held = self._held_on_book(state)
+            if held is not None:
+                return self._finish_commit_fill(key, state, held, lots=lots, opened_at=opened_at, exit_at=exit_at)
             state.update(status="armed", client_id=None, exit_at=None, symbol=None, side=None, position_id=None,
                          volume=None, opened_at=None, stop=None, target=None)
             self._put(key, state)
-            return False
+            return self._abort_commit("book_unread", symbol)
         if status == "UNKNOWN":
             kind, row = self._await_held(state)
-            if kind == "held":
-                self._settle_fill(state, row, lots=lots, opened_at=opened_at)
-                state["status"] = "filled"
-                self._put(key, state)
-                return True
+            if kind != "held":
+                row = self._held_on_book(state)
+                kind = "held" if row is not None else kind
+            if kind == "held" and row is not None:
+                return self._finish_commit_fill(key, state, row, lots=lots, opened_at=opened_at, exit_at=exit_at)
             # Ack without a visible position yet. Keep the submitted leg and do not call it unfilled.
             self._put(key, state)
-            return False
+            return self._abort_commit("ack_unconfirmed", symbol)
         try:
             kind, row = self._locate(state)
         except Exception:  # noqa: BLE001
             kind, row = "unknown", None
-        if kind == "held":
-            self._settle_fill(state, row, lots=lots, opened_at=opened_at)
-            state["status"] = "filled"
-            self._put(key, state)
-            return True
+        if kind != "held":
+            row = self._held_on_book(state)
+            kind = "held" if row is not None else kind
+        if kind == "held" and row is not None:
+            return self._finish_commit_fill(key, state, row, lots=lots, opened_at=opened_at, exit_at=exit_at)
         state.update(status="armed", client_id=None, exit_at=None, symbol=None, side=None, position_id=None,
                      volume=None, opened_at=None, stop=None, target=None)
         self._put(key, state)
+        return self._abort_commit("not_held", symbol)
+
+    def _abort_commit(self, reason, symbol):
+        """Every ``False`` return names why. The fill itself logs ``FIX_ENTRY``."""
+        _log("COMMIT_ABORTED", reason=reason, symbol=symbol)
         return False
+
+    def _held_on_book(self, state):
+        """Open position whose comment is this leg's client id, even if ``_locate`` missed it."""
+        client = state.get("client_id")
+        if not client:
+            return None
+        trades = None
+        try:
+            trades = self._positions(fresh=True)
+        except Exception:  # noqa: BLE001
+            trades = None
+        if trades is None:
+            try:
+                trades = self._positions()
+            except Exception:  # noqa: BLE001
+                return None
+        for row in trades:
+            if str(getattr(row, "comment", "") or "") == client:
+                return row
+        return None
+
+    def _finish_commit_fill(self, key, state, row, ticket=None, lots=None, opened_at=None, exit_at=None):
+        """The broker position is open. Keep ``filled``, the id, and the exit. Do not go back to ``armed``."""
+        if exit_at is not None:
+            state["exit_at"] = exit_at
+        if opened_at is not None:
+            state["opened_at"] = opened_at
+        if row is not None:
+            if getattr(row, "ticket", None):
+                state["position_id"] = row.ticket
+            if getattr(row, "symbol", None):
+                state["symbol"] = row.symbol
+            if getattr(row, "side", None) in ("LONG", "SHORT"):
+                state["side"] = row.side
+            opened = getattr(row, "opened_at", None)
+            if _aware(opened):
+                state["opened_at"] = opened
+        elif ticket:
+            state["position_id"] = ticket
+        state["status"] = "filled"
+        state["exited"] = False
+        try:
+            self._settle_fill(state, row, ticket=ticket or state.get("position_id"), lots=lots,
+                              opened_at=state.get("opened_at"))
+        except Exception:  # noqa: BLE001 - the fill is real even if the flag write is not
+            _log("COMMIT_BOOKKEEPING", reason="settle_failed", symbol=state.get("symbol"))
+        state["status"] = "filled"
+        state["exited"] = False
+        if not state.get("position_id") and ticket:
+            state["position_id"] = ticket
+        if str(state.get("client_id") or "").startswith("combo-fix-") and _aware(state.get("opened_at")):
+            state["exit_at"] = state["opened_at"] + FIX_HOLD
+        elif exit_at is not None and state.get("exit_at") is None:
+            state["exit_at"] = exit_at
+        try:
+            self._put(key, state)
+        except Exception:  # noqa: BLE001
+            _log("COMMIT_BOOKKEEPING", reason="flag_write_failed", symbol=state.get("symbol"))
+        if str(state.get("client_id") or "").startswith("combo-fix-"):
+            _log("FIX_ENTRY", symbol=state.get("symbol"), side=state.get("side"))
+        return True
 
     def _send(self, day, symbol, side, entry, stop, target, client_id):
         try:
@@ -1004,8 +1100,111 @@ class SessionCombo:
             if not ticket:
                 continue
             self._close_leg(key, state, ticket, row, asked, at)
+        self._close_overdue_book(at, asked)
         self._close_london_without_flag(at, asked)
         self._close_london_by_book(at, asked)
+
+    def _reconcile_absent(self):
+        """A combo position that left the book is recorded from the closing deal. No order is sent."""
+        from execution.combo_history import reconcile_absent_combos
+        try:
+            reconcile_absent_combos(self._broker, self._phase, self._leg, self._put)
+        except Exception:  # noqa: BLE001 - the next cycle retries; this one still manages exits
+            _log("COMBO_RECONCILED", reason="failed")
+
+    def _adopt_open_combo(self):
+        """A visible combo position is ``filled`` with its exit. An armed flag does not clear that."""
+        try:
+            rows = self._positions()
+        except Exception:  # noqa: BLE001
+            return
+        for row in rows:
+            comment = str(getattr(row, "comment", "") or "")
+            binding = _combo_binding(comment, row)
+            if binding is None:
+                continue
+            key, _reason, exit_at = binding
+            state = self._leg(key)
+            if state.get("exited") or state.get("status") in ("done", "skipped", "cancelled"):
+                continue
+            if (state.get("status") in ("filled", "submitted") and state.get("position_id") == row.ticket
+                    and state.get("exit_at")):
+                continue
+            state["status"] = "filled"
+            state["exited"] = False
+            state["client_id"] = comment
+            state["position_id"] = row.ticket
+            if getattr(row, "symbol", None):
+                state["symbol"] = row.symbol
+            if getattr(row, "side", None) in ("LONG", "SHORT"):
+                state["side"] = row.side
+            if getattr(row, "volume", None) is not None:
+                state["volume"] = format(row.volume, "f")
+            opened = getattr(row, "opened_at", None)
+            if _aware(opened):
+                state["opened_at"] = opened
+            if str(comment).startswith("combo-fix-") and _aware(state.get("opened_at")):
+                state["exit_at"] = state["opened_at"] + FIX_HOLD
+            elif exit_at is not None and state.get("exit_at") is None:
+                state["exit_at"] = exit_at
+            try:
+                self._put(key, state)
+            except Exception:  # noqa: BLE001
+                _log("COMMIT_BOOKKEEPING", reason="flag_write_failed", symbol=state.get("symbol"))
+            if str(comment).startswith("combo-fix-"):
+                _log("FIX_ENTRY", symbol=state.get("symbol"), side=state.get("side"))
+
+    def _close_overdue_book(self, at, asked):
+        """Past exit, close the combo ticket even when the flag is not filled or submitted.
+
+        Does not open a trade and does not touch a position whose comment is not ``combo-fix-`` or ``combo-lon-``.
+        """
+        if not _aware(at):
+            return
+        try:
+            trades = self._positions()
+        except Exception:  # noqa: BLE001
+            return
+        for row in trades:
+            comment = str(getattr(row, "comment", "") or "")
+            binding = _combo_binding(comment, row)
+            if binding is None:
+                continue
+            key, reason, exit_at = binding
+            if reason == "london_1100":
+                if not _london_exit_due(comment, at):
+                    continue
+            elif not _aware(exit_at) or at < exit_at:
+                continue
+            ticket = getattr(row, "ticket", None)
+            if not ticket or ticket in asked:
+                continue
+            state = self._leg(key)
+            tracked = state.get("status") in ("filled", "submitted") and not state.get("exited")
+            if not tracked:
+                self._high_alert("EXNESS_COMBO_OVERDUE", reason, getattr(row, "symbol", None))
+            if not self._finish_close(ticket, reason, comment, getattr(row, "symbol", None), asked):
+                continue
+            self._mark_overdue_done(key, state, comment, row, reason)
+
+    def _mark_overdue_done(self, key, state, comment, row, reason):
+        if str(comment).startswith("combo-lon-"):
+            self._mark_london_done(comment, row.ticket)
+            return
+        if state.get("exited"):
+            return
+        state["exited"] = True
+        state["status"] = "done"
+        state["exit_reason"] = reason
+        if not state.get("position_id"):
+            state["position_id"] = row.ticket
+        if not state.get("client_id"):
+            state["client_id"] = comment
+        if not state.get("symbol"):
+            state["symbol"] = getattr(row, "symbol", None)
+        if not state.get("side") and getattr(row, "side", None) in ("LONG", "SHORT"):
+            state["side"] = row.side
+        self._persist_exit(key, state, row.ticket)
 
     def _exit_reason(self, key, state, row):
         client = state.get("client_id") or getattr(row, "comment", None) or ""

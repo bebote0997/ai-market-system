@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
+
+- Si el broker ya muestra la posición, `_commit` la deja `filled` con `position_id` y `exit_at` (fix: apertura + 30 min). No vuelve a `armed` ni borra la salida. Un fallo al anotar el fill no deshace eso. Cada `False` deja `COMMIT_ABORTED` con el motivo.
+- En cada ciclo, una posición abierta con comentario `combo-fix-` o `combo-lon-` que ya pasó su hora (30 min, o 11:00 ET) se cierra por el cierre que ya existía, aunque el flag no esté `filled` ni `submitted`. Alerta HIGH `EXNESS_COMBO_OVERDUE`. No abre nada y no toca otras posiciones.
+- Si esa posición ya no está en el libro, el ciclo lee el deal de cierre y completa la pata, el historial y el panel (precio, hora, P/L). El motivo sale del deal: `sl`, `tp`, `time` si el cierre es nuestro, si no `manual`. Es idempotente.
+- El ticket 686858, cerrado a mano el 8 dic 2026, queda con el texto «cierre manual por orden del CEO (fallo del time-exit Fix)». Entrada, salida y P/L salen de los deals, no de una cifra fija. Sin id de cuenta, sin cambio de env, estrategia, frenos ni `render.yaml`.
+
+
 ## 2026-12-02 — entrada y salida del Historial según el par
 
 - En Detalle de operaciones el precio se pintaba con el flotante crudo (`160.88899999999998`). La tabla de escritorio, la tarjeta del móvil, los atributos que copia «Exportar CSV» y las últimas operaciones de Inicio ahora muestran 3 decimales si el símbolo contiene JPY (`160.889`) y 5 en el resto (`1.30193` sigue `1.30193`). Medio hacia arriba. Lotes, motivo y resultado no se redondean.

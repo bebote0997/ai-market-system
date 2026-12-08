@@ -1,6 +1,8 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-12-02 (rama `cursor/historial-price-decimals-6391`, sobre `3efe415`). En Historial → Detalle de operaciones, la entrada y la salida se pintan con 3 decimales si el par lleva JPY (160.88899999999998 → 160.889) y con 5 en el resto (EURUSD 1.30193 se queda 1.30193). Vale para la tabla, la tarjeta del móvil, el CSV y las últimas operaciones de Inicio. El valor guardado no cambia. Sin cambio de env, estrategia, frenos ni órdenes._
+_Última actualización: 2026-12-08 (rama `cursor/fix-overdue-combo-exit-cb3f`). El Fix que el broker ya llenó no vuelve a `armed` ni pierde la salida de 30 min. Cada ciclo cierra un `combo-fix-` o `combo-lon-` vencido aunque el flag no esté `filled`, y si el libro ya no lo tiene lo anota con el deal (precio, hora, P/L; motivo manual, sl, tp o time). El ticket 686858 queda en el historial con el texto del cierre manual pedido por el owner. Sin cambio de env, estrategia, frenos ni órdenes nuevas.
+
+_Anterior: 2026-12-02 (rama `cursor/historial-price-decimals-6391`, sobre `3efe415`). En Historial → Detalle de operaciones, la entrada y la salida se pintan con 3 decimales si el par lleva JPY (160.88899999999998 → 160.889) y con 5 en el resto (EURUSD 1.30193 se queda 1.30193). Vale para la tabla, la tarjeta del móvil, el CSV y las últimas operaciones de Inicio. El valor guardado no cambia. Sin cambio de env, estrategia, frenos ni órdenes._
 
 _Anterior: 2026-12-01 (rama `cursor/chart-history-rotation-70f5`, sobre `23c617b`). El gráfico pinta otra vez las velas que ya están en la caché: el canvas se redimensiona al salir de una pestaña oculta y el rango va de la primera vela a la última. El par en pantalla ya no se queda con todos los GET de velas; los otros pares siguen su turno de M5. Sin cambio de env, estrategia, frenos ni órdenes._
 

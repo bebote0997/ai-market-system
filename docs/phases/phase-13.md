@@ -2,6 +2,8 @@
 
 **Estado:** STARTED 2026-10-14 08:29 ET (DEC-13.1, opción B).
 
+2026-12-08, salida del Fix (sin merge ni deploy): si el libro ya muestra el fill, la pata queda `filled` con salida a 30 min y no vuelve a `armed`. Un `_commit` falso deja el motivo. Cada ciclo cierra un `combo-fix-` o `combo-lon-` vencido aunque el flag no esté `filled`, y anota en el historial la posición que ya no está en el libro. El ticket 686858 lleva el texto del cierre manual pedido por el owner. Sin cambio de estrategia, frenos ni env.
+
 2026-11-27, pata Londres atascada en `filled` (sin merge ni deploy): si el broker ya no tiene la posición, el backfill del ciclo la marca `exited`, guarda el id y el P/L cuando el deal se cruza, y `london_book_count` no repite la alerta ni cuenta un `open_time` vacío.
 
 2026-11-21, salida de Londres por el libro (sobre #101, sin merge ni deploy): lado de la bandera, apertura 02:00-05:00 ET, y (menos de dos minutos o `sltp`). Cero o más de una: alerta HIGH y no cierra. Un día hecho no cierra.
