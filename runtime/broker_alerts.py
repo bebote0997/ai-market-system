@@ -74,6 +74,15 @@ MESSAGES = {
     "DISK_FULL": "Disco lleno al recuperar el estado",
     "EXNESS_LONDON_BOOK": "Salida de Londres sin un único ticket en el libro: no se cierra",
     "EXNESS_EXIT_FAILED": "La salida no cerró la posición: se reintenta",
+    "EXNESS_COMBO_OVERDUE": "Posición del combo vencida",
+}
+# One Spanish line per reason. The kind stays EXNESS_COMBO_OVERDUE so the sink does not drop it.
+_COMBO_OVERDUE_TEXT = {
+    "fix_30m": "El Fix superó los 30 min y sigue abierto: se cierra",
+    "london_1100": "Londres pasó de las 11:00 ET y sigue abierto: se cierra",
+    "close_exhausted": "CRITICAL: el cierre del combo falló tres veces y se sigue reintentando",
+    "exit_unknown": "No se pudo calcular la hora de salida del combo",
+    "book_mismatch": "La pata figura cerrada y el broker aún tiene la posición",
 }
 _SAFE = re.compile(r"[^A-Za-z0-9_:.\-]")
 _LONG_DIGITS = re.compile(r"\d{5,}")
@@ -120,6 +129,10 @@ def build_message(kind, detail):
     label = MESSAGES.get(kind)
     if label is None:
         return None
+    if kind == "EXNESS_COMBO_OVERDUE" and isinstance(detail, dict):
+        specific = _COMBO_OVERDUE_TEXT.get(str(detail.get("reason") or ""))
+        if specific:
+            label = specific
     prefix = "[Exness]" if str(kind).startswith("EXNESS_") else PREFIX
     parts = [f"{prefix} {label}"]
     if isinstance(detail, str):

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import unittest
 
 from execution.exness_client import network_detail, safe_detail
+from runtime import broker_alerts as ba
 from execution.exness_live import urllib_caller
 from execution.exness_session import ExnessSession
 from execution.exness_transport import Position, WorkingOrder
@@ -15,6 +16,32 @@ from test_weekend_ops import _client
 
 
 NY = ZoneInfo("America/New_York")
+
+
+class ComboOverdueSinkTests(unittest.TestCase):
+    def test_every_overdue_reason_is_delivered(self):
+        webhook = "https://hooks.slack.com/services/T000FAKE/B000FAKE/xxxxFAKExxxx"
+        sent = []
+        sink = ba.BrokerAlertSink(webhook, transport=lambda url, payload, timeout: sent.append((url, payload)),
+                                  clock=lambda: 1000.0)
+        reasons = ("fix_30m", "london_1100", "close_exhausted", "exit_unknown", "book_mismatch")
+        for reason in reasons:
+            detail = {"reason": reason, "severity": "CRITICAL" if reason == "close_exhausted" else "HIGH",
+                      "symbol": "EURUSD"}
+            text = ba.build_message("EXNESS_COMBO_OVERDUE", detail)
+            self.assertIsNotNone(text)
+            self.assertIn("[Exness]", text)
+            self.assertNotIn("http", text.lower())
+            sink("EXNESS_COMBO_OVERDUE", detail)
+        self.assertEqual(sink.sent, len(reasons))
+        self.assertEqual(len(sent), len(reasons))
+        body = "\n".join(payload["text"] for _url, payload in sent)
+        self.assertIn("30 min", body)
+        self.assertIn("11:00 ET", body)
+        self.assertIn("CRITICAL", body)
+        self.assertIn("hora de salida", body)
+        self.assertIn("figura cerrada", body)
+        self.assertNotIn(webhook, body)
 
 
 class SignatureRetryTests(unittest.TestCase):

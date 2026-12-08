@@ -335,16 +335,16 @@ class ReconcileTests(unittest.TestCase):
         """Live deals have an empty reason and no comment. Price versus stop/target decides."""
         eur = {"symbol": "EURUSD", "side": "SHORT", "stop": "1.09049", "target": "1.08149"}
         self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09049"}, eur), "sl")
-        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09069"}, eur), "sl")
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09129"}, eur), "sl")  # 8 pips
         self.assertEqual(infer_broker_exit({"type": "close", "price": "1.08149"}, eur), "tp")
         self.assertEqual(infer_broker_exit(
             {"type": "close", "price": "1.08700", "comment": "combo-fix-2026-01-16-EURUSD-exit"}, eur), "manual")
         self.assertEqual(infer_broker_exit(
             {"type": "close", "price": "1.08700"}, {**eur, "close_requested": "time"}), "time")
-        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09089"}, eur), "manual")
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09159"}, eur), "manual")  # 11 pips
         jpy = {"symbol": "USDJPY", "stop": "150.000", "target": "150.600"}
-        self.assertEqual(infer_broker_exit({"type": "close", "price": "150.020"}, jpy), "sl")
-        self.assertEqual(infer_broker_exit({"type": "close", "price": "150.040"}, jpy), "manual")
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "150.080"}, jpy), "sl")  # 8 pips
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "150.110"}, jpy), "manual")
 
         at = ny(2026, 1, 16, 18, 0)
         _clock, fake, _broker, combo = world(at)
@@ -388,6 +388,9 @@ class OpenTimeFallbackTests(unittest.TestCase):
         self.assertEqual([row.ticket for row in fake.positions], ["869"])
         self.assertIn("severity=HIGH", "\n".join(logs.output))
         self.assertIn(("EXNESS_COMBO_OVERDUE", "HIGH", "exit_unknown"), alerts)
+        combo.tick(later, [])
+        self.assertEqual(alerts.count(("EXNESS_COMBO_OVERDUE", "HIGH", "exit_unknown")), 1)
+        self.assertEqual(_closes(fake), [])
 
 
 class DealFetchCooldownTests(unittest.TestCase):
@@ -466,7 +469,22 @@ class OverdueAttemptTests(unittest.TestCase):
         fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), clock.at, symbol="EURUSD")
         combo.tick(clock.at, [])
         self.assertEqual(len(closes()), 3)
+        clock.at = at + timedelta(seconds=180 + 300)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), clock.at, symbol="EURUSD")
+        combo.tick(clock.at, [])
+        self.assertEqual(len(closes()), 4)
         self.assertEqual(alerts.count(("EXNESS_COMBO_OVERDUE", "CRITICAL", "close_exhausted")), 1)
+        saved = fake.get_flag(fix_key(at.date()))
+        healthy_at = at + timedelta(hours=1)
+        clock2, fake2, broker2, combo2 = world(healthy_at)
+        fake2.push_tick(Decimal("1.08100"), Decimal("1.08110"), healthy_at, symbol="EURUSD")
+        fake2.positions = [Position("868", "EURUSD", "SHORT", Decimal("0.99"), Decimal("1.08200"),
+                                    comment="combo-fix-2026-01-15-EURUSD",
+                                    opened_at=at - timedelta(minutes=40))]
+        fake2.set_flag(fix_key(at.date()), saved)
+        combo2.tick(healthy_at, [])
+        self.assertEqual([command.position_ref for command in _closes(fake2)], ["868"])
+        self.assertEqual(fake2.positions, [])
 
         done_at = lon(2026, 1, 15, 17, 0)
         _clock, fake, broker, combo = world(done_at)
@@ -476,9 +494,13 @@ class OverdueAttemptTests(unittest.TestCase):
                                    opened_at=done_at - timedelta(hours=1))]
         fake.set_flag(fix_key(done_at.date()), json.dumps({
             "status": "done", "exited": True, "symbol": "EURUSD", "position_id": "870"}))
+        alerts = []
+        broker._on_alert = lambda kind, detail: alerts.append((kind, detail.get("severity"), detail.get("reason")))
+        combo.tick(done_at, [])
         combo.tick(done_at, [])
         self.assertEqual(_closes(fake), [])
         self.assertEqual([row.ticket for row in fake.positions], ["870"])
+        self.assertEqual(alerts.count(("EXNESS_COMBO_OVERDUE", "HIGH", "book_mismatch")), 1)
 
 
 if __name__ == "__main__":

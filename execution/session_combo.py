@@ -55,8 +55,7 @@ _FIELDS = ("status", "client_id", "exit_at", "exited", "symbol", "side", "logged
            "position_id", "volume", "opened_at", "stop", "target", "sltp_sent", "sltp_target",
            "protection_after", "protection_retry_done", "protection_close_done",
            "protection_miss_reads", "entry", "exit_price", "pnl", "exit_reason", "exit_unknown_seen",
-           "book_alert", "entry_logged", "close_requested", "overdue_attempts", "overdue_next_at",
-           "overdue_stopped", "overdue_critical")
+           "book_alert", "entry_logged", "close_requested", "overdue_critical")
 _MATCH_SECONDS = 120
 _TERMINAL = ("filled", "skipped", "cancelled", "done", "submitted")
 _FILL_POLLS = 5
@@ -424,6 +423,8 @@ class SessionCombo:
         self._sltp_attempts = {}
         self._sltp_sent = set()
         self._asked_usdjpy = set()
+        self._overdue_track = {}
+        self._exit_unknown_seen = set()
         self._sleep = time_mod.sleep if sleep is None else sleep
 
     def tick(self, at, bars):
@@ -1170,7 +1171,7 @@ class SessionCombo:
             state = self._leg(key)
             if state.get("exited") or state.get("status") in ("done", "skipped", "cancelled"):
                 continue
-            if state.get("overdue_attempts") or state.get("overdue_stopped"):
+            if key in self._overdue_track:
                 continue
             if (state.get("status") in ("filled", "submitted") and state.get("position_id") == row.ticket
                     and state.get("exit_at")):
@@ -1204,8 +1205,9 @@ class SessionCombo:
         """Past exit, close the combo ticket even when the flag is not filled or submitted.
 
         Does not open a trade and does not touch a position whose comment is not ``combo-fix-`` or
-        ``combo-lon-``. A leg already ``done`` or exited is left alone. A close that keeps failing
-        waits (60 s, then 120 s) and stops after three attempts with one CRITICAL alert.
+        ``combo-lon-``. A leg already ``done`` or exited is not closed again: one alert says the
+        flag and the book disagree. A close that keeps failing waits, sends one CRITICAL after the
+        third failure, and keeps trying every 5 minutes. That wait lives only in this process.
         """
         if not _aware(at):
             return
@@ -1223,8 +1225,8 @@ class SessionCombo:
             state = self._leg(key) if key is not None else None
             if binding is not None and state is not None and binding[1] == "fix_30m":
                 binding = (binding[0], binding[1], _fix_exit_at(comment, row, state))
-            if state is not None and (state.get("exited") or state.get("status") == "done"
-                                      or state.get("overdue_stopped")):
+            if state is not None and (state.get("exited") or state.get("status") == "done"):
+                self._alert_once(key, state, "EXNESS_COMBO_OVERDUE", "book_mismatch", getattr(row, "symbol", None))
                 continue
             reason = binding[1] if binding is not None else None
             exit_at = binding[2] if binding is not None else None
@@ -1236,17 +1238,14 @@ class SessionCombo:
                 due = None
             symbol = getattr(row, "symbol", None)
             if due is None:
-                if state is not None and key is not None:
-                    self._alert_once(key, state, "EXNESS_COMBO_OVERDUE", "exit_unknown", symbol)
-                else:
-                    self._high_alert("EXNESS_COMBO_OVERDUE", "exit_unknown", symbol)
+                self._alert_exit_unknown(key, state, symbol, comment)
                 continue
             if not due:
                 continue
             ticket = getattr(row, "ticket", None)
             if not ticket or ticket in asked:
                 continue
-            if state is not None and self._overdue_waiting(state, at):
+            if key is not None and self._overdue_waiting(key, at):
                 continue
             if state is not None and reason in ("fix_30m", "london_1100") and state.get("close_requested") != "time":
                 state["close_requested"] = "time"
@@ -1254,31 +1253,48 @@ class SessionCombo:
             if not tracked:
                 self._high_alert("EXNESS_COMBO_OVERDUE", reason, symbol)
             if self._finish_close(ticket, reason, comment, symbol, asked):
+                self._overdue_track.pop(key, None)
                 if state is not None:
                     self._mark_overdue_done(key, state, comment, row, reason)
                 continue
-            if state is not None:
+            if key is not None:
                 self._overdue_failed(key, state, at, symbol)
 
-    def _overdue_waiting(self, state, at):
-        nxt = _opened_stamp(state.get("overdue_next_at"))
-        return nxt is not None and at < nxt
+    def _alert_exit_unknown(self, key, state, symbol, comment):
+        """One ``exit_unknown`` per leg. A comment with no flag is remembered only in this process."""
+        if key is not None and state is not None:
+            self._alert_once(key, state, "EXNESS_COMBO_OVERDUE", "exit_unknown", symbol)
+            return
+        token = comment or symbol or "unknown"
+        if token in self._exit_unknown_seen:
+            return
+        self._exit_unknown_seen.add(token)
+        self._high_alert("EXNESS_COMBO_OVERDUE", "exit_unknown", symbol)
+
+    def _overdue_waiting(self, key, at):
+        track = self._overdue_track.get(key) or {}
+        nxt = track.get("next_at")
+        return _aware(nxt) and at < nxt
 
     def _overdue_failed(self, key, state, at, symbol):
-        """Three closes, then one CRITICAL and no further tries. 60 s, then 120 s, between them."""
-        attempts = int(state.get("overdue_attempts") or 0) + 1
-        state["overdue_attempts"] = attempts
-        if attempts >= 3:
-            state["overdue_stopped"] = True
-            if not state.get("overdue_critical"):
+        """60 s, then 120 s. After the third failure, one CRITICAL and a 5 min wait. Never gives up.
+
+        The wait is not stored. A new process closes on the next tick. ``overdue_critical`` only
+        stops a second CRITICAL.
+        """
+        track = self._overdue_track.setdefault(key, {"attempts": 0, "next_at": None})
+        track["attempts"] = int(track["attempts"]) + 1
+        if track["attempts"] >= 3:
+            track["next_at"] = at + timedelta(minutes=5)
+            if state is not None and not state.get("overdue_critical"):
                 state["overdue_critical"] = True
                 self._critical_alert("EXNESS_COMBO_OVERDUE", "close_exhausted", symbol)
-        else:
-            state["overdue_next_at"] = (at + timedelta(seconds=60 * attempts)).isoformat()
-        try:
-            self._put(key, state)
-        except Exception:  # noqa: BLE001
-            pass
+                try:
+                    self._put(key, state)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        track["next_at"] = at + timedelta(seconds=60 * track["attempts"])
 
     def _critical_alert(self, kind, reason, symbol=None):
         """One operator alert. The broker sink delivers it when alerts are on."""

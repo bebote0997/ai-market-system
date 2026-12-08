@@ -10,7 +10,8 @@
 - Un fallo de red se anota como `URLError(ConnectionResetError)` (la clase de la causa), sin host, URL ni clave.
 - El escritorio del gráfico se refresca como mucho cada 30 s desde la reconciliación y el sondeo. Si el ciclo ya leyó el libro, no pide otro snapshot. El cliente sigue el límite de 2/s.
 - Entre las 16:58 y las 17:15 ET, con el libro vacío, no sale `EXNESS_DISCONNECTED` / `quote_stale`. Con una posición o una orden, sí. El horario es America/New_York, con DST.
-- El motivo del cierre sale primero del precio contra el SL/TP (3 pips del símbolo). El campo del deal es respaldo. `time` solo si el Floor pidió el cierre. Una pata `armed` sin id, par ni client id no pide deals, y el pedido espera 60 s. Un cierre vencido que falla tres veces deja una alerta CRITICAL y no se reintenta. Una pata `done` no se vuelve a cerrar. `FIX_ENTRY` se anota una sola vez.
+- El motivo del cierre sale primero del precio contra el SL/TP (10 pips del símbolo). El campo del deal es respaldo. `time` solo si el Floor pidió el cierre. Una pata `armed` sin id, par ni client id no pide deals, y el pedido espera 60 s. `FIX_ENTRY` se anota una sola vez.
+- `EXNESS_COMBO_OVERDUE` llega a Slack/Gmail, con un texto por motivo (incluido el CRITICAL). Tras tres fallos se avisa una vez y se sigue intentando cada 5 min; esa espera no se guarda, así que un reinicio cierra en el siguiente ciclo. Si la pata ya está `done` y el broker aún tiene la posición, una sola alerta. `exit_unknown` no se repite en cada ciclo.
 
 
 ## 2026-12-02 — entrada y salida del Historial según el par

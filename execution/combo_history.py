@@ -630,7 +630,7 @@ def _window(states):
     return start, end
 
 
-_PIP_TOLERANCE = Decimal("3")
+_PIP_TOLERANCE = Decimal("10")
 
 
 def _near_level(price, level, pip):
@@ -642,7 +642,7 @@ def _near_level(price, level, pip):
 def infer_broker_exit(close_deal, state=None):
     """``sl``, ``tp``, ``time`` or ``manual``.
 
-    The close price against the leg's stop and target comes first (a few pips, per symbol).
+    The close price against the leg's stop and target comes first (10 pips, per symbol).
     Deal reason fields are only a backup: live deals leave ``reason`` empty and carry no comment.
     ``time`` is our own recorded close request, never a comment on the deal.
     """
