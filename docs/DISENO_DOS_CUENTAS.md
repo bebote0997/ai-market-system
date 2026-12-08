@@ -7,7 +7,7 @@ _Fase 1, diseño, 2026-12-08. La implementación quedó en la misma rama, detrá
 1. La cuenta 2 muestra las mismas tarjetas que la cuenta 1 (balance, equity, P/L de hoy, día del ciclo, operaciones) y, además, el indicador MODO Manual.
 2. «Cerrar ahora» se desactiva mientras el cierre va en vuelo. Después muestra el precio y el P/L, o el error del bróker.
 3. El historial de la cuenta 2 tiene la columna Motivo con `sl`, `tp`, `time` o `manual`. La comparación cuenta los cierres manuales y su P/L frente al P/L que habría dado el cierre del programa (se escala el P/L real con los dos precios; si falta el precio del programa, queda sin precio).
-4. Parar la cuenta 2 con una posición abierta la aplana antes de salir. Es el comportamiento por defecto. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` lo deja en el bróker.
+4. Un reinicio de Render (SIGTERM de deploy) no aplana la Cuenta 2: el SL/TP se queda en el bróker. El aplanado solo corre si el operador marcó `cuenta2_operator_stop` en la base de esa cuenta. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` lo impide incluso con esa marca.
 
 Este documento describe cómo pasar de una cuenta Exness Standard Cent (USC) a dos, con un solo panel y un selector, sin cambiar el comportamiento de la cuenta que ya opera. La salida a producción queda para después del 16 de diciembre de 2026, y solo con un GO explícito del owner.
 

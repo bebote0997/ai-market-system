@@ -102,12 +102,15 @@ def render_enabled(st, section):
     timeframe = _choice(st, "tf", "M5", TIMEFRAMES)
     cuenta = _choice(st, "cuenta", "cuenta1", ("cuenta1", "cuenta2", "comparar"))
     env = os.environ
-    if cuenta == "cuenta2":
+    snapshot = None
+    if cuenta in ("cuenta2", "comparar"):
         path = account2_state_path(env)
-        env = dict(os.environ)
+        env = {key: value for key, value in os.environ.items() if key != "AI_FLOOR_DB_PATH"}
         if path:
             env["AI_FLOOR_EXNESS_STATE_DB_PATH"] = path
-    view = load(env=env, live_reader=None if cuenta == "cuenta2" else panel_marks)
+        # The cycle snapshot is cuenta 1. Cuenta 2 must not paint those tickets.
+        snapshot = {}
+    view = load(env=env, live_reader=None if cuenta != "cuenta1" else panel_marks, snapshot=snapshot)
     body = fragment(view, section=tab, chart_symbol=symbol, chart_tf=timeframe)
     extra = selector_bar(cuenta)
     if cuenta == "cuenta2":
@@ -117,10 +120,17 @@ def render_enabled(st, section):
             extra += history_table(_history_rows(view))
     if cuenta == "comparar":
         extra += comparison_block(list_closes(os.environ))
-    _draw(st, body + extra)
+        extra += account_cards(view.get("kpis"), modo=False)
+    script_at = body.find("<script>")
+    if script_at >= 0:
+        body = body[:script_at] + extra + body[script_at:]
+    else:
+        body += extra
+    _draw(st, body)
 
     def _tick():
-        _draw(st, live_island(load(env=env, live_reader=None if cuenta == "cuenta2" else panel_marks)))
+        _draw(st, live_island(load(env=env, live_reader=None if cuenta != "cuenta1" else panel_marks,
+                                   snapshot=snapshot)))
 
     paint = getattr(st, "fragment", None)
     if callable(paint):

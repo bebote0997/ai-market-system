@@ -322,6 +322,36 @@
   paint("30");
   restore();
   applyLive();
+  var selector = root.querySelector("[data-account-selector]");
+  if (selector) selector.querySelectorAll("button").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var label = (button.textContent || "").trim();
+      var cuenta = label === "Cuenta 2" ? "cuenta2" : label === "Comparar" ? "comparar" : "cuenta1";
+      var url = new URL(String(window.location));
+      url.searchParams.set("cuenta", cuenta);
+      window.location.assign(url.toString());
+    });
+  });
+  root.querySelectorAll(".close-now").forEach(function (button) {
+    button.addEventListener("click", function () {
+      if (button.disabled) return;
+      if (button.getAttribute("data-confirm") !== "1") {
+        button.setAttribute("data-confirm", "1");
+        button.textContent = "Confirmar";
+        return;
+      }
+      button.disabled = true;
+      var requestId = (Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2)).slice(0, 32);
+      var holder = button.closest("[data-ticket]");
+      var ticket = holder ? holder.getAttribute("data-ticket") : "";
+      fetch("/cuentas/cuenta2/cierres", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json", "X-Floor-Action": ["cie", "rrar"].join("")},
+        body: JSON.stringify({confirm: ["CIE", "RRAR"].join(""), request_id: requestId, ticket: ticket, cuenta: "cuenta2"})
+      }).catch(function () { button.disabled = false; });
+    });
+  });
   root.querySelectorAll("[data-range]").forEach(function (button) {
     button.addEventListener("click", remember);
   });

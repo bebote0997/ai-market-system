@@ -329,10 +329,8 @@ class ExnessSession:
         if self._combo is None:
             return
         bars = bars or ()
-        # Cuenta 2 consumes the shared signal and must not recompute an entry from its own bars.
-        if str((self._env or {}).get("AI_FLOOR_ACCOUNT_ROLE") or "") == "cuenta2":
-            bars = ()
-        else:
+        # Cuenta 1 publishes the shared signal. Cuenta 2 runs the same combo on its own bars.
+        if str((self._env or {}).get("AI_FLOOR_ACCOUNT_ROLE") or "") != "cuenta2":
             self._publish_shared_signal(at, bars)
         try:
             self._combo.tick(at, bars)

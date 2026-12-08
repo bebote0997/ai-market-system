@@ -37,7 +37,8 @@ def _system(now):
     return snapshot, errors
 
 
-def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None):
+def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None,
+         snapshot=None):
     """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo."""
     import os
     from execution.chart_cache import FLAG as CHART_FLAG
@@ -54,8 +55,10 @@ def load(env=None, now=None, book=None, account_reader=None, curve=None, live_re
         except Exception:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
             marks = None
     flags = _flags(env)
+    # ``snapshot={}`` is an explicit empty book. None still reads the cycle database.
+    snap = latest(env) if snapshot is None else snapshot
     view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
-                           health=health, errors=errors, curve=curve, snapshot=latest(env), marks=marks)
+                           health=health, errors=errors, curve=curve, snapshot=snap, marks=marks)
     return apply_chart_feed(view, flags.get(CHART_FLAG))
 
 

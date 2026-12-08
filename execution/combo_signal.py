@@ -1,11 +1,14 @@
 """One entry decision, shared by both accounts. No order is sent here.
 
 Account 1 publishes. Account 2 reads. The file has no account id, key or host.
+A signal older than five minutes is stale and must not be acted on.
 """
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import json
 import os
 from pathlib import Path
+
+MAX_SIGNAL_AGE = timedelta(minutes=5)
 
 from execution.account_env import account2_enabled
 from execution.session_combo import (FIX_SYMBOLS, LONDON, LONDON_SYMBOL, NY, asian_range, fix_move,
@@ -91,6 +94,23 @@ def load(path):
     if parsed.get("action") not in ("enter", "skip"):
         return None
     return parsed
+
+
+def signal_fresh(signal, now):
+    """False when ``trigger_at`` is missing, naive, in the future, or older than five minutes."""
+    if not isinstance(signal, dict) or not isinstance(now, datetime) or now.tzinfo is None:
+        return False
+    raw = signal.get("trigger_at")
+    if not isinstance(raw, str):
+        return False
+    try:
+        opened = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if opened.tzinfo is None or opened.utcoffset() is None:
+        return False
+    age = (now - opened).total_seconds()
+    return 0 <= age <= MAX_SIGNAL_AGE.total_seconds()
 
 
 def publish_live(env, at, bars, path):

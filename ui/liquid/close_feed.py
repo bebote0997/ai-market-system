@@ -31,9 +31,15 @@ def decide(method, path, body, env, headers, *, now=None):
         return 403, {"error": "cierre_manual_no_permitido"}
     if payload.get("cuenta") not in (None, "cuenta2"):
         return 403, {"error": "cierre_manual_no_permitido"}
-    result = enqueue(env, ticket=payload.get("ticket"), request_id=payload.get("request_id"))
-    if not result.get("ok") and result.get("error") == "duplicate":
+    result = enqueue(env, ticket=payload.get("ticket"), request_id=payload.get("request_id"), now=now)
+    if result.get("error") == "format":
+        return 400, {"error": "ticket_invalid"}
+    if result.get("error") == "missing":
+        return 404, {"error": "ticket_not_open"}
+    if result.get("error") in ("duplicate", "duplicate_ticket"):
         return 409, {"error": "duplicate"}
+    if result.get("error") == "rate":
+        return 429, {"error": "rate"}
     if not result.get("ok"):
         return 403, {"error": "cierre_manual_no_permitido"}
     return 202, {"status": "queued", "request_id": result["request_id"]}

@@ -64,9 +64,9 @@ def account2_enabled(env):
     return account2_mode(env) != "off"
 
 
-def flatten_on_stop(env):
-    """Default is to flatten. Exact ``0`` leaves the position at the broker."""
-    return _text(env, FLATTEN) != "0"
+def flatten_disabled(env):
+    """Exact ``0`` never flattens, even when the operator asked for a stop."""
+    return _text(env, FLATTEN) == "0"
 
 
 def signal_path(env):
@@ -78,7 +78,15 @@ def signal_path(env):
 
 
 def account2_state_path(env):
-    """The cuenta 2 file, or None when it is missing or the same path as cuenta 1."""
+    """The cuenta 2 file.
+
+    The child remaps that file onto ``AI_FLOOR_EXNESS_STATE_DB_PATH`` and drops the
+    ``_2`` name, so the role is what selects it. The parent keeps both names and
+    this returns ``_2`` only when it differs from the cuenta 1 file.
+    """
+    if _text(env, ROLE) == "cuenta2":
+        path = _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH")
+        return path or None
     path = _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH_2")
     other = _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH")
     if not path or path == other:
@@ -120,6 +128,10 @@ def child_environ(base):
     out[MODE] = "exits" if account2_mode(base) == "exits" else "full"
     out[SIGNAL] = signal_path(base)
     out["AI_FLOOR_EXNESS_STATE_DB_PATH"] = state
+    # The child has one state file. Leaving the _2 name equal to it made
+    # account2_state_path refuse every close, flatten and signal mark.
+    out.pop("AI_FLOOR_EXNESS_STATE_DB_PATH_2", None)
+    out.pop("AI_FLOOR_DB_PATH", None)
     leaked = _text(base, "EXN_API_KEY")
     if leaked and leaked in out.values():
         return None

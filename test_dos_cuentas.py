@@ -1,20 +1,26 @@
 """Cuenta 2 stays behind the flag. Fixtures are fake names, not a live account."""
 from datetime import datetime, timezone
 from decimal import Decimal
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
 from execution.account2_run import execute_signal
-from execution.account_env import (account2_enabled, account2_mode, child_environ, flatten_on_stop,
+from execution.account_env import (account2_enabled, account2_mode, account2_state_path, child_environ,
                                    signal_path)
-from execution.combo_signal import publish, publish_live
-from execution.manual_close import (button_view, drain_one, enqueue, list_closes,
-                                    motivo_code, program_pnl, summarize_manual)
-from runtime.cuenta2_runner import step, stop_and_flatten
+from execution.combo_signal import publish, publish_live, signal_fresh
+from execution.manual_close import (button_view, drain_one, enqueue, list_closes, mark_operator_stop,
+                                    motivo_code, open_tickets, program_pnl, should_flatten, summarize_manual,
+                                    ticket_ok)
+from runtime.cuenta2_runner import on_deploy_stop, run_once, step, stop_and_flatten
 from runtime.cuenta2_supervisor import slot_for
 from ui.liquid.accounts_panel import account_cards, close_controls, comparison_block, history_table
+from ui.liquid.chart_feed import _chart_env, published_view
 from ui.liquid.close_feed import decide
+
+
+WHEN = datetime(2026, 12, 16, 7, 16, tzinfo=timezone.utc)
 
 
 def _env(folder, **extra):
@@ -45,10 +51,19 @@ class _Order:
 
 
 class _Position:
-    def __init__(self, ticket, symbol="USDJPY", side="SHORT"):
+    def __init__(self, ticket, symbol="USDJPY", side="SHORT", **extra):
         self.ticket = ticket
         self.symbol = symbol
         self.side = side
+        for key, value in extra.items():
+            setattr(self, key, value)
+
+
+def _mark_open(env, ticket):
+    from execution.manual_close import _connect
+    payload = json.dumps({"status": "filled", "position_id": ticket, "exited": False, "symbol": "USDJPY"})
+    with _connect(account2_state_path(env)) as con:
+        con.execute("INSERT OR REPLACE INTO flags(key, value) VALUES(?, ?)", (f"combo_lon_{ticket}", payload))
 
 
 class _Broker:
@@ -125,9 +140,9 @@ class Account2Tests(unittest.TestCase):
             order = {"quantity": Decimal("0.10"), "entry": Decimal("157.420"), "stop": Decimal("157.860")}
             first = _Broker()
             second = _Broker(status="REJECTED", reason="min_volume_over_cap")
-            sent = execute_signal(env_a, first, signal, order=order)
-            rejected = execute_signal(env_b, second, signal, order=order)
-            again = execute_signal(env_b, second, signal, order=order)
+            sent = execute_signal(env_a, first, signal, order=order, now=WHEN)
+            rejected = execute_signal(env_b, second, signal, order=order, now=WHEN)
+            again = execute_signal(env_b, second, signal, order=order, now=WHEN)
         self.assertEqual(sent["status"], "sent")
         self.assertEqual(rejected["status"], "rejected")
         self.assertEqual(again["status"], "duplicate")
@@ -143,6 +158,7 @@ class Account2Tests(unittest.TestCase):
             signal = {"signal_id": "fix-fixture-bar", "action": "enter", "kind": "fix",
                       "symbol": "GBPUSD", "side": "LONG", "trigger_at": "2026-12-16T16:00:00+00:00"}
             result = execute_signal(env, broker, signal, mode="exits",
+                                    now=datetime(2026, 12, 16, 16, 1, tzinfo=timezone.utc),
                                     order={"quantity": Decimal("0.1"), "entry": Decimal("1.2"), "stop": Decimal("1.1")})
         self.assertEqual(result["status"], "skip")
         self.assertEqual(broker.calls, [])
@@ -174,9 +190,10 @@ class Account2Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             env = _env(folder)
             request = "a" * 32
-            queued = enqueue(env, ticket="t-1", request_id=request)
+            _mark_open(env, "1001")
+            queued = enqueue(env, ticket="1001", request_id=request)
             self.assertEqual(queued["status"], "queued")
-            view = button_view(list_closes(env), "t-1")
+            view = button_view(list_closes(env), "1001")
             self.assertTrue(view["disabled"])
             broker = _Broker()
             quote = {"price": "157.100", "pnl": "48.00", "entry": "157.420", "side": "SHORT",
@@ -215,19 +232,22 @@ class Account2Tests(unittest.TestCase):
         self.assertIn("48.00", block)
         self.assertIn("30", block)
 
-    def test_shutdown_flattens_by_default(self):
+    def test_deploy_stop_does_not_flatten_until_the_operator_marks_it(self):
         with tempfile.TemporaryDirectory() as folder:
-            env = _env(folder)
-            broker = _Broker(positions=[_Position("t-9")])
-            closed = stop_and_flatten(env, broker)
-            self.assertEqual(closed, ["t-9"])
-            self.assertEqual(broker.calls[0][0], "close")
-            held = _env(folder, AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP="0")
-            other = _Broker(positions=[_Position("t-8")])
+            parent = _env(folder)
+            child = child_environ(parent)
+            broker = _Broker(positions=[_Position("91", profit="12", current="157.1", entry="157.4", target="156.8")])
+            self.assertEqual(on_deploy_stop(child, broker), [])
+            self.assertEqual(broker.calls, [])
+            self.assertFalse(should_flatten(child))
+            mark_operator_stop(child)
+            self.assertTrue(should_flatten(child))
+            closed = stop_and_flatten(child, broker)
+            self.assertEqual(closed, ["91"])
+            held = child_environ(_env(folder, AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP="0"))
+            mark_operator_stop(held)
+            other = _Broker(positions=[_Position("92")])
             self.assertEqual(stop_and_flatten(held, other), [])
-            self.assertEqual(other.calls, [])
-            self.assertTrue(flatten_on_stop(env))
-            self.assertFalse(flatten_on_stop(held))
 
     def test_step_reads_the_published_signal(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -238,7 +258,8 @@ class Account2Tests(unittest.TestCase):
             publish(signal_path(env), signal)
             broker = _Broker()
             order = {"quantity": Decimal("0.10"), "entry": Decimal("157"), "stop": Decimal("156")}
-            result = step(env, broker, order_for=lambda item: order)
+            result = step(env, broker, order_for=lambda item: order,
+                          now=datetime(2026, 12, 16, 7, 2, tzinfo=timezone.utc))
         self.assertEqual(result["signal_id"], "london-shared")
         self.assertEqual(broker.calls[0][1]["side"], "LONG")
 
@@ -248,9 +269,152 @@ class Account2Tests(unittest.TestCase):
             cuenta1 = Path(env["AI_FLOOR_EXNESS_STATE_DB_PATH"])
             cuenta1.write_bytes(b"")
             before = cuenta1.read_bytes()
-            enqueue(env, ticket="t-1", request_id="b" * 32)
+            _mark_open(env, "1002")
+            enqueue(env, ticket="1002", request_id="b" * 32)
             self.assertEqual(cuenta1.read_bytes(), before)
             self.assertTrue(Path(env["AI_FLOOR_EXNESS_STATE_DB_PATH_2"]).is_file())
+
+
+class ChildProcessTests(unittest.TestCase):
+    """H1–H5 use the env the child actually runs, not the parent mapping."""
+
+    def test_child_state_path_is_cuenta2_and_drain_calls_the_broker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = _env(folder)
+            parent["AI_FLOOR_DB_PATH"] = str(Path(folder) / "trading.db")
+            child = child_environ(parent)
+            self.assertEqual(account2_state_path(child), parent["AI_FLOOR_EXNESS_STATE_DB_PATH_2"])
+            self.assertNotEqual(account2_state_path(child), parent["AI_FLOOR_EXNESS_STATE_DB_PATH"])
+            self.assertNotIn("AI_FLOOR_DB_PATH", child)
+            cuenta1 = Path(parent["AI_FLOOR_EXNESS_STATE_DB_PATH"])
+            cuenta1.write_bytes(b"cuenta1")
+            _mark_open(child, "1001")
+            queued = enqueue(child, ticket="1001", request_id="c" * 32)
+            self.assertEqual(queued["status"], "queued")
+            broker = _Broker(positions=[_Position("1001", profit="48.00", current="157.100",
+                                                  entry="157.420", target="157.000")])
+            result = drain_one(child, broker)
+            self.assertEqual(result["status"], "closed")
+            self.assertEqual(result["price"], "157.100")
+            self.assertEqual(result["pnl"], "48.00")
+            self.assertIsNotNone(result["program_pnl"])
+            self.assertEqual(cuenta1.read_bytes(), b"cuenta1")
+            self.assertNotIn("sin precio", comparison_block(list_closes(child)))
+
+    def test_child_session_keeps_its_bars_and_run_once_manages(self):
+        from execution.exness_session import ExnessSession
+        with tempfile.TemporaryDirectory() as folder:
+            child = child_environ(_env(folder))
+
+            class Combo:
+                def __init__(self):
+                    self.bars = None
+
+                def tick(self, at, bars):
+                    self.bars = bars
+
+            session = ExnessSession.__new__(ExnessSession)
+            session._env = child
+            session._combo = Combo()
+            session._run_combo(WHEN, ("m5-bar",))
+            self.assertEqual(session._combo.bars, ("m5-bar",))
+
+            class Live:
+                def __init__(self):
+                    self.broker = _Broker()
+                    self.managed = []
+
+                def manage(self, at):
+                    self.managed.append(at)
+                    return {"ok": True}
+
+            live = Live()
+            run_once(child, live, now=WHEN)
+            self.assertEqual(live.managed, [WHEN])
+
+    def test_bad_ticket_is_not_queued_and_unknown_ticket_is_404(self):
+        with tempfile.TemporaryDirectory() as folder:
+            child = child_environ(_env(folder))
+            _mark_open(child, "1001")
+            bad = enqueue(child, ticket="../../999/positions/123", request_id="d" * 32)
+            self.assertEqual(bad["error"], "format")
+            self.assertFalse(ticket_ok("../../999/positions/123"))
+            missing = enqueue(child, ticket="999001", request_id="e" * 32)
+            self.assertEqual(missing["error"], "missing")
+            self.assertEqual(open_tickets(child), {"1001"})
+            status, body = decide("POST", "/cuentas/cuenta2/cierres",
+                                  json.dumps({"confirm": "CERRAR", "ticket": "999001",
+                                              "request_id": "f" * 32}).encode(),
+                                  _auth_env(child), _headers(), now=1_700_000_000)
+            self.assertEqual((status, body["error"]), (404, "ticket_not_open"))
+
+    def test_rate_limit_and_one_close_per_ticket(self):
+        with tempfile.TemporaryDirectory() as folder:
+            child = child_environ(_env(folder))
+            for index in range(5):
+                ticket = str(2000 + index)
+                _mark_open(child, ticket)
+                result = enqueue(child, ticket=ticket, request_id=("a" * 31) + str(index), now=WHEN)
+                self.assertEqual(result["status"], "queued")
+            _mark_open(child, "3001")
+            limited = enqueue(child, ticket="3001", request_id="b" * 32, now=WHEN)
+            self.assertEqual(limited["error"], "rate")
+            again = enqueue(child, ticket="2000", request_id="c" * 32, now=WHEN + __import__("datetime").timedelta(minutes=2))
+            self.assertEqual(again["error"], "duplicate_ticket")
+
+    def test_stale_signal_is_not_sent_and_reject_is_retried_on_flatten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            child = child_environ(_env(folder))
+            signal = {"signal_id": "old", "action": "enter", "kind": "london", "symbol": "USDJPY",
+                      "side": "SHORT", "trigger_at": "2026-12-16T07:00:00+00:00"}
+            broker = _Broker()
+            order = {"quantity": Decimal("0.1"), "entry": Decimal("157"), "stop": Decimal("158")}
+            stale = execute_signal(child, broker, signal, order=order,
+                                   now=WHEN + __import__("datetime").timedelta(minutes=10))
+            self.assertEqual(stale["status"], "stale")
+            self.assertEqual(broker.calls, [])
+            self.assertFalse(signal_fresh(signal, WHEN + __import__("datetime").timedelta(minutes=10)))
+            self.assertTrue(signal_fresh(signal, datetime(2026, 12, 16, 7, 3, tzinfo=timezone.utc)))
+            mark_operator_stop(child)
+            alerts = []
+            rejected = _Broker(status="REJECTED", reason="broker_rejected", positions=[_Position("91")])
+            done = stop_and_flatten(child, rejected, alert=lambda kind, detail: alerts.append((kind, detail)))
+            self.assertEqual(done, [])
+            self.assertEqual(len(rejected.calls), 3)
+            self.assertTrue(alerts)
+
+    def test_chart_query_and_panel_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = _env(folder)
+            _mark_open(parent, "1001")
+            from execution.manual_close import _connect
+            payload = json.dumps({"symbols": {"USDJPY": {
+                "candles": [{"time": "1", "open": "1", "high": "2", "low": "1", "close": "2"}],
+                "bid": "157.105", "ask": "157.110", "last_update": "2026-12-16T07:00:00+00:00",
+                "stale": False}}})
+            with _connect(parent["AI_FLOOR_EXNESS_STATE_DB_PATH_2"]) as con:
+                con.execute("INSERT INTO flags(key, value) VALUES('chart_feed', ?)", (payload,))
+            view = published_view(_chart_env(parent, "cuenta=cuenta2"), "USDJPY")
+            self.assertEqual(view["bid"], "157.105")
+            off = dict(parent)
+            off["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            self.assertIs(_chart_env(off, "cuenta=cuenta2"), off)
+        script = Path("ui/static/liquid/panel.js").read_text(encoding="utf-8")
+        for piece in ("data-account-selector", "request_id", "X-Floor-Action", "Confirmar"):
+            self.assertIn(piece, script)
+
+
+def _auth_env(env):
+    out = dict(env)
+    out["AI_FLOOR_ACCOUNT_2_ENABLED"] = "1"
+    out["AI_FLOOR_DASHBOARD_PASSWORD"] = "fixture-password-ok"
+    return out
+
+
+def _headers():
+    from ui.auth import REMEMBER_COOKIE, issue_remember_token
+    token = issue_remember_token("fixture-password-ok", 1_700_000_000)
+    return [(b"cookie", f"{REMEMBER_COOKIE}={token}".encode()), (b"x-floor-action", b"cerrar")]
 
 
 if __name__ == "__main__":

@@ -3,15 +3,22 @@
 The stored reason for the button is exactly ``manual``. A shutdown flatten is
 ``shutdown`` and is not counted as a manual close.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 
-from execution.account_env import account2_state_path
+from execution.account_env import account2_state_path, flatten_disabled
+
+
+_TICKET = re.compile(r"^[0-9]{1,20}$")
+_OPEN = ("filled", "submitted")
+_IN_FLIGHT = ("queued", "sent", "unknown")
+_RATE_LIMIT = 5
 
 
 _REASON_OK = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
@@ -96,22 +103,72 @@ def _connect(path):
     return con
 
 
+def ticket_ok(ticket):
+    """Digits only. A path, a slash or a query never reaches the broker DELETE."""
+    return isinstance(ticket, str) and _TICKET.fullmatch(ticket) is not None
+
+
+def open_tickets(env):
+    """Position ids still open in the cuenta 2 flags. Empty when the file is not that account."""
+    path = account2_state_path(env)
+    if path is None or not Path(path).is_file():
+        return set()
+    try:
+        con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        rows = con.execute("SELECT key, value FROM flags").fetchall()
+        con.close()
+    except (OSError, sqlite3.Error):
+        return set()
+    found = set()
+    for key, raw in rows:
+        if not isinstance(key, str) or not key.startswith("combo_") or not isinstance(raw, str):
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict) or parsed.get("exited") is True:
+            continue
+        if parsed.get("status") not in _OPEN:
+            continue
+        ticket = parsed.get("position_id")
+        if ticket_ok(ticket if isinstance(ticket, str) else str(ticket or "")):
+            found.add(str(ticket))
+    return found
+
+
 def enqueue(env, *, ticket, request_id, actor="dashboard", now=None):
     """Insert one mailbox row on the cuenta 2 file. Does not call the broker."""
     path = account2_state_path(env)
-    if path is None or not _request_ok(request_id) or not str(ticket or "").strip():
+    if path is None or not _request_ok(request_id):
         return {"ok": False, "error": "rejected"}
-    stamp = (now or datetime.now(timezone.utc)).isoformat()
+    if not ticket_ok(ticket):
+        return {"ok": False, "error": "format"}
+    if ticket not in open_tickets(env):
+        return {"ok": False, "error": "missing"}
+    stamp_at = now or datetime.now(timezone.utc)
+    stamp = stamp_at.isoformat()
     with _connect(path) as con:
         prior = con.execute("SELECT status FROM manual_closes WHERE request_id = ?", (request_id,)).fetchone()
         if prior is not None:
             return {"ok": False, "error": "duplicate", "status": prior[0]}
+        marks = ",".join("?" for _ in _IN_FLIGHT)
+        inflight = con.execute(
+            f"SELECT 1 FROM manual_closes WHERE ticket = ? AND status IN ({marks})",
+            (ticket, *_IN_FLIGHT)).fetchone()
+        if inflight is not None:
+            return {"ok": False, "error": "duplicate_ticket"}
+        cutoff = (stamp_at - timedelta(minutes=1)).isoformat()
+        recent = con.execute(
+            "SELECT COUNT(*) FROM manual_closes WHERE requested_at >= ?", (cutoff,)).fetchone()[0]
+        if recent >= _RATE_LIMIT:
+            return {"ok": False, "error": "rate"}
         con.execute("INSERT INTO close_mailbox(request_id, ticket, enqueued_at, actor) VALUES(?, ?, ?, ?)",
-                    (request_id, str(ticket).strip(), stamp, actor))
+                    (request_id, ticket, stamp, actor))
         con.execute(
             "INSERT INTO manual_closes(request_id, ticket, requested_at, reason, status, actor) "
             "VALUES(?, ?, ?, 'manual', 'queued', ?)",
-            (request_id, str(ticket).strip(), stamp, actor))
+            (request_id, ticket, stamp, actor))
     return {"ok": True, "status": "queued", "request_id": request_id}
 
 
@@ -159,6 +216,29 @@ def button_view(closes, ticket):
     return {"state": "idle", "label": "Cerrar ahora", "disabled": False}
 
 
+def quote_from_broker(broker, ticket):
+    """Price and P/L from the open book, read before the close removes the ticket."""
+    try:
+        positions = list(broker.open_trades())
+    except Exception:  # noqa: BLE001
+        return {}
+    for item in positions:
+        if str(getattr(item, "ticket", "")) != str(ticket):
+            continue
+        price = getattr(item, "current", None)
+        if price is None:
+            price = getattr(item, "price", None)
+        return {
+            "price": None if price is None else str(price),
+            "pnl": None if getattr(item, "profit", None) is None else str(item.profit),
+            "entry": None if getattr(item, "entry", None) is None else str(item.entry),
+            "side": getattr(item, "side", None),
+            "symbol": getattr(item, "symbol", None),
+            "program_price": None if getattr(item, "target", None) is None else str(item.target),
+        }
+    return {}
+
+
 def drain_one(env, broker, *, now=None, price_of=None, program_price_of=None):
     """One mailbox row. A rejected close stays on this account and is not retried here."""
     path = account2_state_path(env)
@@ -171,6 +251,13 @@ def drain_one(env, broker, *, now=None, price_of=None, program_price_of=None):
             return None
         request_id, ticket = row
         con.execute("UPDATE manual_closes SET status = 'sent' WHERE request_id = ?", (request_id,))
+    reader = price_of or (lambda item: quote_from_broker(broker, item))
+    quote = {}
+    if callable(reader):
+        try:
+            quote = reader(ticket) or {}
+        except Exception:  # noqa: BLE001
+            quote = {}
     try:
         result = broker.close_market(ticket, reason="manual", client_id=f"manual-{request_id}")
     except Exception:  # noqa: BLE001 - the row stays sent and the next loop can see it
@@ -189,21 +276,15 @@ def drain_one(env, broker, *, now=None, price_of=None, program_price_of=None):
     if not gone:
         _finish(path, request_id, ticket, status="unknown", detail="still_open", now=now)
         return {"request_id": request_id, "status": "unknown"}
-    price = pnl = program = symbol = side = None
-    if callable(price_of):
+    price, pnl = quote.get("price"), quote.get("pnl")
+    symbol, side = quote.get("symbol"), quote.get("side")
+    planned = quote.get("program_price")
+    if planned is None and callable(program_price_of):
         try:
-            quote = price_of(ticket) or {}
+            planned = program_price_of(ticket)
         except Exception:  # noqa: BLE001
-            quote = {}
-        price, pnl = quote.get("price"), quote.get("pnl")
-        symbol, side = quote.get("symbol"), quote.get("side")
-        planned = quote.get("program_price")
-        if planned is None and callable(program_price_of):
-            try:
-                planned = program_price_of(ticket)
-            except Exception:  # noqa: BLE001
-                planned = None
-        program = program_pnl(side, quote.get("entry"), price, pnl, planned)
+            planned = None
+    program = program_pnl(side, quote.get("entry"), price, pnl, planned)
     _finish(path, request_id, ticket, status="closed", price=price, pnl=pnl, program_pnl=program,
             symbol=symbol, side=side, now=now)
     return {"request_id": request_id, "status": "closed", "price": price, "pnl": pnl, "program_pnl": program}
@@ -223,10 +304,42 @@ def _finish(path, request_id, ticket, *, status, detail=None, price=None, pnl=No
         con.execute("DELETE FROM close_mailbox WHERE request_id = ?", (request_id,))
 
 
-def flatten_open(env, broker, *, now=None):
-    """Close every open ticket on this broker, then return. Used before cuenta 2 stops."""
+def mark_operator_stop(env):
+    """The only mark that allows a flatten. A deploy SIGTERM does not write it."""
     path = account2_state_path(env)
     if path is None:
+        return False
+    with _connect(path) as con:
+        con.execute(
+            "INSERT INTO flags(key, value) VALUES('cuenta2_operator_stop', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = '1'")
+    return True
+
+
+def operator_stop_marked(env):
+    path = account2_state_path(env)
+    if path is None or not Path(path).is_file():
+        return False
+    try:
+        con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        row = con.execute("SELECT value FROM flags WHERE key = 'cuenta2_operator_stop'").fetchone()
+        con.close()
+    except (OSError, sqlite3.Error):
+        return False
+    return row is not None and row[0] == "1"
+
+
+def should_flatten(env):
+    """Operator mark, and not disabled. SIGTERM alone is not a reason."""
+    if flatten_disabled(env):
+        return False
+    return operator_stop_marked(env)
+
+
+def flatten_open(env, broker, *, now=None, attempts=3, alert=None):
+    """Close every open ticket. A reject is alerted and retried, then left open."""
+    path = account2_state_path(env)
+    if path is None or not should_flatten(env):
         return []
     try:
         positions = list(broker.open_trades())
@@ -234,22 +347,44 @@ def flatten_open(env, broker, *, now=None):
         return []
     done = []
     stamp = (now or datetime.now(timezone.utc)).isoformat()
+    tries = attempts if isinstance(attempts, int) and attempts > 0 else 3
     for item in positions:
         ticket = str(getattr(item, "ticket", "") or "")
-        if not ticket:
+        if not ticket_ok(ticket):
             continue
         request_id = hashlib.sha256(f"shutdown:{ticket}".encode("utf-8")).hexdigest()
-        try:
-            broker.close_market(ticket, reason="shutdown", client_id=f"shutdown-{ticket}")
-        except Exception:  # noqa: BLE001
-            continue
+        status, detail = "rejected", "broker_rejected"
+        for _attempt in range(tries):
+            try:
+                result = broker.close_market(ticket, reason="shutdown", client_id=f"shutdown-{ticket}")
+            except Exception:  # noqa: BLE001
+                detail = "close_failed"
+                _alert(alert, ticket, detail)
+                continue
+            if getattr(result, "status", None) == "REJECTED":
+                detail = _safe_reason(getattr(result, "reason", None))
+                _alert(alert, ticket, detail)
+                continue
+            status, detail = "closed", None
+            break
         with _connect(path) as con:
             con.execute(
                 "INSERT OR REPLACE INTO manual_closes(request_id, ticket, symbol, side, requested_at, closed_at, "
-                "reason, status, actor) VALUES(?, ?, ?, ?, ?, ?, 'shutdown', 'closed', 'shutdown')",
-                (request_id, ticket, getattr(item, "symbol", None), getattr(item, "side", None), stamp, stamp))
-        done.append(ticket)
+                "reason, status, actor, detail) VALUES(?, ?, ?, ?, ?, ?, 'shutdown', ?, 'shutdown', ?)",
+                (request_id, ticket, getattr(item, "symbol", None), getattr(item, "side", None), stamp,
+                 stamp if status == "closed" else None, status, detail))
+        if status == "closed":
+            done.append(ticket)
     return done
+
+
+def _alert(alert, ticket, detail):
+    if not callable(alert):
+        return
+    try:
+        alert("EXNESS_EXIT_FAILED", {"reason": detail, "ticket": ticket, "cuenta": "cuenta2"})
+    except Exception:  # noqa: BLE001
+        return
 
 
 def record_signal(env, signal_id):

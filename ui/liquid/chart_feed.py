@@ -151,6 +151,28 @@ def _clean_view(symbol, row, timeframe=DEFAULT_TIMEFRAME):
     }
 
 
+def _query_value(query, name):
+    parsed = parse_qs(str(query or ""), keep_blank_values=False)
+    raw = (parsed.get(name) or [""])[0]
+    return str(raw).strip().lower()
+
+
+def _chart_env(env, query):
+    """Cuenta 2 chart reads only that account's flag file. Flag off keeps cuenta 1."""
+    if _query_value(query, "cuenta") != "cuenta2":
+        return env
+    from execution.account_env import account2_enabled, account2_state_path
+    if not account2_enabled(env):
+        return env
+    path = account2_state_path(env)
+    if not path:
+        return env
+    out = dict(env)
+    out["AI_FLOOR_EXNESS_STATE_DB_PATH"] = path
+    out.pop("AI_FLOOR_DB_PATH", None)
+    return out
+
+
 def published_view(env, symbol, timeframe=DEFAULT_TIMEFRAME):
     """The cycle's flag, or an explicit stale empty view. Never calls the broker."""
     from ui.exness_present import _flags
@@ -203,6 +225,7 @@ def answer(method, path, headers, env, *, now=None, cache=None, query=""):
     if symbol not in chart_symbols():
         return 404, _body({"error": "not_found"})
     timeframe = _timeframe_from(query)
+    env = _chart_env(env, query)
     if cache is not None and hasattr(cache, "note"):
         from execution.chart_cache import _as_time
         cache.note(symbol, timeframe, _as_time(now))
