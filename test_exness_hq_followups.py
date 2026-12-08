@@ -1,5 +1,5 @@
 """HQ follow-ups on the combo-exit branch. No account ids, hosts, or secrets in assertions."""
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 from urllib.error import URLError
