@@ -39,6 +39,9 @@ class ExnessSession:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.on_alert = None
         self._combo = SessionCombo(broker) if combo_enabled(env) else None
+        if self._combo is not None:
+            self._combo.refresh_desk = self.refresh_account_desk
+        self._desk_refresh_at = None
         self._feed = M5Feed(broker._transport.quotes) if m5_feed_enabled(env) else None
         self._quote_feed = None
         self._runner = None
@@ -162,9 +165,12 @@ class ExnessSession:
         client = getattr(transport, "_client", None)
         quotes = getattr(transport, "quotes", None)
         try:
+            # Outside the entry window ``manage`` can sit for ~15 min. One book read, at most
+            # every 30 s, keeps the chart's account snapshot on the same pace as the poll.
+            self.refresh_account_desk(at)
             # ``manage`` turns the broker's read cache off when it ends, so outside it
             # ``_read_cache`` is always None. The book ``manage`` last read is kept for the
-            # re-pricing between cycles. No broker call.
+            # re-pricing between cycles. No broker call beyond the 30 s desk read above.
             cache.refresh(at, client=client, quotes=quotes, desk=getattr(self, "desk", None),
                           book=getattr(self, "_chart_book", None))
         except Exception as exc:  # noqa: BLE001 - a chart read must not stop the poll
@@ -180,17 +186,51 @@ class ExnessSession:
                             type(exc).__name__, safe_detail(exc))
         return cache
 
+    def refresh_account_desk(self, at):
+        """One fresh book for the chart and the panel, at most every 30 seconds.
+
+        Called from the combo reconciliation and from the chart poll. ``_read`` goes through the
+        Exness client, which still waits out the 2/s window. No order is sent. A clock step
+        backwards is not a new read.
+        """
+        if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
+            return False
+        last = getattr(self, "_desk_refresh_at", None)
+        if isinstance(last, datetime) and last.tzinfo is not None and last.utcoffset() is not None:
+            gap = (at - last).total_seconds()
+            if 0 <= gap < 30:
+                return False
+        # A manage that already read the book must not take a second snapshot.
+        cached = getattr(self.broker, "_read_cache", None)
+        if cached is not None:
+            self._desk_refresh_at = at
+            self._apply_desk(cached, at)
+            return True
+        try:
+            book = self.broker._read(fresh=True)
+        except Exception as exc:  # noqa: BLE001 - the chart keeps the previous desk
+            LOG.warning("component=exness event=DESK_REFRESH_FAILED error_type=%s detail=%s",
+                        type(exc).__name__, safe_detail(exc))
+            return False
+        self._desk_refresh_at = at
+        self._apply_desk(book, at)
+        return True
+
     def _remember_desk(self, at):
         """Keep the book ``note_link`` already cached. Reading the cache is not a new broker call."""
         book = getattr(self.broker, "_read_cache", None)
         if book is None:
             return
+        self._apply_desk(book, at)
+
+    def _apply_desk(self, book, at):
         from execution.exness_desk import desk_from_book
         desk = desk_from_book(book, at)
-        if desk is not None:
-            self._stamp_marks(desk, book)
-            self.desk = desk
-            self._chart_book = book
+        if desk is None:
+            return
+        self._stamp_marks(desk, book)
+        self.desk = desk
+        self._chart_book = book
 
     def _publish_state(self, at):
         """BRAKE_STATE, enlace y marcas, a partir del libro que este ciclo ya leyó. Sin otra llamada al broker."""

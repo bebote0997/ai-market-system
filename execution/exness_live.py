@@ -31,6 +31,14 @@ def urllib_caller(method, url, headers, body, timeout=10):
         except (UnicodeError, json.JSONDecodeError):
             payload = {}
         return exc.code, payload if isinstance(payload, dict) else {}, dict(exc.headers or {})
+    except urllib.error.URLError as exc:
+        from execution.exness_client import network_detail
+        raise RuntimeError(network_detail(exc) or "URLError") from None
+    except TimeoutError:
+        raise RuntimeError("TimeoutError") from None
+    except ConnectionError as exc:
+        name = type(exc).__name__
+        raise RuntimeError(name if name.isidentifier() else "ConnectionError") from None
 
 
 def signer_from_env(env):

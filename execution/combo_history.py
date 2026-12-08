@@ -27,8 +27,12 @@ _MATCH_SECONDS = 120
 # Tickets closed before #104 stored no exit_reason. Motivo comes from Floor logs, not from Exness
 # (deal.reason was empty). Do not invent fix_30m: 382026 was a manual HQ close.
 # HQ confirmed the 25 Nov 2026 close of position 440549 was manual. The deal reason was empty.
-# This is the only ticket forced here. Any other ticket keeps the flag's own reason.
-TICKET_EXIT_OVERRIDE = {"440549": "hq_manual"}
+# 8 Dec 2026 Fix 686858 was closed by hand at the broker after the 30-minute exit did not run.
+# The wording is the owner's. Prices and P/L still come from the deals, not from this table.
+CEO_FIX_TICKET = "686858"
+CEO_FIX_REASON = "cierre manual por orden del CEO (fallo del time-exit Fix)"
+CEO_FIX_DAY = date(2026, 12, 8)
+TICKET_EXIT_OVERRIDE = {"440549": "hq_manual", CEO_FIX_TICKET: CEO_FIX_REASON}
 CLOSED_DEALS_FLAG = "exness_closed_deals"
 LONDON_FLAG_KEY = "combo_lon_2026-11-25"
 
@@ -39,7 +43,11 @@ KNOWN_EXIT_REASONS = {
     "382026": "hq_manual",
     # 25 Nov USDJPY 440549, closed by hand about 7 min after 11:00 ET. The deal reason was empty.
     "440549": "hq_manual",
+    CEO_FIX_TICKET: CEO_FIX_REASON,
 }
+_DEAL_EXTRA = ("comment", "client_id", "client_request_id", "reason", "close_reason", "order_reason", "order_type")
+_TIME_REASONS = ("fix_30m", "london_1100", "protection_missing", "time")
+_KEEP_REASONS = _TIME_REASONS + ("sl", "tp", "manual", CEO_FIX_REASON)
 _TERMINAL = ("done", "skipped", "cancelled")
 _DEAL_KEYS = ("type", "position_id", "price", "profit", "instrument", "direction",
               "volume", "create_time", "event_time")
@@ -129,6 +137,12 @@ def _deal_node(item):
         row["event_time"] = item.get("event_time")
     row["position_id"] = str(row.get("position_id") or "").strip() or None
     row["type"] = str(row.get("type") or "").strip().lower() or None
+    for name in _DEAL_EXTRA:
+        value = node.get(name)
+        if value in (None, "") and item is not node:
+            value = item.get(name)
+        if isinstance(value, str) and value.strip():
+            row[name] = value.strip()
     return row
 
 
@@ -614,6 +628,328 @@ def _window(states):
     if end < now:
         end = now
     return start, end
+
+
+_PIP_TOLERANCE = Decimal("10")
+
+
+def _near_level(price, level, pip):
+    if price is None or level is None or pip is None:
+        return False
+    return abs(price - level) <= pip * _PIP_TOLERANCE
+
+
+def infer_broker_exit(close_deal, state=None):
+    """``sl``, ``tp``, ``time`` or ``manual``.
+
+    The close price against the leg's stop and target comes first (10 pips, per symbol).
+    Deal reason fields are only a backup: live deals leave ``reason`` empty and carry no comment.
+    ``time`` is our own recorded close request, never a comment on the deal.
+    """
+    state = state if isinstance(state, dict) else {}
+    deal = close_deal if isinstance(close_deal, dict) else {}
+    from execution.session_combo import pip_size
+    symbol = str(state.get("symbol") or deal.get("instrument") or "").strip().upper()
+    price = _dec(deal.get("price"))
+    pip = pip_size(symbol)
+    if _near_level(price, _dec(state.get("stop")), pip):
+        return "sl"
+    if _near_level(price, _dec(state.get("target")), pip):
+        return "tp"
+    blob = " ".join(str(deal.get(name) or "") for name in (
+        "reason", "close_reason", "order_reason", "order_type")).lower().replace("-", "_").replace(" ", "_")
+    if "take_profit" in blob or blob.strip() in ("tp",):
+        return "tp"
+    if "stop_loss" in blob or "stop_out" in blob or blob.strip() in ("sl", "stop"):
+        return "sl"
+    if state.get("close_requested") == "time":
+        return "time"
+    return "manual"
+
+
+def _combo_comment(deal):
+    if not isinstance(deal, dict):
+        return ""
+    for name in ("comment", "client_id", "client_request_id"):
+        text = str(deal.get(name) or "").strip()
+        if text.startswith("combo-fix-") or text.startswith("combo-lon-"):
+            return text
+    return ""
+
+
+def _comment_key(text):
+    from execution.session_combo import fix_key, london_key
+    raw = str(text or "")
+    for marker, builder in (("combo-fix-", fix_key), ("combo-lon-", london_key)):
+        if not raw.startswith(marker):
+            continue
+        try:
+            day = datetime.strptime(raw[len(marker):len(marker) + 10], "%Y-%m-%d").date()
+        except ValueError:
+            return None
+        return builder(day)
+    return None
+
+
+def _group_deals(deals):
+    grouped = {}
+    for deal in deals or ():
+        if not isinstance(deal, dict):
+            continue
+        ticket = str(deal.get("position_id") or "").strip()
+        if ticket:
+            grouped.setdefault(ticket, []).append(deal)
+    return grouped
+
+
+def _closes_of(items):
+    return [item for item in items or () if item.get("type") == "close"]
+
+
+def _key_for_items(items):
+    from execution.session_combo import FIX_SYMBOLS, fix_key, london_key
+    comment = ""
+    for item in items or ():
+        comment = _combo_comment(item) or comment
+    keyed = _comment_key(comment)
+    if keyed:
+        return keyed
+    stamp = None
+    sample = None
+    for item in items or ():
+        if item.get("type") == "open":
+            stamp = _deal_time(item)
+            sample = item
+            break
+    if stamp is None:
+        for item in items or ():
+            stamp = _deal_time(item)
+            sample = item
+            if stamp is not None:
+                break
+    if stamp is None or sample is None:
+        return None
+    inst = str(sample.get("instrument") or "").strip().upper()
+    if inst == LONDON_SYMBOL:
+        return london_key(stamp.astimezone(NY).date())
+    if inst in FIX_SYMBOLS:
+        from zoneinfo import ZoneInfo
+        return fix_key(stamp.astimezone(ZoneInfo("Europe/London")).date())
+    return None
+
+
+def _broker_now(broker):
+    clock = getattr(broker, "_clock", None)
+    now = clock() if callable(clock) else datetime.now(timezone.utc)
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        return datetime.now(timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _ceo_recorded(broker, phase):
+    def done(state):
+        return (isinstance(state, dict) and str(state.get("position_id") or "") == CEO_FIX_TICKET
+                and state.get("exited") is True and state.get("exit_reason") == CEO_FIX_REASON
+                and _present(state.get("entry")) and _present(state.get("exit_price")) and _present(state.get("pnl")))
+
+    for state in (phase or {}).values():
+        if done(state):
+            return True
+    store = getattr(broker, "flag_store", None)
+    if store is None or not callable(getattr(store, "get_flag", None)):
+        return False
+    from execution.session_combo import fix_key
+    raw = None
+    try:
+        raw = store.get_flag(fix_key(CEO_FIX_DAY))
+    except Exception:  # noqa: BLE001
+        raw = None
+    return done(_load_state(raw) if isinstance(raw, str) else None)
+
+
+_DEAL_FETCH_COOLDOWN = timedelta(seconds=60)
+
+
+def _leg_identified(state):
+    return any(_present(state.get(name)) for name in ("position_id", "client_id", "symbol"))
+
+
+def _fetch_due(broker, now):
+    last = getattr(broker, "_combo_deal_fetch_at", None)
+    if not isinstance(last, datetime) or last.tzinfo is None or last.utcoffset() is None:
+        return True
+    if now.tzinfo is None or now.utcoffset() is None:
+        return True
+    gap = (now - last).total_seconds()
+    return gap < 0 or gap >= _DEAL_FETCH_COOLDOWN.total_seconds()
+
+
+def _should_fetch(broker, phase, now=None):
+    """Deals are read only for a leg we can match, and at most once a minute.
+
+    An armed leg with no position id, symbol, or client id is not a reason to fetch.
+    """
+    now = now or _broker_now(broker)
+    wanted = not _ceo_recorded(broker, phase)
+    if not wanted:
+        for state in (phase or {}).values():
+            if not isinstance(state, dict) or state.get("exited") is True or state.get("status") in _TERMINAL:
+                continue
+            if state.get("status") == "armed" and not _leg_identified(state):
+                continue
+            if state.get("status") in ("filled", "submitted") or _leg_identified(state):
+                wanted = True
+                break
+    if not wanted or not _fetch_due(broker, now):
+        return False
+    return True
+
+
+def _already_recorded(state, ticket):
+    if not isinstance(state, dict):
+        return False
+    if str(state.get("position_id") or "") != ticket or state.get("exited") is not True or state.get("status") != "done":
+        return False
+    if not all(_present(state.get(name)) for name in ("entry", "exit_price", "pnl", "exit_reason")):
+        return False
+    if ticket == CEO_FIX_TICKET:
+        return state.get("exit_reason") == CEO_FIX_REASON
+    return True
+
+
+def _remember_reason(state, key, ticket, closes):
+    stored = state.get("exit_reason") if isinstance(state.get("exit_reason"), str) else ""
+    if ticket == CEO_FIX_TICKET:
+        return CEO_FIX_REASON
+    if stored in _KEEP_REASONS or stored in KNOWN_EXIT_REASONS.values():
+        return stored
+    known = KNOWN_EXIT_REASONS.get(ticket)
+    if known:
+        return known
+    return infer_broker_exit(closes[-1] if closes else None, state)
+
+
+def _record_flat(state, key, ticket, deals, rows, put):
+    """Write the close onto the leg. False when it was already complete."""
+    if _still_held({"position_id": ticket}, rows):
+        return False
+    existing = str(state.get("position_id") or "").strip()
+    if existing and existing != ticket and state.get("exited") is True:
+        return False
+    items = _group_deals(deals).get(ticket) or []
+    closes = _closes_of(items)
+    if not closes or _already_recorded(state, ticket):
+        return False
+    reason = _remember_reason(state, key, ticket, closes)
+    state["position_id"] = ticket
+    state["status"] = "done"
+    state["exited"] = True
+    comment = ""
+    for item in items:
+        comment = _combo_comment(item) or comment
+    if comment and not _present(state.get("client_id")):
+        state["client_id"] = comment
+    for item in items:
+        inst = str(item.get("instrument") or "").strip().upper()
+        if inst and not _present(state.get("symbol")):
+            state["symbol"] = inst
+        if item.get("type") == "open" and not state.get("side"):
+            side = _deal_side(item.get("direction"))
+            if side:
+                state["side"] = side
+    if not state.get("exit_reason") or ticket == CEO_FIX_TICKET:
+        state["exit_reason"] = reason
+    fill_state_from_deals(state, deals, key=key)
+    _fill_times_from_deals(state, deals)
+    if ticket == CEO_FIX_TICKET:
+        state["exit_reason"] = CEO_FIX_REASON
+    elif state.get("exit_reason") not in _KEEP_REASONS and reason:
+        state["exit_reason"] = reason
+    try:
+        put(key, state)
+    except Exception:  # noqa: BLE001
+        LOG.info("component=session_combo event=COMBO_RECONCILED key=%s position_id=%s symbol=%s reason=flag_write_failed",
+                 key, ticket, state.get("symbol"))
+        return False
+    LOG.info("component=session_combo event=COMBO_RECONCILED key=%s position_id=%s symbol=%s reason=%s",
+             key, ticket, state.get("symbol"), state.get("exit_reason"))
+    return True
+
+
+def reconcile_absent_combos(broker, phase, leg, put):
+    """Mark a combo leg closed when the book no longer has it. Idempotent. Sends nothing.
+
+    ``leg(key)`` returns the in-memory flag. A missing history client does nothing and logs nothing.
+    """
+    if not isinstance(phase, dict) or not callable(leg) or not callable(put):
+        return 0
+    client = history_client(broker)
+    if client is None:
+        return 0
+    now = _broker_now(broker)
+    if not _should_fetch(broker, phase, now):
+        return 0
+    rows = open_rows(broker)
+    if rows is None:
+        return 0
+    broker._combo_deal_fetch_at = now
+    start = now - timedelta(days=14)
+    if not _ceo_recorded(broker, phase):
+        ceo_start = datetime(CEO_FIX_DAY.year, CEO_FIX_DAY.month, CEO_FIX_DAY.day, tzinfo=timezone.utc)
+        if ceo_start < start:
+            start = ceo_start
+    try:
+        deals = fetch_deals(client, start, now + timedelta(hours=1))
+    except Exception as exc:  # noqa: BLE001
+        _log("failed", reason="read_failed", error_type=type(exc).__name__)
+        return 0
+    open_ids = {_row_ticket(row) for row in rows}
+    grouped = _group_deals(deals)
+    seen = set()
+    count = 0
+
+    def note(key, ticket):
+        nonlocal count
+        state = leg(key)
+        if _record_flat(state, key, ticket, deals, rows, put):
+            count += 1
+            seen.add(ticket)
+
+    for key, state in list(phase.items()):
+        if not isinstance(state, dict) or state.get("status") in ("skipped", "cancelled"):
+            continue
+        ticket = str(state.get("position_id") or "").strip()
+        if ticket and ticket in open_ids:
+            continue
+        if ticket and _closes_of(grouped.get(ticket)):
+            note(key, ticket)
+            continue
+        if state.get("exited") is True and state.get("status") in _TERMINAL:
+            continue
+        identified = state.get("status") in ("filled", "submitted") or any(
+            _present(state.get(name)) for name in ("position_id", "client_id", "symbol"))
+        if not identified:
+            continue
+        found = resolve_closed_ticket(state, key, deals, rows)
+        if found and _closes_of(grouped.get(found)):
+            note(key, found)
+    for ticket, items in grouped.items():
+        if not ticket or ticket in open_ids or ticket in seen or not _closes_of(items):
+            continue
+        comment = ""
+        for item in items:
+            comment = _combo_comment(item) or comment
+        key = _comment_key(comment) if comment else None
+        if key is None and ticket == CEO_FIX_TICKET:
+            key = _key_for_items(items)
+        if key is None:
+            continue
+        note(key, ticket)
+    if CEO_FIX_TICKET not in open_ids and CEO_FIX_TICKET not in seen and _closes_of(grouped.get(CEO_FIX_TICKET)):
+        from execution.session_combo import fix_key
+        key = _key_for_items(grouped[CEO_FIX_TICKET]) or fix_key(CEO_FIX_DAY)
+        note(key, CEO_FIX_TICKET)
+    return count
 
 
 def remember_exit(state, ticket=None, *, key=None, broker=None, deals=None, get_json=None):
