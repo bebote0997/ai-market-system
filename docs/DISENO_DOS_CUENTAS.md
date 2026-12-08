@@ -4,7 +4,7 @@ _Fase 1, solo diseño. 2026-12-08. No hay código de producción en este cambio.
 
 Este documento describe cómo pasar de una cuenta Exness Standard Cent (USC) a dos, con un solo panel y un selector, sin cambiar el comportamiento de la cuenta que ya opera. La salida a producción queda para después del 16 de diciembre de 2026, y solo con un GO explícito del owner.
 
-El repositorio es público. Aquí no hay secretos, identificadores de cuenta, hosts, claves, tickets ni saldos. Los valores viven en el entorno del servicio, nunca en git.
+El repositorio es público. Aquí no hay secretos, identificadores de cuenta, hosts ni claves. Los valores viven en el entorno del servicio, nunca en git. Las cifras del panel de ejemplo (incluida una base de 31,000.00 USC) son ficticias: sirven para enseñar la comparación, no son una lectura del bróker.
 
 ## 1. Qué se pide
 
@@ -13,7 +13,8 @@ Una plataforma, dos cuentas, un panel.
 - **Cuenta 1.** La cuenta de hoy, tal cual. El panel no muestra botones de acción. El servidor rechaza cualquier cierre manual que la apunte, aunque alguien fabrique la petición.
 - **Cuenta 2.** Otra cuenta Exness Standard Cent, misma estrategia, mismos pares, mismo 1 % y los mismos frenos. Cada posición abierta lleva un botón «Cerrar ahora», con confirmación. El cierre se guarda con precio, hora y motivo exacto `manual`.
 - **Aislamiento.** Credenciales (solo por nombre de variable), flags `combo_*`, freno, saldo, historial, contabilidad y alertas van por cuenta. Un fallo de la cuenta 2 no bloquea ni altera la cuenta 1: otro proceso, otro límite de peticiones, otra base, y las excepciones se quedan en su lado.
-- **Panel.** Selector, vistas por cuenta y una vista de comparación.
+- **Entradas a la vez.** La misma señal, con la misma hora, en las dos cuentas. Cada una la ejecuta por su cuenta: si una orden falla, la otra no se deshace.
+- **Panel.** Selector, vistas por cuenta y una comparación que parte de la base de cada cuenta: P/L en USC y en %, más las dos curvas de equity superpuestas. El owner prevé fondear las dos con el mismo capital, del orden de 31,000 USC.
 - **Estándares de la fase de implementación.** Pruebas, lint y CI en verde. Esta fase no los ejecuta sobre código nuevo porque no lo hay.
 
 ## 2. Fuera de alcance
@@ -258,6 +259,32 @@ El cierre manual espera hueco en el cliente de la cuenta 2. No usa el otro.
 
 `0` o ausente no arranca el proceso. El SL/TP que el bróker ya tenga se queda; la salida por reloj dejaría de ejecutarse. Por eso apagar del todo, con una posición abierta, es una decisión del owner (sección 16), no el camino por defecto para «parar entradas».
 
+### 7.5 La misma señal, a la vez, en las dos cuentas
+
+Las dos cuentas operan en paralelo. Cuando hay entrada, es la misma: mismo par, mismo lado, misma hora de señal. La ejecución es independiente. Una no espera a que la otra confirme el fill.
+
+Hoy `SessionCombo.manage` calcula el rango, el cruce y el fix con las velas y el bid/ask de su propia sesión. Si cada proceso lo hiciera solo, un GET vacío, un tick más viejo o un despertar a destiempo darían dos decisiones distintas. Eso no vale.
+
+La señal se calcula **una vez** y se publica **antes** de que nadie mande la orden.
+
+1. Al empezar el `manage` de la cuenta 1, la función que ya decide el cruce (rango asiático, vela M5 abierta, fix de las 16:00) produce un objeto o nada. La cuenta 1 es quien calcula porque ya tiene el feed M5. La cuenta 2 no vuelve a calcular el rango ni el movimiento del fix.
+2. Si hay señal, se escribe en un fichero aparte del de los flags, en el disco durable, con reemplazo atómico (fichero temporal y rename). Nombre previsto: el que fije `AI_FLOOR_COMBO_SIGNAL_PATH`, por defecto junto al estado de la cuenta 1, fichero nuevo, no su tabla `flags`. La cuenta 2 solo lo lee. No lleva identificador de cuenta, clave ni host.
+3. El objeto lleva `signal_id` (una Londres y un fix por día), `kind` (`london` o `fix`), `symbol`, `side`, `trigger_at` (apertura de la vela M5 en UTC, la hora compartida), los dos precios del rango o el movimiento del fix, y `schema`. Ese objeto no se reescribe: otro cruce el mismo día no cambia el `signal_id` ya publicado.
+4. Las dos cuentas guardan ese `signal_id` y ese `trigger_at` en su propio flag. La hora de la decisión es la de la señal, igual en las dos. La hora del fill es la de cada ejecución y puede separarse unos segundos.
+5. Cada proceso, en su propio cliente y sin esperar el HTTP de la otra, manda su orden en cuanto ve la señal y sigue dentro de la ventana (Londres hasta las 05:00 ET, fix los primeros 5 minutos). El desfase típico es el del sondeo, unos segundos, dentro de la misma vela. No comparten candado en el `submit`.
+6. El tamaño sale del equity, el balance, el contrato y el bid/ask **de esa cuenta**. Con la misma base y el mismo tope, los lotes coinciden. Si más adelante el equity se separa, los lotes se separan: eso es tamaño, no otra señal. El SL de Londres es el otro lado del rango compartido. El TP a 2R y el SL de 30 pips del fix se miden desde el fill de cada cuenta, así que esos precios pueden diferir en el tick del fill.
+
+Si una orden falla, la otra sigue:
+
+| Qué pasa | Cuenta que falla | La otra |
+|---|---|---|
+| `REJECTED` o lote por debajo del mínimo | El flag del día queda terminal (`rejected` o `skipped`) con ese `signal_id`. Ese día no hay segundo intento, para no entrar luego con otra vela. | Su orden no se cancela ni se reabre. |
+| HTTP 202 / desconocido | Sigue el sondeo que ya existe, solo en esa cuenta, hasta ver la posición o agotar el reintento. | No espera. |
+| Cotización vieja o ventana ya cerrada cuando le toca leer la señal | No envía. El flag anota `missed_window` con el `signal_id`. | Puede haber llenado ya. La diferencia se ve en la comparación. No se manda un trade para igualarlas. |
+| El proceso de la cuenta 1 no llega a publicar | No hay señal. La cuenta 2 no inventa una entrada. Sus salidas y su cierre manual siguen. | — |
+
+La cuenta 2 no abre una pata cuyo `signal_id` no esté en el fichero. Así no se adelanta ni se desfasa.
+
 ## 8. Freno por cuenta
 
 `ExnessBrakes.from_env` ya recibe un almacén y un entorno. La cuenta 2 le pasa su `SqliteFlags` y el entorno mapeado.
@@ -371,14 +398,43 @@ La comparación no lleva botones. El cierre solo está en las filas de la cuenta
 
 ### 11.4 Comparación
 
-Dos columnas, Cuenta 1 y Cuenta 2, leídas de las dos fotos ya publicadas. No hay un GET nuevo al bróker.
+Dos columnas, Cuenta 1 y Cuenta 2, leídas de las dos fotos ya publicadas. No hay un GET nuevo al bróker. El owner prevé dejar en las dos el mismo capital, del orden de 31,000 USC. La pantalla no supone que las bases coincidan: cada % usa la base de **esa** cuenta.
 
-- Divisa, saldo, equity, P/L flotante.
+La base es la que ya guarda el freno al primer equity (`exness_brake_start`), con su fecha. No se copia la base de la cuenta 1 a la cuenta 2. Si las dos arrancan en 31,000.00 USC, las dos curvas salen del mismo punto y el % es comparable. Si una base falta, esa columna dice `NO_DATA` y no toma el número de la otra.
+
+En cada columna, desde su propia base:
+
+- Base de inicio, en USC, y la fecha.
+- Equity actual.
+- P/L en USC: equity menos esa base. El realizado y el flotante se distinguen; el P/L de la comparación que se pone al lado del % es el de equity contra la base.
+- P/L en %: ese mismo P/L dividido por la base de la cuenta. Cero si la base no es un importe positivo.
+- Posición abierta (par, lado, hora de la señal compartida). Sin ticket completo.
 - Freno: en marcha, o el motivo (`daily_loss`, `drawdown`).
-- Posiciones abiertas (recuento, par, lado). Sin ticket completo.
-- P/L realizado del día de trading y del tramo que el Historial ya usa.
-- Hora de la última lectura. Si es vieja, se dice, no se sustituye por un cero.
-- Una columna sin foto muestra `NO_DATA` y no toma números de la otra.
+
+Debajo, una sola gráfica con las dos series superpuestas. El eje es equity en USC. Las dos polilíneas usan la serie que cada cuenta ya guarda para su Historial, reescalada para que el primer punto de cada una sea su base. No se inventan puntos: si a una le falta la serie, se dibuja solo la otra y la leyenda lo dice. Leyenda: Cuenta 1 y Cuenta 2.
+
+Una columna sin foto muestra `NO_DATA` en sus cifras y no rellena con la otra.
+
+### 11.5 Maquetas
+
+Estáticas, en `docs/mockups/`. Mismo cristal que `ui/static/liquid/glass.css` (tema claro). Cifras ficticias, con la franja «EJEMPLO · cifras ficticias · no es una cuenta real». La base de ejemplo es 31,000.00 USC el 16 dic 2026 en las dos. La segunda fila de posiciones solo está para ver el botón en cada una: en vivo sigue habiendo como mucho una posición.
+
+| Vista | Escritorio (~1440 px) | Móvil (~390 px) |
+|---|---|---|
+| Selector abierto | [selector-escritorio.png](mockups/selector-escritorio.png) | [selector-movil.png](mockups/selector-movil.png) |
+| Cuenta 1, sin botones, «Solo programa» | [cuenta1-escritorio.png](mockups/cuenta1-escritorio.png) | [cuenta1-movil.png](mockups/cuenta1-movil.png) |
+| Cuenta 2, «Cerrar ahora» en cada fila y confirmación | [cuenta2-escritorio.png](mockups/cuenta2-escritorio.png) | [cuenta2-movil.png](mockups/cuenta2-movil.png) |
+| Comparar: base, USC, % y curvas superpuestas | [comparar-escritorio.png](mockups/comparar-escritorio.png) | [comparar-movil.png](mockups/comparar-movil.png) |
+
+HTML de cada vista: `selector.html`, `cuenta1.html`, `cuenta2.html`, `comparar.html`, más `mock.css`. No los sirve el panel.
+
+![Selector, escritorio, ejemplo](mockups/selector-escritorio.png)
+
+![Cuenta 1, escritorio, ejemplo](mockups/cuenta1-escritorio.png)
+
+![Cuenta 2 con confirmación, escritorio, ejemplo](mockups/cuenta2-escritorio.png)
+
+![Comparar, escritorio, ejemplo](mockups/comparar-escritorio.png)
 
 ## 12. Plan de pruebas
 
@@ -402,7 +458,8 @@ La suite sigue siendo la de `docs/WORKFLOW.md` (`python -m unittest discover -q`
 | Rechazo del bróker | Estado `rejected` en la cuenta 2. La cuenta 1 intacta. |
 | Freno | `evaluate` que dispara `daily_loss` en la cuenta 2 deja `exness_brake_halt` solo en su fichero. |
 | Alertas | Veinte avisos de la cuenta 2 no aumentan `dropped` del sumidero de la cuenta 1. |
-| Comparación | Con la foto de la cuenta 2 ausente, la columna dice `NO_DATA` y la cuenta 1 pinta sus cifras. |
+| Comparación | Con la foto de la cuenta 2 ausente, la columna dice `NO_DATA` y la cuenta 1 pinta sus cifras. El % de cada una sale de su base, no de la otra. Con las dos bases en 31000 de prueba, las curvas comparten el origen. |
+| Señal única | El mismo `signal_id` y el mismo `trigger_at` quedan en los dos flags. Un `REJECTED` en la cuenta 2 no cancela la orden de la cuenta 1 ni abre otra entrada ese día en la cuenta 2. Sin fichero de señal, la cuenta 2 no abre. |
 | Modo `exits` | No se llama a la apertura. Un cierre encolado sí se ejecuta. |
 
 Los tests de regresión del panel (`test_liquid_glass.py` y los de fase) siguen pasando con la bandera apagada: el HTML de la cuenta 1 no gana nodos de acción.
@@ -440,6 +497,8 @@ Orden, después de que el owner acepte este diseño. Nada de esto ocurre en este
 | Dos instancias del servicio | Sigue prohibido. Doblaría las dos cuentas. |
 | Disco efímero | El fichero nuevo va al mismo disco durable. Sin ese disco no se enciende la cuenta 2. |
 | Choque con el arreglo del Fix | El cierre nuevo no edita `_close_leg` ni el libro de Londres. |
+| Cada cuenta calcula su propia entrada y se desfasan | La señal se publica una vez, con `trigger_at` de la vela. La cuenta 2 no recalcula el rango. Un fallo de orden no se copia a la otra ni se corrige con un trade de más. |
+| La cuenta 1 caída deja a la cuenta 2 sin entradas nuevas | Es a propósito: mejor no entrar que inventar otra señal. Las salidas de la cuenta 2 siguen. |
 | Filtrar secretos en el diff | Revisión del PR: nombres de variable sí, valores no. `git diff --check`. |
 
 El riesgo que no se elimina: un fallo del nodo (memoria, reinicio de Render) para las dos a la vez. Separarlas en dos servicios sería otro coste y otra aprobación. No entra en esta fase.
@@ -452,26 +511,27 @@ Horas de implementación, cuando el owner autorice la fase 2. No son un calendar
 |---|---|
 | Adaptador de entorno, entorno del hijo y guardia de rutas | 4 |
 | Proceso `cuenta2_runner` y supervisor que no tumba a la cuenta 1 | 8 |
+| Señal única, fichero compartido y ejecución en paralelo | 5 |
 | Fichero SQLite, buzón y registro | 4 |
 | Freno y frase de reanudación por cuenta | 3 |
 | Cierre manual: consumo, idempotencia, precio desde el deal | 8 |
 | Endpoint, sesión y rechazo de la cuenta 1 | 5 |
 | Panel: selector, vistas y botón con confirmación | 10 |
-| Vista Comparar | 4 |
+| Vista Comparar, % sobre la base de cada cuenta y curvas superpuestas | 6 |
 | Gráfico leído del flag de la cuenta elegida | 3 |
 | Sumidero de alertas propio | 3 |
 | Pruebas de la sección 12 | 8 |
 | Ruff, CI y nota de despliegue | 3 |
-| **Total** | **63** |
+| **Total** | **70** |
 
-Lo más delicado es el supervisor (8 h) y el cierre con el precio real (8 h). El panel es largo porque el HTML actual no tiene acciones y el refresco de 20 s no puede perder la confirmación a medias.
+Lo más delicado es el supervisor (8 h), el cierre con el precio real (8 h) y la señal única (5 h): tiene que salir antes de las dos órdenes y no puede convertirse en un segundo cálculo dentro de la cuenta 2. El panel es largo porque el HTML actual no tiene acciones y el refresco de 20 s no puede perder la confirmación a medias.
 
 ## 16. Qué tiene que aportar el owner
 
 Nada de esto se escribe en el repositorio, en el PR ni en un chat.
 
 1. Abrir una segunda cuenta Exness Standard Cent, en USC, distinta de la cuenta 1. Completar el KYC que Exness pida para poder crear la clave.
-2. Depositar en esa cuenta. El importe lo decide el owner. El tamaño de la orden sigue siendo el menor entre el 1 % del equity, el 1 % del balance y el tope de 100 USC (o el tope de `AI_FLOOR_EXNESS_RISK_CAP_2` si lo define). Si el lote mínimo arriesga más que ese tope, esa entrada no se envía: el depósito tiene que bastar para el lote mínimo de USDJPY, GBPUSD y EURUSD con ese tope.
+2. Fondear la cuenta 2 con el mismo capital que la cuenta 1. La previsión del owner es del orden de 31,000 USC en cada una. El tamaño de la orden sigue siendo el menor entre el 1 % del equity, el 1 % del balance y el tope de 100 USC (o el tope de `AI_FLOOR_EXNESS_RISK_CAP_2` si lo define). Si el lote mínimo arriesga más que ese tope, esa entrada no se envía: el depósito tiene que bastar para el lote mínimo de USDJPY, GBPUSD y EURUSD con ese tope. La comparación usará la base que lea cada cuenta al arrancar; si las dos quedan en la misma cifra, el % y las curvas salen del mismo punto.
 3. Crear una clave de API nueva, solo de esa cuenta, con permiso de operar. No sirve la clave de la cuenta 1 ni una clave de solo lectura. Si el formulario pide direcciones de salida, autorizar las mismas que ya usa la cuenta 1. La privada se muestra una vez: va al entorno del servicio y a ningún otro sitio.
 4. Crear en el mismo servicio, sin commitear los valores, estas variables:
    - `EXN_API_KEY_2`
@@ -500,4 +560,4 @@ Nada de esto se escribe en el repositorio, en el PR ni en un chat.
 
 ## 17. Esta fase
 
-Este PR solo añade este fichero. No cambia `docs/STATUS.md`, el código, las flags ni Render. No se mergea desde aquí.
+Este PR añade este fichero y las maquetas de `docs/mockups/` (HTML, CSS y PNG). No cambia `docs/STATUS.md`, el código de producción, las flags ni Render. No se mergea desde aquí.

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ejemplo · Cuenta 2</title>
+<link rel="stylesheet" href="../../ui/static/liquid/glass.css">
+<link rel="stylesheet" href="mock.css">
+</head>
+<body style="margin:0">
+<div class="lg" data-theme="light">
+<div class="example-banner">EJEMPLO · cifras ficticias · no es una cuenta real</div>
+<div class="shell">
+<aside class="side">
+  <div class="logo"><img class="mark" src="../../ui/static/liquid/logo_1_blanco.png" alt="Jt Trading Floor"></div>
+  <nav aria-label="Secciones"><button type="button"><i aria-hidden="true">⌂</i><span>Inicio</span></button><button type="button" aria-current="page"><i aria-hidden="true">▤</i><span>Posiciones</span></button><button type="button"><i aria-hidden="true">◷</i><span>Historial</span></button><button type="button"><i aria-hidden="true">⛨</i><span>Riesgo</span></button><button type="button"><i aria-hidden="true">⚙</i><span>Sistema</span></button></nav>
+  <div class="foot"><b>JT GROUP HOLDINGS</b><span>Maqueta · v2</span></div>
+</aside>
+<div class="main">
+<header class="mob-bar">
+  <button type="button" class="burger" aria-label="Menú">☰</button>
+  <img class="mark" src="../../ui/static/liquid/logo_1_blanco.png" alt="">
+  <div class="tools"><div class="acct" role="group" aria-label="Cuenta"><button type="button">Cuenta 1</button><button type="button" aria-current="true">Cuenta 2</button><button type="button">Comparar</button></div><span class="live">En vivo · ejemplo</span></div>
+</header>
+<header class="desk-head">
+  <div class="brand-row">
+    <img class="mark on-light" src="../../ui/static/liquid/logo_1_transparente.png" alt="Jt Trading Floor">
+    <div>
+      <h1>Cuenta 2</h1>
+      <p>mié 16 dic 2026 · 07:40 ET <span class="fresh">Datos de ejemplo</span></p>
+    </div>
+  </div>
+  <div class="tools"><div class="acct" role="group" aria-label="Cuenta"><button type="button">Cuenta 1</button><button type="button" aria-current="true">Cuenta 2</button><button type="button">Comparar</button></div><span class="live">En vivo · ejemplo</span></div>
+</header>
+<div class="kpis three"><article class="card kpi"><div class="label">P/L flotante</div><div class="value pos">+35.60 <span class="unit">USC</span></div><div class="minor">Suma de las filas de ejemplo</div></article><article class="card kpi"><div class="label">Operaciones activas</div><div class="value">2</div><div class="minor">La segunda fila es solo maqueta</div></article><article class="card kpi"><div class="label">Modo</div><div class="value">Manual</div><div class="minor">Cada fila tiene Cerrar ahora</div></article></div><div class="with-dialog"><div><article class="card"><h2>Posiciones abiertas · Cuenta 2</h2><div class="table-wrap"><table><thead><tr><th>Par</th><th>Lado</th><th class="num">Lotes</th><th class="num">Entrada</th><th class="num">Precio</th><th class="num">SL</th><th class="num">TP</th><th class="num">P/L USC</th><th>Señal</th><th></th></tr></thead><tbody><tr><td>USDJPY</td><td><span class="pill sell">SHORT</span></td><td class="num">0.10</td><td class="num">157.420</td><td class="num">157.105</td><td class="num">157.860</td><td class="num">156.540</td><td class="num pos">+48.00</td><td class="sig">02:15 ET</td><td><button type="button" class="close-now">Cerrar ahora</button></td></tr><tr><td>GBPUSD</td><td><span class="pill buy">LONG</span></td><td class="num">0.08</td><td class="num">1.27150</td><td class="num">1.27090</td><td class="num">1.26850</td><td class="num">1.27750</td><td class="num neg">−12.40</td><td class="sig">fila de muestra</td><td><button type="button" class="close-now">Cerrar ahora</button></td></tr></tbody></table></div><div class="row-cards"><article class="mini"><header><b>USDJPY</b><span class="pill sell">SHORT</span></header><div class="kv-row"><span>Lotes</span><b>0.10</b></div><div class="kv-row"><span>Entrada</span><b>157.420</b></div><div class="kv-row"><span>Precio</span><b>157.105</b></div><div class="kv-row"><span>SL / TP</span><b>157.860 / 156.540</b></div><div class="kv-row"><span>P/L USC</span><b class="pos">+48.00</b></div><div class="kv-row"><span>Señal</span><b>02:15 ET · misma señal</b></div><div class="kv-row"><span></span><button type="button" class="close-now">Cerrar ahora</button></div></article><article class="mini"><header><b>GBPUSD</b><span class="pill buy">LONG</span></header><div class="kv-row"><span>Lotes</span><b>0.08</b></div><div class="kv-row"><span>Entrada</span><b>1.27150</b></div><div class="kv-row"><span>Precio</span><b>1.27090</b></div><div class="kv-row"><span>SL / TP</span><b>1.26850 / 1.27750</b></div><div class="kv-row"><span>P/L USC</span><b class="neg">−12.40</b></div><div class="kv-row"><span>Señal</span><b>fila de muestra</b></div><div class="kv-row"><span></span><button type="button" class="close-now">Cerrar ahora</button></div></article></div><p class="hint">Ejemplo visual: el botón va en cada fila abierta. En vivo la estrategia mantiene como mucho una posición; la segunda fila solo enseña el sitio del botón.</p></article></div>
+<aside class="confirm" role="dialog" aria-label="Confirmar cierre">
+  <h2>Confirmar cierre</h2>
+  <div class="body">
+    <p>¿Cerrar ahora esta posición a mercado en la Cuenta 2?</p>
+    <p><b>USDJPY SHORT</b> · 0.10 lotes · ticket …1842</p>
+    <p class="hint">Se guardará el precio, la hora UTC y el motivo manual. Ejemplo: el cuadro se abre al pulsar «Cerrar ahora».</p>
+    <div class="actions">
+      <button type="button" class="ghost">Cancelar</button>
+      <button type="button" class="danger">Confirmar</button>
+    </div>
+  </div>
+</aside>
+</div>
+</div>
+</div>
+<nav class="tabs" aria-label="Secciones"><button type="button"><i aria-hidden="true">⌂</i><span>Inicio</span></button><button type="button" aria-current="page"><i aria-hidden="true">▤</i><span>Posiciones</span></button><button type="button"><i aria-hidden="true">◷</i><span>Historial</span></button><button type="button"><i aria-hidden="true">⛨</i><span>Riesgo</span></button><button type="button"><i aria-hidden="true">⚙</i><span>Sistema</span></button></nav>
+</div>
+</body>
+</html>
