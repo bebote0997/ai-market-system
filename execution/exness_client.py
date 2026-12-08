@@ -19,7 +19,8 @@ from urllib.parse import urlsplit
 # Auth is a signed header (EXN-API-KEY + EXN-TIMESTAMP + HMAC), not a bearer token and not a refresh token.
 # There is nothing to expire in this process. A single HTTP 401 AUTH_INVALID_API_KEY (seen once on
 # 2026-11-19 ~17:02 ET, gone by 17:10 without a key change) is retried once after the cached access point
-# is dropped. That covers a stale trading host. It does not rotate the key and it does not retry any other 401.
+# is dropped. A GET 401 AUTH_INVALID_SIGNATURE is retried once the same way. POST and DELETE are not
+# retried for a signature failure. Nothing here rotates the key.
 
 from execution.exness_sign import headers
 
@@ -103,17 +104,43 @@ def _error_code(payload):
 
 
 _SAFE_DETAIL = re.compile(r"^[A-Za-z_]{1,40}(?::[A-Za-z0-9_]{1,40}){0,7}$")
+_CLASS_NAME = re.compile(r"^[A-Za-z_]{1,40}$")
+# ``URLError(ConnectionResetError)`` and the same shape for a timeout. No host and no free text.
+_NETWORK_TEXT = re.compile(r"^(URLError|TimeoutError|ConnectionError)(\([A-Za-z_]{1,40}\))?$")
+_READ_AUTH = frozenset({"AUTH_INVALID_API_KEY", "AUTH_INVALID_SIGNATURE"})
+
+
+def network_detail(exc):
+    """Class names only. ``URLError(ConnectionResetError)``. A string reason is dropped."""
+    from urllib.error import URLError
+    if isinstance(exc, URLError):
+        reason = getattr(exc, "reason", None)
+        inner = type(reason).__name__ if isinstance(reason, BaseException) else ""
+        if _CLASS_NAME.match(inner):
+            return f"URLError({inner})"
+        return "URLError"
+    if isinstance(exc, TimeoutError):
+        return "TimeoutError"
+    if isinstance(exc, ConnectionError) and _CLASS_NAME.match(type(exc).__name__):
+        return type(exc).__name__
+    return None
 
 
 def safe_detail(exc):
     """The message of a Floor-built read error (``read_failed:429:3015:REQUEST_RATE_LIMIT:candles``), else ``none``.
 
     Only colon-separated words and numbers pass, so a host, a URL, a key or free text is never logged.
+    A network failure is the exception class, and the cause class when there is one.
     """
+    detail = network_detail(exc)
+    if detail:
+        return detail
     try:
         text = str(exc)
     except Exception:  # noqa: BLE001
         return "none"
+    if len(text) <= 80 and _NETWORK_TEXT.match(text):
+        return text
     return text if len(text) <= 200 and _SAFE_DETAIL.match(text) else "none"
 
 
@@ -142,8 +169,19 @@ def _host_ok(url):
 LOG = logging.getLogger("ai_floor.exness")
 
 
+def _read_auth_code(payload):
+    message = payload.get("error_message") if isinstance(payload, dict) else None
+    return message if message in _READ_AUTH else None
+
+
 def _auth_invalid(status, payload):
-    return status == 401 and isinstance(payload, dict) and payload.get("error_message") == "AUTH_INVALID_API_KEY"
+    """API-key 401. Orders may retry this once. A signature 401 on POST or DELETE is not this."""
+    return status == 401 and _read_auth_code(payload) == "AUTH_INVALID_API_KEY"
+
+
+def _read_auth_invalid(status, payload):
+    """GET 401 for a bad key or a bad signature. Retried once. Not used for orders."""
+    return status == 401 and _read_auth_code(payload) is not None
 
 
 def _local_reason(payload):
@@ -276,9 +314,11 @@ class ExnessClient:
             if self._mono_ms() <= before:
                 return "stalled"
 
-    def _drop_access_point(self):
+    def _drop_access_point(self, code="AUTH_INVALID_API_KEY"):
         """One line, no host and no key. The next call discovers again."""
-        LOG.warning("component=exness event=AUTH_RETRY code=AUTH_INVALID_API_KEY")
+        if code not in _READ_AUTH:
+            code = "AUTH_INVALID_API_KEY"
+        LOG.warning("component=exness event=AUTH_RETRY code=%s", code)
         self.access_point = None
 
     def discover(self):
@@ -293,8 +333,8 @@ class ExnessClient:
             raise RuntimeError(f"rate_limited:{_local_reason(payload)}:access_point")
         point = payload.get("access_point") if status == 200 else None
         if not _host_ok(point):
-            if retry and _auth_invalid(status, payload):
-                self._drop_access_point()
+            if retry and _read_auth_invalid(status, payload):
+                self._drop_access_point(_read_auth_code(payload))
                 return self._discover(False)
             raise RuntimeError(f"access_point_unavailable:{status}:{_error_code(payload)}")
         self.access_point = point.rstrip("/")
@@ -309,8 +349,8 @@ class ExnessClient:
         if not sent:
             raise RuntimeError(f"rate_limited:{_local_reason(payload)}:{operation_name(path)}")
         if status != 200:
-            if retry and _auth_invalid(status, payload):
-                self._drop_access_point()
+            if retry and _read_auth_invalid(status, payload):
+                self._drop_access_point(_read_auth_code(payload))
                 return self._get(path, False)
             raise RuntimeError(f"read_failed:{status}:{_error_code(payload)}:{operation_name(path)}")
         return payload

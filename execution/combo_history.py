@@ -630,20 +630,39 @@ def _window(states):
     return start, end
 
 
-def infer_broker_exit(close_deal):
-    """``sl``, ``tp``, ``time`` or ``manual`` from the closing deal. No prices are invented."""
-    if not isinstance(close_deal, dict):
-        return "manual"
-    comment = " ".join(str(close_deal.get(name) or "") for name in ("comment", "client_id", "client_request_id")).strip()
-    if comment.endswith("-exit"):
-        return "time"
-    blob = " ".join(str(close_deal.get(name) or "") for name in (
+_PIP_TOLERANCE = Decimal("3")
+
+
+def _near_level(price, level, pip):
+    if price is None or level is None or pip is None:
+        return False
+    return abs(price - level) <= pip * _PIP_TOLERANCE
+
+
+def infer_broker_exit(close_deal, state=None):
+    """``sl``, ``tp``, ``time`` or ``manual``.
+
+    The close price against the leg's stop and target comes first (a few pips, per symbol).
+    Deal reason fields are only a backup: live deals leave ``reason`` empty and carry no comment.
+    ``time`` is our own recorded close request, never a comment on the deal.
+    """
+    state = state if isinstance(state, dict) else {}
+    deal = close_deal if isinstance(close_deal, dict) else {}
+    from execution.session_combo import pip_size
+    symbol = str(state.get("symbol") or deal.get("instrument") or "").strip().upper()
+    price = _dec(deal.get("price"))
+    pip = pip_size(symbol)
+    if _near_level(price, _dec(state.get("stop")), pip):
+        return "sl"
+    if _near_level(price, _dec(state.get("target")), pip):
+        return "tp"
+    blob = " ".join(str(deal.get(name) or "") for name in (
         "reason", "close_reason", "order_reason", "order_type")).lower().replace("-", "_").replace(" ", "_")
     if "take_profit" in blob or blob.strip() in ("tp",):
         return "tp"
     if "stop_loss" in blob or "stop_out" in blob or blob.strip() in ("sl", "stop"):
         return "sl"
-    if blob.strip() in ("time", "time_exit"):
+    if state.get("close_requested") == "time":
         return "time"
     return "manual"
 
@@ -748,19 +767,42 @@ def _ceo_recorded(broker, phase):
     return done(_load_state(raw) if isinstance(raw, str) else None)
 
 
-def _should_fetch(broker, phase):
-    if not _ceo_recorded(broker, phase):
+_DEAL_FETCH_COOLDOWN = timedelta(seconds=60)
+
+
+def _leg_identified(state):
+    return any(_present(state.get(name)) for name in ("position_id", "client_id", "symbol"))
+
+
+def _fetch_due(broker, now):
+    last = getattr(broker, "_combo_deal_fetch_at", None)
+    if not isinstance(last, datetime) or last.tzinfo is None or last.utcoffset() is None:
         return True
-    for state in (phase or {}).values():
-        if not isinstance(state, dict) or state.get("exited") is True or state.get("status") in _TERMINAL:
-            continue
-        if state.get("status") in ("filled", "submitted"):
-            return True
-        if _present(state.get("position_id")) or _present(state.get("client_id")) or _present(state.get("symbol")):
-            return True
-        if state.get("status") == "armed":
-            return True
-    return False
+    if now.tzinfo is None or now.utcoffset() is None:
+        return True
+    gap = (now - last).total_seconds()
+    return gap < 0 or gap >= _DEAL_FETCH_COOLDOWN.total_seconds()
+
+
+def _should_fetch(broker, phase, now=None):
+    """Deals are read only for a leg we can match, and at most once a minute.
+
+    An armed leg with no position id, symbol, or client id is not a reason to fetch.
+    """
+    now = now or _broker_now(broker)
+    wanted = not _ceo_recorded(broker, phase)
+    if not wanted:
+        for state in (phase or {}).values():
+            if not isinstance(state, dict) or state.get("exited") is True or state.get("status") in _TERMINAL:
+                continue
+            if state.get("status") == "armed" and not _leg_identified(state):
+                continue
+            if state.get("status") in ("filled", "submitted") or _leg_identified(state):
+                wanted = True
+                break
+    if not wanted or not _fetch_due(broker, now):
+        return False
+    return True
 
 
 def _already_recorded(state, ticket):
@@ -784,7 +826,7 @@ def _remember_reason(state, key, ticket, closes):
     known = KNOWN_EXIT_REASONS.get(ticket)
     if known:
         return known
-    return infer_broker_exit(closes[-1] if closes else None)
+    return infer_broker_exit(closes[-1] if closes else None, state)
 
 
 def _record_flat(state, key, ticket, deals, rows, put):
@@ -841,15 +883,16 @@ def reconcile_absent_combos(broker, phase, leg, put):
     """
     if not isinstance(phase, dict) or not callable(leg) or not callable(put):
         return 0
-    if not _should_fetch(broker, phase):
-        return 0
     client = history_client(broker)
     if client is None:
+        return 0
+    now = _broker_now(broker)
+    if not _should_fetch(broker, phase, now):
         return 0
     rows = open_rows(broker)
     if rows is None:
         return 0
-    now = _broker_now(broker)
+    broker._combo_deal_fetch_at = now
     start = now - timedelta(days=14)
     if not _ceo_recorded(broker, phase):
         ceo_start = datetime(CEO_FIX_DAY.year, CEO_FIX_DAY.month, CEO_FIX_DAY.day, tzinfo=timezone.utc)

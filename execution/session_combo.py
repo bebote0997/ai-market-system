@@ -55,7 +55,8 @@ _FIELDS = ("status", "client_id", "exit_at", "exited", "symbol", "side", "logged
            "position_id", "volume", "opened_at", "stop", "target", "sltp_sent", "sltp_target",
            "protection_after", "protection_retry_done", "protection_close_done",
            "protection_miss_reads", "entry", "exit_price", "pnl", "exit_reason", "exit_unknown_seen",
-           "book_alert")
+           "book_alert", "entry_logged", "close_requested", "overdue_attempts", "overdue_next_at",
+           "overdue_stopped", "overdue_critical")
 _MATCH_SECONDS = 120
 _TERMINAL = ("filled", "skipped", "cancelled", "done", "submitted")
 _FILL_POLLS = 5
@@ -365,16 +366,41 @@ def _london_exit_due(comment, at):
     return at >= datetime.combine(day, time(11, 0), tzinfo=NY)
 
 
-def _combo_binding(comment, row):
+def _opened_stamp(value):
+    if _aware(value):
+        return value
+    return _parse_stamp(value)
+
+
+def _fix_exit_at(comment, row, state=None):
+    """When the position has no open time, use the flag, then the date in the client id.
+
+    The client id only carries the London date. That date's 16:00 plus ``FIX_HOLD`` is the
+    last fallback. None when the deadline still cannot be computed.
+    """
+    opened = _opened_stamp(getattr(row, "opened_at", None) if row is not None else None)
+    if opened is None and isinstance(state, dict):
+        opened = _opened_stamp(state.get("opened_at"))
+    if opened is not None:
+        return opened + FIX_HOLD
+    if isinstance(state, dict):
+        stored = _opened_stamp(state.get("exit_at"))
+        if stored is not None:
+            return stored
+    day = _comment_day(comment, "combo-fix-")
+    if day is None:
+        return None
+    return datetime.combine(day, time(16, 0), tzinfo=LONDON) + FIX_HOLD
+
+
+def _combo_binding(comment, row, state=None):
     """``(flag key, exit reason, exit_at)`` for a combo client id, or None.
 
     Fix exit is the open time plus ``FIX_HOLD`` when that time is known. London is 11:00 ET.
     """
     fix_day = _comment_day(comment, "combo-fix-")
     if fix_day is not None:
-        opened = getattr(row, "opened_at", None) if row is not None else None
-        exit_at = opened + FIX_HOLD if _aware(opened) else None
-        return fix_key(fix_day), "fix_30m", exit_at
+        return fix_key(fix_day), "fix_30m", _fix_exit_at(comment, row, state)
     lon_day = _comment_day(comment, "combo-lon-")
     if lon_day is not None:
         return london_key(lon_day), "london_1100", datetime.combine(lon_day, time(11, 0), tzinfo=NY)
@@ -405,6 +431,7 @@ class SessionCombo:
             return
         self._load_recent(at)
         self._reconcile_absent()
+        self._touch_desk(at)
         self._reconcile_submitted()
         self._exits(at)
         try:
@@ -755,13 +782,19 @@ class SessionCombo:
             state["exit_at"] = state["opened_at"] + FIX_HOLD
         elif exit_at is not None and state.get("exit_at") is None:
             state["exit_at"] = exit_at
+        self._log_fix_entry(state)
         try:
             self._put(key, state)
         except Exception:  # noqa: BLE001
             _log("COMMIT_BOOKKEEPING", reason="flag_write_failed", symbol=state.get("symbol"))
-        if str(state.get("client_id") or "").startswith("combo-fix-"):
-            _log("FIX_ENTRY", symbol=state.get("symbol"), side=state.get("side"))
         return True
+
+    def _log_fix_entry(self, state):
+        """One ``FIX_ENTRY`` per leg. Adopt and commit share this so a fill is not logged twice."""
+        if not str(state.get("client_id") or "").startswith("combo-fix-") or state.get("entry_logged"):
+            return
+        state["entry_logged"] = True
+        _log("FIX_ENTRY", symbol=state.get("symbol"), side=state.get("side"))
 
     def _send(self, day, symbol, side, entry, stop, target, client_id):
         try:
@@ -1112,6 +1145,16 @@ class SessionCombo:
         except Exception:  # noqa: BLE001 - the next cycle retries; this one still manages exits
             _log("COMBO_RECONCILED", reason="failed")
 
+    def _touch_desk(self, at):
+        """The chart's account snapshot, at most every 30 s, from the same cycle as reconciliation."""
+        hook = getattr(self, "refresh_desk", None)
+        if not callable(hook):
+            return
+        try:
+            hook(at)
+        except Exception:  # noqa: BLE001
+            _log("DESK_REFRESH", reason="failed")
+
     def _adopt_open_combo(self):
         """A visible combo position is ``filled`` with its exit. An armed flag does not clear that."""
         try:
@@ -1127,6 +1170,8 @@ class SessionCombo:
             state = self._leg(key)
             if state.get("exited") or state.get("status") in ("done", "skipped", "cancelled"):
                 continue
+            if state.get("overdue_attempts") or state.get("overdue_stopped"):
+                continue
             if (state.get("status") in ("filled", "submitted") and state.get("position_id") == row.ticket
                     and state.get("exit_at")):
                 continue
@@ -1140,24 +1185,27 @@ class SessionCombo:
                 state["side"] = row.side
             if getattr(row, "volume", None) is not None:
                 state["volume"] = format(row.volume, "f")
-            opened = getattr(row, "opened_at", None)
-            if _aware(opened):
+            opened = _opened_stamp(getattr(row, "opened_at", None)) or _opened_stamp(state.get("opened_at"))
+            if opened is not None:
                 state["opened_at"] = opened
-            if str(comment).startswith("combo-fix-") and _aware(state.get("opened_at")):
-                state["exit_at"] = state["opened_at"] + FIX_HOLD
+            if str(comment).startswith("combo-fix-"):
+                deadline = _fix_exit_at(comment, row, state)
+                if deadline is not None:
+                    state["exit_at"] = deadline
             elif exit_at is not None and state.get("exit_at") is None:
                 state["exit_at"] = exit_at
+            self._log_fix_entry(state)
             try:
                 self._put(key, state)
             except Exception:  # noqa: BLE001
                 _log("COMMIT_BOOKKEEPING", reason="flag_write_failed", symbol=state.get("symbol"))
-            if str(comment).startswith("combo-fix-"):
-                _log("FIX_ENTRY", symbol=state.get("symbol"), side=state.get("side"))
 
     def _close_overdue_book(self, at, asked):
         """Past exit, close the combo ticket even when the flag is not filled or submitted.
 
-        Does not open a trade and does not touch a position whose comment is not ``combo-fix-`` or ``combo-lon-``.
+        Does not open a trade and does not touch a position whose comment is not ``combo-fix-`` or
+        ``combo-lon-``. A leg already ``done`` or exited is left alone. A close that keeps failing
+        waits (60 s, then 120 s) and stops after three attempts with one CRITICAL alert.
         """
         if not _aware(at):
             return
@@ -1167,25 +1215,84 @@ class SessionCombo:
             return
         for row in trades:
             comment = str(getattr(row, "comment", "") or "")
-            binding = _combo_binding(comment, row)
-            if binding is None:
+            combo = comment.startswith("combo-fix-") or comment.startswith("combo-lon-")
+            if not combo:
                 continue
-            key, reason, exit_at = binding
+            binding = _combo_binding(comment, row)
+            key = binding[0] if binding is not None else None
+            state = self._leg(key) if key is not None else None
+            if binding is not None and state is not None and binding[1] == "fix_30m":
+                binding = (binding[0], binding[1], _fix_exit_at(comment, row, state))
+            if state is not None and (state.get("exited") or state.get("status") == "done"
+                                      or state.get("overdue_stopped")):
+                continue
+            reason = binding[1] if binding is not None else None
+            exit_at = binding[2] if binding is not None else None
             if reason == "london_1100":
-                if not _london_exit_due(comment, at):
-                    continue
-            elif not _aware(exit_at) or at < exit_at:
+                due = _london_exit_due(comment, at)
+            elif _aware(exit_at):
+                due = at >= exit_at
+            else:
+                due = None
+            symbol = getattr(row, "symbol", None)
+            if due is None:
+                if state is not None and key is not None:
+                    self._alert_once(key, state, "EXNESS_COMBO_OVERDUE", "exit_unknown", symbol)
+                else:
+                    self._high_alert("EXNESS_COMBO_OVERDUE", "exit_unknown", symbol)
+                continue
+            if not due:
                 continue
             ticket = getattr(row, "ticket", None)
             if not ticket or ticket in asked:
                 continue
-            state = self._leg(key)
-            tracked = state.get("status") in ("filled", "submitted") and not state.get("exited")
-            if not tracked:
-                self._high_alert("EXNESS_COMBO_OVERDUE", reason, getattr(row, "symbol", None))
-            if not self._finish_close(ticket, reason, comment, getattr(row, "symbol", None), asked):
+            if state is not None and self._overdue_waiting(state, at):
                 continue
-            self._mark_overdue_done(key, state, comment, row, reason)
+            if state is not None and reason in ("fix_30m", "london_1100") and state.get("close_requested") != "time":
+                state["close_requested"] = "time"
+            tracked = state is not None and state.get("status") in ("filled", "submitted") and not state.get("exited")
+            if not tracked:
+                self._high_alert("EXNESS_COMBO_OVERDUE", reason, symbol)
+            if self._finish_close(ticket, reason, comment, symbol, asked):
+                if state is not None:
+                    self._mark_overdue_done(key, state, comment, row, reason)
+                continue
+            if state is not None:
+                self._overdue_failed(key, state, at, symbol)
+
+    def _overdue_waiting(self, state, at):
+        nxt = _opened_stamp(state.get("overdue_next_at"))
+        return nxt is not None and at < nxt
+
+    def _overdue_failed(self, key, state, at, symbol):
+        """Three closes, then one CRITICAL and no further tries. 60 s, then 120 s, between them."""
+        attempts = int(state.get("overdue_attempts") or 0) + 1
+        state["overdue_attempts"] = attempts
+        if attempts >= 3:
+            state["overdue_stopped"] = True
+            if not state.get("overdue_critical"):
+                state["overdue_critical"] = True
+                self._critical_alert("EXNESS_COMBO_OVERDUE", "close_exhausted", symbol)
+        else:
+            state["overdue_next_at"] = (at + timedelta(seconds=60 * attempts)).isoformat()
+        try:
+            self._put(key, state)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _critical_alert(self, kind, reason, symbol=None):
+        """One operator alert. The broker sink delivers it when alerts are on."""
+        _log(kind, severity="CRITICAL", reason=reason, symbol=symbol)
+        alert = getattr(self._broker, "_alert", None)
+        if not callable(alert):
+            return
+        detail = {"reason": reason, "severity": "CRITICAL"}
+        if symbol:
+            detail["symbol"] = symbol
+        try:
+            alert(kind, detail)
+        except Exception:  # noqa: BLE001
+            _log("ALERT_FAILED", reason=kind)
 
     def _mark_overdue_done(self, key, state, comment, row, reason):
         if str(comment).startswith("combo-lon-"):
@@ -1214,6 +1321,8 @@ class SessionCombo:
 
     def _close_leg(self, key, state, ticket, row, asked, at):
         reason = self._exit_reason(key, state, row)
+        if reason in ("fix_30m", "london_1100") and state.get("close_requested") != "time":
+            state["close_requested"] = "time"
         if self._finish_close(ticket, reason, state.get("client_id"), state.get("symbol"), asked):
             state["exited"] = True
             state["status"] = "done"

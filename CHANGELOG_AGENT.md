@@ -6,6 +6,11 @@
 - En cada ciclo, una posición abierta con comentario `combo-fix-` o `combo-lon-` que ya pasó su hora (30 min, o 11:00 ET) se cierra por el cierre que ya existía, aunque el flag no esté `filled` ni `submitted`. Alerta HIGH `EXNESS_COMBO_OVERDUE`. No abre nada y no toca otras posiciones.
 - Si esa posición ya no está en el libro, el ciclo lee el deal de cierre y completa la pata, el historial y el panel (precio, hora, P/L). El motivo sale del deal: `sl`, `tp`, `time` si el cierre es nuestro, si no `manual`. Es idempotente.
 - El ticket 686858, cerrado a mano el 8 dic 2026, queda con el texto «cierre manual por orden del CEO (fallo del time-exit Fix)». Entrada, salida y P/L salen de los deals, no de una cifra fija. Sin id de cuenta, sin cambio de env, estrategia, frenos ni `render.yaml`.
+- Un GET con 401 `AUTH_INVALID_SIGNATURE` se reintenta una vez, igual que la clave. POST y DELETE de firma no se reintentan.
+- Un fallo de red se anota como `URLError(ConnectionResetError)` (la clase de la causa), sin host, URL ni clave.
+- El escritorio del gráfico se refresca como mucho cada 30 s desde la reconciliación y el sondeo. Si el ciclo ya leyó el libro, no pide otro snapshot. El cliente sigue el límite de 2/s.
+- Entre las 16:58 y las 17:15 ET, con el libro vacío, no sale `EXNESS_DISCONNECTED` / `quote_stale`. Con una posición o una orden, sí. El horario es America/New_York, con DST.
+- El motivo del cierre sale primero del precio contra el SL/TP (3 pips del símbolo). El campo del deal es respaldo. `time` solo si el Floor pidió el cierre. Una pata `armed` sin id, par ni client id no pide deals, y el pedido espera 60 s. Un cierre vencido que falla tres veces deja una alerta CRITICAL y no se reintenta. Una pata `done` no se vuelve a cerrar. `FIX_ENTRY` se anota una sola vez.
 
 
 ## 2026-12-02 — entrada y salida del Historial según el par

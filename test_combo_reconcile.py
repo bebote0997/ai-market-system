@@ -5,7 +5,8 @@ import json
 import logging
 import unittest
 
-from execution.combo_history import CEO_FIX_REASON, CEO_FIX_TICKET
+from execution.combo_history import CEO_FIX_REASON, CEO_FIX_TICKET, infer_broker_exit
+from execution.exness_transport import CommandResult, FakeExnessTransport
 from execution.exness_transport import Position
 from execution.session_combo import FIX_HOLD, SessionCombo, fix_key, london_key
 from test_combo_history import FakeHistoryClient, deal
@@ -254,11 +255,13 @@ class ReconcileTests(unittest.TestCase):
         tp_close = deal("802", "close", "150.501", ("3.25", "USC"), "2026-01-16T15:00:00+00:00",
                         instrument="USDJPY", direction="sell", volume="0.02")
         tp_close["deal"]["reason"] = "take_profit"
+        _clock, fake, broker, combo = world(at)
+        fake.push_tick(Decimal("150.20"), Decimal("150.21"), at)
         fake._client = FakeHistoryClient([tp_open, tp_close])
         fake.set_flag(london_key(at.date()), json.dumps({
             "status": "submitted", "exited": False, "symbol": "USDJPY", "side": "LONG",
             "position_id": "802", "client_id": "combo-lon-2026-01-16-LONG"}))
-        SessionCombo(broker, sleep=lambda _seconds: None).tick(at, [])
+        combo.tick(at, [])
         london = json.loads(fake.get_flag(london_key(at.date())))
         self.assertEqual(london["exit_reason"], "tp")
         self.assertEqual(london["exit_price"], "150.501")
@@ -278,7 +281,7 @@ class ReconcileTests(unittest.TestCase):
         self._attach(fake, [opened, closed])
         fake.set_flag(fix_key(at.date()), json.dumps({
             "status": "filled", "exited": False, "symbol": "EURUSD", "side": "SHORT",
-            "position_id": "803"}))
+            "position_id": "803", "close_requested": "time"}))
         combo.tick(at, [])
         self.assertEqual(json.loads(fake.get_flag(fix_key(at.date())))["exit_reason"], "time")
 
@@ -327,6 +330,155 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(again["pnl"], "98.01")
         self.assertEqual(again["exit_reason"], CEO_FIX_REASON)
         self.assertEqual(_closes(fake), [])
+
+    def test_realistic_deals_classify_sl_tp_time_and_manual(self):
+        """Live deals have an empty reason and no comment. Price versus stop/target decides."""
+        eur = {"symbol": "EURUSD", "side": "SHORT", "stop": "1.09049", "target": "1.08149"}
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09049"}, eur), "sl")
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09069"}, eur), "sl")
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.08149"}, eur), "tp")
+        self.assertEqual(infer_broker_exit(
+            {"type": "close", "price": "1.08700", "comment": "combo-fix-2026-01-16-EURUSD-exit"}, eur), "manual")
+        self.assertEqual(infer_broker_exit(
+            {"type": "close", "price": "1.08700"}, {**eur, "close_requested": "time"}), "time")
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "1.09089"}, eur), "manual")
+        jpy = {"symbol": "USDJPY", "stop": "150.000", "target": "150.600"}
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "150.020"}, jpy), "sl")
+        self.assertEqual(infer_broker_exit({"type": "close", "price": "150.040"}, jpy), "manual")
+
+        at = ny(2026, 1, 16, 18, 0)
+        _clock, fake, _broker, combo = world(at)
+        fake.push_tick(Decimal("1.09000"), Decimal("1.09010"), at, symbol="EURUSD")
+        opened = deal("901", "open", "1.08749", "0", "2026-01-16T16:00:10+00:00",
+                      instrument="EURUSD", direction="sell", volume="0.99")
+        closed = deal("901", "close", "1.09049", ("30", "USC"), "2026-01-16T16:12:00+00:00",
+                      instrument="EURUSD", direction="buy", volume="0.99")
+        self._attach(fake, [opened, closed])
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "filled", "exited": False, "symbol": "EURUSD", "side": "SHORT",
+            "position_id": "901", "stop": "1.09049", "target": "1.08149"}))
+        combo.tick(at, [])
+        self.assertEqual(json.loads(fake.get_flag(fix_key(at.date())))["exit_reason"], "sl")
+
+
+class OpenTimeFallbackTests(unittest.TestCase):
+    def test_missing_broker_open_time_uses_the_flag_or_alerts(self):
+        at = lon(2026, 1, 15, 16, 40)
+        opened = lon(2026, 1, 15, 16, 0)
+        _clock, fake, _broker, combo = world(at)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), at, symbol="EURUSD")
+        fake.positions = [Position("868", "EURUSD", "SHORT", Decimal("0.99"), Decimal("1.08200"),
+                                   comment="combo-fix-2026-01-15-EURUSD", opened_at=None)]
+        fake.set_flag(fix_key(opened.date()), json.dumps({
+            "status": "armed", "exited": False, "symbol": "EURUSD", "side": "SHORT",
+            "opened_at": opened.isoformat()}))
+        combo.tick(at, [])
+        self.assertEqual([command.position_ref for command in _closes(fake)], ["868"])
+
+        later = lon(2026, 1, 15, 17, 0)
+        clock, fake, broker, combo = world(later)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), later, symbol="EURUSD")
+        fake.positions = [Position("869", "EURUSD", "SHORT", Decimal("0.99"), Decimal("1.08200"),
+                                   comment="combo-fix-not-a-date", opened_at=None)]
+        alerts = []
+        broker._on_alert = lambda kind, detail: alerts.append((kind, detail.get("severity"), detail.get("reason")))
+        with self.assertLogs("ai_floor.session_combo", level=logging.INFO) as logs:
+            combo.tick(later, [])
+        self.assertEqual(_closes(fake), [])
+        self.assertEqual([row.ticket for row in fake.positions], ["869"])
+        self.assertIn("severity=HIGH", "\n".join(logs.output))
+        self.assertIn(("EXNESS_COMBO_OVERDUE", "HIGH", "exit_unknown"), alerts)
+
+
+class DealFetchCooldownTests(unittest.TestCase):
+    def test_a_blank_armed_leg_is_not_fetched_every_tick(self):
+        at = ny(2026, 1, 16, 18, 0)
+        clock, fake, broker, combo = world(at)
+        fake.push_tick(Decimal("1.1"), Decimal("1.1001"), at, symbol="EURUSD")
+        client = FakeHistoryClient([])
+        fake._client = client
+        fake.set_flag(fix_key(datetime(2026, 12, 8).date()), json.dumps({
+            "status": "done", "exited": True, "position_id": CEO_FIX_TICKET,
+            "exit_reason": CEO_FIX_REASON, "entry": "1.08749", "exit_price": "1.08648", "pnl": "98.01"}))
+        fake.set_flag(london_key(at.date()), json.dumps({
+            "status": "armed", "exited": False, "symbol": None, "side": None,
+            "position_id": None, "client_id": None}))
+        for step in range(10):
+            clock.at = at + timedelta(seconds=step)
+            combo.tick(clock.at, [])
+        self.assertEqual([path for path in client.paths if "/deals" in path], [])
+
+        fake.positions = [Position("802", "USDJPY", "LONG", Decimal("0.02"), Decimal("150.20"),
+                                   comment="combo-lon-2026-01-16-LONG", opened_at=at)]
+        fake.set_flag(london_key(at.date()), json.dumps({
+            "status": "submitted", "exited": False, "symbol": "USDJPY", "side": "LONG",
+            "position_id": "802", "client_id": "combo-lon-2026-01-16-LONG"}))
+        fresh = SessionCombo(broker, sleep=lambda _seconds: None)
+        clock.at = at + timedelta(minutes=2)
+        fresh.tick(clock.at, [])
+        first = len([path for path in client.paths if "/deals" in path])
+        self.assertEqual(first, 1)
+        clock.at = at + timedelta(minutes=2, seconds=30)
+        fresh.tick(clock.at, [])
+        self.assertEqual(len([path for path in client.paths if "/deals" in path]), 1)
+        clock.at = at + timedelta(minutes=3)
+        fresh.tick(clock.at, [])
+        self.assertEqual(len([path for path in client.paths if "/deals" in path]), 2)
+
+
+class OverdueAttemptTests(unittest.TestCase):
+    def test_three_failures_then_one_critical_and_a_done_leg_is_not_closed(self):
+        class RejectClose(FakeExnessTransport):
+            def submit(self, command):
+                if command.kind == "CLOSE":
+                    self.commands.append(command)
+                    return CommandResult("REJECTED", command.idempotency_key, None, "rejected")
+                return super().submit(command)
+
+        at = lon(2026, 1, 15, 16, 40)
+        clock, fake, broker, combo = world(at, transport=RejectClose())
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), at, symbol="EURUSD")
+        fake.positions = [Position("868", "EURUSD", "SHORT", Decimal("0.99"), Decimal("1.08200"),
+                                   comment="combo-fix-2026-01-15-EURUSD", opened_at=at - timedelta(minutes=40))]
+        fake.set_flag(fix_key(at.date()), json.dumps({"status": "armed", "exited": False, "symbol": "EURUSD"}))
+        alerts = []
+        broker._on_alert = lambda kind, detail: alerts.append((kind, detail.get("severity"), detail.get("reason")))
+
+        def closes():
+            return [command for command in fake.commands if command.kind == "CLOSE"]
+
+        combo.tick(at, [])
+        self.assertEqual(len(closes()), 1)
+        clock.at = at + timedelta(seconds=30)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), clock.at, symbol="EURUSD")
+        combo.tick(clock.at, [])
+        self.assertEqual(len(closes()), 1)
+        clock.at = at + timedelta(seconds=60)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), clock.at, symbol="EURUSD")
+        combo.tick(clock.at, [])
+        self.assertEqual(len(closes()), 2)
+        clock.at = at + timedelta(seconds=180)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), clock.at, symbol="EURUSD")
+        combo.tick(clock.at, [])
+        self.assertEqual(len(closes()), 3)
+        self.assertEqual(alerts.count(("EXNESS_COMBO_OVERDUE", "CRITICAL", "close_exhausted")), 1)
+        clock.at = at + timedelta(seconds=400)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), clock.at, symbol="EURUSD")
+        combo.tick(clock.at, [])
+        self.assertEqual(len(closes()), 3)
+        self.assertEqual(alerts.count(("EXNESS_COMBO_OVERDUE", "CRITICAL", "close_exhausted")), 1)
+
+        done_at = lon(2026, 1, 15, 17, 0)
+        _clock, fake, broker, combo = world(done_at)
+        fake.push_tick(Decimal("1.08100"), Decimal("1.08110"), done_at, symbol="EURUSD")
+        fake.positions = [Position("870", "EURUSD", "SHORT", Decimal("0.99"), Decimal("1.08200"),
+                                   comment="combo-fix-2026-01-15-EURUSD",
+                                   opened_at=done_at - timedelta(hours=1))]
+        fake.set_flag(fix_key(done_at.date()), json.dumps({
+            "status": "done", "exited": True, "symbol": "EURUSD", "position_id": "870"}))
+        combo.tick(done_at, [])
+        self.assertEqual(_closes(fake), [])
+        self.assertEqual([row.ticket for row in fake.positions], ["870"])
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@ Read-only unless ``AI_FLOOR_EXNESS_REAL_EXECUTION`` is exactly ``1`` and ``AI_FL
 
 A stale tick or a dropped WebSocket refuses new orders. The same idempotency key is never submitted twice.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as datetime_time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import ROUND_HALF_UP, Decimal
 import logging
 import time
@@ -30,6 +31,10 @@ REAL_CONFIRM = "EXNESS_REAL_AUTHORIZED"
 COMMISSION_ENV = "AI_FLOOR_EXNESS_COMMISSION_PER_LOT_SIDE"
 STALE_ENV = "AI_FLOOR_EXNESS_QUOTE_STALE_SECONDS"
 DEFAULT_STALE = 5
+_NY = ZoneInfo("America/New_York")
+# Daily rollover. Inclusive. Only an empty book skips the stale-quote alert.
+_ROLLOVER_START = datetime_time(16, 58)
+_ROLLOVER_END = datetime_time(17, 15)
 CANDLE_BACKOFF_SECONDS = (0.1, 0.2, 0.4)  # at least the 100 ms Exness gap; not a retry of HTTP 429
 ALLOWED = ("EURUSD", "GBPUSD", "USDJPY")
 _SECRET_ENV = ("EXN_PRIVATE_KEY", "EXN_API_KEY", "OANDA_PRACTICE_TOKEN", "OANDA_LIVE_TOKEN")
@@ -150,8 +155,9 @@ class ExnessBroker:
 
     def _alert(self, kind, detail):
         detail = detail or {}
-        if detail.get("severity") == "HIGH":
-            LOG.warning("component=exness event=%s severity=HIGH reason=%s", kind, detail.get("reason"))
+        level = detail.get("severity")
+        if level in ("HIGH", "CRITICAL"):
+            LOG.warning("component=exness event=%s severity=%s reason=%s", kind, level, detail.get("reason"))
         else:
             LOG.warning("component=exness event=%s reason=%s", kind, detail.get("reason"))
         if self._on_alert is None:
@@ -188,10 +194,28 @@ class ExnessBroker:
         if fresh:
             self._stale_alerted = False
             return True
+        if self._rollover_quiet(book):
+            return False
         if not self._stale_alerted:
             self._stale_alerted = True
             self._alert("EXNESS_DISCONNECTED", {"reason": "quote_stale"})
         return False
+
+    def _rollover_quiet(self, book):
+        """4:58–5:15 PM ET, and only when the book has no position and no pending order.
+
+        America/New_York keeps the window on the same clock through DST. Any open position or
+        order still alerts.
+        """
+        now = self._now()
+        local = now.astimezone(_NY).time().replace(microsecond=0)
+        if local < _ROLLOVER_START or local > _ROLLOVER_END:
+            return False
+        positions = getattr(book, "positions", None)
+        orders = getattr(book, "orders", None)
+        if positions is None or orders is None:
+            return False
+        return len(tuple(positions)) == 0 and len(tuple(orders)) == 0
 
     def _refuse(self, client_id, reason, result_type=SubmitResult):
         LOG.warning("component=exness event=ORDER_REFUSED reason=%s", reason)
