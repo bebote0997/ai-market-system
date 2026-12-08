@@ -328,10 +328,28 @@ class ExnessSession:
     def _run_combo(self, at, bars):
         if self._combo is None:
             return
+        bars = bars or ()
+        # Cuenta 2 consumes the shared signal and must not recompute an entry from its own bars.
+        if str((self._env or {}).get("AI_FLOOR_ACCOUNT_ROLE") or "") == "cuenta2":
+            bars = ()
+        else:
+            self._publish_shared_signal(at, bars)
         try:
-            self._combo.tick(at, bars or ())
+            self._combo.tick(at, bars)
         except Exception as exc:  # noqa: BLE001 - the next tick retries; paper is unchanged
             LOG.warning("component=session_combo event=TICK_FAILED error_type=%s", type(exc).__name__)
+
+    def _publish_shared_signal(self, at, bars):
+        """Write the one entry decision only while cuenta 2 is enabled. Off returns before any file."""
+        from execution.account_env import account2_enabled, signal_path
+        if not account2_enabled(self._env):
+            return None
+        try:
+            from execution.combo_signal import publish_live
+            return publish_live(self._env, at, bars, signal_path(self._env))
+        except Exception as exc:  # noqa: BLE001 - a missed publish must not change this account's tick
+            LOG.warning("component=exness event=SIGNAL_PUBLISH_FAILED error_type=%s", type(exc).__name__)
+            return None
 
     def _candidate(self, context, status):
         if status != PLAN_READY or not isinstance(context, dict):

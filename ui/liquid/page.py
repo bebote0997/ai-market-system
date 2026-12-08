@@ -109,6 +109,12 @@ def _choice(st, name, fallback, allowed):
 
 def render(st, section):
     """Shell once. Every 20 s only the live numbers are replaced, not the chart or the tab."""
+    import os
+    from execution.account_env import account2_enabled
+    if account2_enabled(os.environ):
+        from ui.liquid.accounts_panel import render_enabled
+        render_enabled(st, section)
+        return
     from execution.chart_cache import TIMEFRAMES, chart_symbols
     from ui.liquid.live import panel_marks
     from ui.liquid.render import fragment, live_island

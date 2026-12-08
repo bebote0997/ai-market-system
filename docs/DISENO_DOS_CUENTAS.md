@@ -1,6 +1,13 @@
 # Diseño — dos cuentas Exness, un panel
 
-_Fase 1, solo diseño. 2026-12-08. No hay código de producción en este cambio._
+_Fase 1, diseño, 2026-12-08. La implementación quedó en la misma rama, detrás de la bandera, sin deploy antes del 16 dic 2026._
+
+## Ajustes de HQ sobre este diseño
+
+1. La cuenta 2 muestra las mismas tarjetas que la cuenta 1 (balance, equity, P/L de hoy, día del ciclo, operaciones) y, además, el indicador MODO Manual.
+2. «Cerrar ahora» se desactiva mientras el cierre va en vuelo. Después muestra el precio y el P/L, o el error del bróker.
+3. El historial de la cuenta 2 tiene la columna Motivo con `sl`, `tp`, `time` o `manual`. La comparación cuenta los cierres manuales y su P/L frente al P/L que habría dado el cierre del programa (se escala el P/L real con los dos precios; si falta el precio del programa, queda sin precio).
+4. Parar la cuenta 2 con una posición abierta la aplana antes de salir. Es el comportamiento por defecto. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` lo deja en el bróker.
 
 Este documento describe cómo pasar de una cuenta Exness Standard Cent (USC) a dos, con un solo panel y un selector, sin cambiar el comportamiento de la cuenta que ya opera. La salida a producción queda para después del 16 de diciembre de 2026, y solo con un GO explícito del owner.
 

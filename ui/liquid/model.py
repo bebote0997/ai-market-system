@@ -281,8 +281,15 @@ def _leg_row(leg, currency):
         "ticket": leg["position_id"] or MISSING, "pnl": pnl, "pnl_tone": tone,
         "lots": _plain(leg["volume"]), "entry": _plain(leg.get("entry")),
         "exit_price": _plain(leg.get("exit_price")), "reason": _exit_label(leg),
+        "motivo": _motivo_code(leg.get("exit_reason")),
         "epoch": "" if leg["opened_at"] is None else str(int(leg["opened_at"].timestamp())),
     }
+
+
+def _motivo_code(reason):
+    """Short code for the cuenta 2 column. Empty when the stored reason is not one of the four."""
+    from execution.manual_close import motivo_code
+    return motivo_code(reason)
 
 
 def _exit_label(leg):

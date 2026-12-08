@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-08 — cuenta 2 detrás de la bandera, sin tocar la cuenta 1
+
+- `AI_FLOOR_ACCOUNT_2_ENABLED` apagada por defecto. Solo `1` o `exits` construyen el proceso. Las claves van en `EXN_API_KEY_2`, `EXN_PRIVATE_KEY_2`, `EXN_ACCOUNT_ID_2` y el resto de nombres `_2`, leídos del entorno. El proceso hijo no hereda las cuatro `EXN_*` de la cuenta 1.
+- Con la bandera apagada no se publica señal, no hay selector ni botón, y el POST de cierre responde 404. La ruta de la cuenta 1 responde 403 sin abrir su base.
+- La cuenta 2 pinta Balance, Equity, P/L de hoy, Día del ciclo y Operaciones, y además MODO Manual. «Cerrar ahora» queda desactivado en vuelo y luego muestra precio y P/L, o el error del bróker. El historial añade Motivo (`sl`, `tp`, `time`, `manual`). La comparación cuenta los cierres `manual` y su P/L frente al que sale de escalar ese P/L al precio del cierre del programa, si ese precio existe.
+- Al parar la cuenta 2, la posición abierta se aplana antes de salir. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` lo deja en el bróker. No hay deploy y no se enciende antes del 16 dic 2026.
+
+
 ## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
 
 - Si el broker ya muestra la posición, `_commit` la deja `filled` con `position_id` y `exit_at` (fix: apertura + 30 min). No vuelve a `armed` ni borra la salida. Un fallo al anotar el fill no deshace eso. Cada `False` deja `COMMIT_ABORTED` con el motivo.
