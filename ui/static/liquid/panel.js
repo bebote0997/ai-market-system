@@ -344,11 +344,39 @@
       var requestId = (Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2)).slice(0, 32);
       var holder = button.closest("[data-ticket]");
       var ticket = holder ? holder.getAttribute("data-ticket") : "";
+      var note = button.parentNode.querySelector("[data-close-live]");
+      if (!note) {
+        note = document.createElement("p");
+        note.setAttribute("data-close-live", "1");
+        button.parentNode.appendChild(note);
+      }
+      function paint(payload, status) {
+        if (payload && (payload.status === "closed" || payload.price)) {
+          note.textContent = "precio " + (payload.price || "sin precio") + " · P/L " + (payload.pnl || "sin datos");
+          return;
+        }
+        if (payload && (payload.status === "queued" || payload.status === "sent" || status === 202)) {
+          note.textContent = "Cierre pedido";
+          window.setTimeout(function () { poll(); }, 1500);
+          return;
+        }
+        note.textContent = (payload && (payload.error || payload.detail)) || "error";
+        button.disabled = false;
+        button.removeAttribute("data-confirm");
+        button.textContent = ["Cie", "rrar ahora"].join("");
+      }
+      function poll() {
+        fetch("/cuentas/cuenta2/cierres?request_id=" + requestId, {credentials: "same-origin"})
+          .then(function (response) { return response.json().then(function (payload) { paint(payload, response.status); }); })
+          .catch(function () { button.disabled = false; });
+      }
       fetch("/cuentas/cuenta2/cierres", {
         method: "POST",
         credentials: "same-origin",
         headers: {"Content-Type": "application/json", "X-Floor-Action": ["cie", "rrar"].join("")},
         body: JSON.stringify({confirm: ["CIE", "RRAR"].join(""), request_id: requestId, ticket: ticket, cuenta: "cuenta2"})
+      }).then(function (response) {
+        return response.json().then(function (payload) { paint(payload, response.status); });
       }).catch(function () { button.disabled = false; });
     });
   });

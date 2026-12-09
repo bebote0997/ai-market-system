@@ -317,7 +317,7 @@ class ChildProcessTests(unittest.TestCase):
             session._env = child
             session._combo = Combo()
             session._run_combo(WHEN, ("m5-bar",))
-            self.assertEqual(session._combo.bars, ("m5-bar",))
+            self.assertEqual(session._combo.bars, ())
 
             class Live:
                 def __init__(self):
@@ -400,8 +400,163 @@ class ChildProcessTests(unittest.TestCase):
             off["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
             self.assertIs(_chart_env(off, "cuenta=cuenta2"), off)
         script = Path("ui/static/liquid/panel.js").read_text(encoding="utf-8")
-        for piece in ("data-account-selector", "request_id", "X-Floor-Action", "Confirmar"):
+        for piece in ("data-account-selector", "request_id", "X-Floor-Action", "Confirmar", "data-close-live"):
             self.assertIn(piece, script)
+
+
+class ReviewNTests(unittest.TestCase):
+    def test_n1_shared_signal_not_own_combo(self):
+        from execution.exness_session import ExnessSession
+        with tempfile.TemporaryDirectory() as folder:
+            child = child_environ(_env(folder))
+            signal = {"signal_id": "london-shared-n1", "action": "enter", "kind": "london",
+                      "symbol": "USDJPY", "side": "SHORT", "trigger_at": "2026-12-16T07:15:00+00:00",
+                      "high": "157.860", "low": "157.200"}
+            publish(signal_path(child), signal)
+
+            class Combo:
+                def __init__(self):
+                    self.bars = "unset"
+
+                def tick(self, at, bars):
+                    self.bars = bars
+
+            session = ExnessSession.__new__(ExnessSession)
+            session._env = child
+            session._combo = Combo()
+            session._run_combo(WHEN, ("own-bar",))
+            self.assertEqual(session._combo.bars, ())
+            broker = _Broker()
+            broker.quote = lambda symbol, side: Decimal("157.420")
+            broker.lots_for = lambda price, stop: Decimal("0.10")
+
+            class Live:
+                def __init__(self):
+                    self.broker = broker
+                    self.managed = []
+
+                def manage(self, at):
+                    self.managed.append(at)
+
+                def refresh_chart(self, at):
+                    return None
+
+            outcome = run_once(child, Live(), now=WHEN, order_for=lambda item: {
+                "quantity": Decimal("0.10"), "entry": Decimal("157.420"), "stop": Decimal("157.860")})
+            self.assertEqual(outcome["signal"]["status"], "sent")
+            self.assertEqual(broker.calls[0][1]["side"], "SHORT")
+            again = run_once(child, Live(), now=WHEN, order_for=lambda item: {
+                "quantity": Decimal("0.10"), "entry": Decimal("157.420"), "stop": Decimal("157.860")})
+            self.assertEqual(again["signal"]["status"], "duplicate")
+            self.assertEqual(len(broker.calls), 1)
+
+    def test_n2_close_script_paints_result(self):
+        script = Path("ui/static/liquid/panel.js").read_text(encoding="utf-8")
+        for piece in ("response.json", "data-close-live", "payload.price", "payload.pnl", "button.disabled = false"):
+            self.assertIn(piece, script)
+        self.assertNotIn("location.href", script)
+        self.assertNotIn("<", script)
+
+    def test_n3_boot_does_not_flatten_and_clears_mark(self):
+        from execution.manual_close import clear_operator_stop, publish_operator_mode, watch_operator_mode
+        from runtime.cuenta2_runner import prepare_boot
+        with tempfile.TemporaryDirectory() as folder:
+            parent = _env(folder)
+            child = child_environ(parent)
+            mark_operator_stop(child)
+            broker = _Broker(positions=[_Position("91")])
+            self.assertEqual(prepare_boot(child, broker), [])
+            self.assertEqual(broker.calls, [])
+            self.assertFalse(should_flatten(child))
+            publish_operator_mode(parent)
+            seen = {}
+            self.assertEqual(watch_operator_mode(child, seen), "run")
+            parent["AI_FLOOR_ACCOUNT_2_ENABLED"] = "exits"
+            publish_operator_mode(parent)
+            self.assertEqual(watch_operator_mode(child, seen), "flatten")
+            mark_operator_stop(child)
+            closed = stop_and_flatten(child, broker, alert=lambda kind, detail: None)
+            self.assertEqual(closed, ["91"])
+            clear_operator_stop(child)
+            self.assertFalse(should_flatten(child))
+            again = _Broker(positions=[_Position("92")])
+            self.assertEqual(prepare_boot(child, again), [])
+            self.assertEqual(again.calls, [])
+            self.assertEqual(on_deploy_stop(child, again), [])
+
+    def test_n4_run_once_refreshes_chart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            child = child_environ(_env(folder))
+
+            class Live:
+                def __init__(self):
+                    self.broker = _Broker()
+                    self.chart = []
+
+                def manage(self, at):
+                    return None
+
+                def refresh_chart(self, at):
+                    self.chart.append(at)
+
+            live = Live()
+            run_once(child, live, now=WHEN)
+            self.assertEqual(live.chart, [WHEN])
+
+    def test_n5_flatten_reject_alerts_cuenta2_and_brake_is_separate(self):
+        from decimal import Decimal as D
+        from execution.exness_brakes import ExnessBrakes, SqliteFlags
+        from runtime.cuenta2_runner import _tagged
+        from runtime.broker_alerts import build_message
+        seen = []
+        _tagged(lambda kind, detail: seen.append((kind, detail)))("EXNESS_EXIT_FAILED", {"reason": "x"})
+        self.assertEqual(seen[0][1]["cuenta"], "cuenta2")
+        self.assertIn("cuenta2", build_message("EXNESS_EXIT_FAILED", seen[0][1]))
+        with tempfile.TemporaryDirectory() as folder:
+            parent = _env(folder)
+            child = child_environ(parent)
+            mark_operator_stop(child)
+            alerts = []
+            broker = _Broker(status="REJECTED", reason="broker_rejected", positions=[_Position("91")])
+            done = stop_and_flatten(child, broker, alert=lambda kind, detail: alerts.append(detail))
+            self.assertEqual(done, [])
+            self.assertEqual(alerts[0]["cuenta"], "cuenta2")
+            store = SqliteFlags(child["AI_FLOOR_EXNESS_STATE_DB_PATH"])
+            brakes = ExnessBrakes(store, daily_usd=D("200"), drawdown_usd=D("1000"))
+            brakes.evaluate(D("31000"), "USC", WHEN)
+            brakes.evaluate(D("100"), "USC", WHEN)
+            self.assertEqual(store.get_flag("exness_brake_halt"), "1")
+            self.assertFalse(Path(parent["AI_FLOOR_EXNESS_STATE_DB_PATH"]).exists())
+
+    def test_n6_comparison_two_columns_percent_and_curves(self):
+        from ui.liquid.accounts_panel import comparison_columns
+        html = comparison_columns(
+            {"title": "Cuenta 1", "base": "31000", "equity": "31240", "curve": [31000, 31100, 31240]},
+            {"title": "Cuenta 2", "base": "31000", "equity": "30910", "curve": [31000, 30950, 30910]},
+        )
+        self.assertIn('data-column="cuenta1"', html)
+        self.assertIn('data-column="cuenta2"', html)
+        self.assertIn("data-pnl-pct", html)
+        self.assertIn('data-curve="cuenta1"', html)
+        self.assertIn('data-curve="cuenta2"', html)
+        self.assertIn("%", html)
+
+    def test_n7_poll_is_fast_only_in_entry_windows(self):
+        from zoneinfo import ZoneInfo
+        from runtime.cuenta2_runner import poll_seconds
+        ny = ZoneInfo("America/New_York")
+        london = ZoneInfo("Europe/London")
+        self.assertEqual(poll_seconds(datetime(2026, 12, 16, 3, 0, tzinfo=ny)), 5)
+        self.assertEqual(poll_seconds(datetime(2026, 12, 16, 16, 2, tzinfo=london)), 5)
+        self.assertEqual(poll_seconds(datetime(2026, 12, 16, 12, 0, tzinfo=ny)), 30)
+
+    def test_n8_missing_path_is_closed_without_buttons(self):
+        from ui.liquid.accounts_panel import closed_cuenta2_panel, cuenta2_read_env
+        self.assertIsNone(cuenta2_read_env({"AI_FLOOR_ACCOUNT_2_ENABLED": "1"}))
+        html = closed_cuenta2_panel()
+        self.assertIn('data-cuenta2="closed"', html)
+        self.assertNotIn("close-now", html)
+        self.assertNotIn("AI_FLOOR_DB_PATH", html)
 
 
 def _auth_env(env):

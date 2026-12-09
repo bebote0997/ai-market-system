@@ -300,7 +300,8 @@ class ExnessSession:
         try:
             self._backfill_history()
             if bars is None:
-                bars = self._bars(at)
+                # Cuenta 2 does not pull its own M5 history. Entries come from the shared signal.
+                bars = () if self._is_cuenta2() else self._bars(at)
             fresh = self.broker.note_link()
             brake = self.broker.evaluate_brakes(at)
             if brake.flatten:
@@ -325,12 +326,15 @@ class ExnessSession:
                         safe_detail(exc))
             return {"_": type(exc).__name__}
 
+    def _is_cuenta2(self):
+        return str((self._env or {}).get("AI_FLOOR_ACCOUNT_ROLE") or "") == "cuenta2"
+
     def _run_combo(self, at, bars):
         if self._combo is None:
             return
-        bars = bars or ()
-        # Cuenta 1 publishes the shared signal. Cuenta 2 runs the same combo on its own bars.
-        if str((self._env or {}).get("AI_FLOOR_ACCOUNT_ROLE") or "") != "cuenta2":
+        bars = () if self._is_cuenta2() else (bars or ())
+        # Only cuenta 1 publishes. Cuenta 2 must not price its own entry.
+        if not self._is_cuenta2():
             self._publish_shared_signal(at, bars)
         try:
             self._combo.tick(at, bars)

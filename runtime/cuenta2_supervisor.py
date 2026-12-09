@@ -4,6 +4,7 @@ import sys
 import time
 
 from execution.account_env import account2_enabled, child_environ
+from execution.manual_close import publish_operator_mode
 
 
 class Account2Slot:
@@ -16,6 +17,7 @@ class Account2Slot:
         self.gave_up = False
 
     def start(self):
+        self._publish_mode()
         if self.gave_up or not account2_enabled(self.env):
             return None
         child_env = child_environ(self.env)
@@ -26,7 +28,11 @@ class Account2Slot:
         return self.child
 
     def tend(self):
-        """Restart after a crash. Five exits in ten minutes and it stays down."""
+        """Restart after a crash. Five exits in ten minutes and it stays down.
+
+        Also publishes the live flag so a running child can see an intentional stop.
+        """
+        self._publish_mode()
         if self.child is None or self.gave_up:
             return
         try:
@@ -43,6 +49,14 @@ class Account2Slot:
             self.child = None
             return
         self.start()
+
+    def _publish_mode(self):
+        from execution.account_env import account2_mode
+        mode = account2_mode(self.env)
+        if mode == getattr(self, "_published_mode", None):
+            return
+        publish_operator_mode(self.env)
+        self._published_mode = mode
 
     def stop(self):
         child = self.child

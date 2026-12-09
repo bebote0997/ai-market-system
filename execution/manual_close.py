@@ -304,6 +304,65 @@ def _finish(path, request_id, ticket, *, status, detail=None, price=None, pnl=No
         con.execute("DELETE FROM close_mailbox WHERE request_id = ?", (request_id,))
 
 
+def clear_operator_stop(env):
+    """Drop a leftover mark. A normal start calls this and does not flatten."""
+    path = account2_state_path(env)
+    if path is None or not Path(path).is_file():
+        return False
+    with _connect(path) as con:
+        con.execute("DELETE FROM flags WHERE key = 'cuenta2_operator_stop'")
+    return True
+
+
+_RUN_MODE = "cuenta2_run_mode"
+
+
+def publish_operator_mode(env):
+    """Store the live flag (full, exits, off) where the cuenta 2 process can read it."""
+    from execution.account_env import account2_mode
+    path = account2_state_path(env)
+    if path is None:
+        return False
+    mode = account2_mode(env)
+    if mode not in ("full", "exits", "off"):
+        mode = "off"
+    with _connect(path) as con:
+        con.execute(
+            "INSERT INTO flags(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_RUN_MODE, mode))
+    return True
+
+
+def watch_operator_mode(env, seen):
+    """First value is the baseline and never flattens. A later off or exits does.
+
+    ``seen`` is a dict the running process keeps. A normal start passes a new dict.
+    """
+    path = account2_state_path(env)
+    mode = "full"
+    if path is not None and Path(path).is_file():
+        try:
+            con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+            row = con.execute("SELECT value FROM flags WHERE key = ?", (_RUN_MODE,)).fetchone()
+            con.close()
+        except (OSError, sqlite3.Error):
+            row = None
+        if row is not None and row[0] in ("full", "exits", "off"):
+            mode = row[0]
+    if not isinstance(seen, dict):
+        return "run"
+    if "mode" not in seen:
+        seen["mode"] = mode
+        return "run"
+    if mode == seen["mode"]:
+        return "idle" if mode != "full" else "run"
+    seen["mode"] = mode
+    if mode == "full":
+        return "run"
+    return "flatten"
+
+
 def mark_operator_stop(env):
     """The only mark that allows a flatten. A deploy SIGTERM does not write it."""
     path = account2_state_path(env)

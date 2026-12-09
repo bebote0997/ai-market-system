@@ -1,5 +1,14 @@
 # Agent Changelog
 
+## 2026-12-09 — la cuenta 2 usa la señal de la cuenta 1
+
+- La cuenta 2 no calcula su combo. Consume la señal que publica la cuenta 1, descarta la vieja (más de 5 min) y no repite un `signal_id`. El sondeo de 5 s queda en las ventanas de Londres y del Fix; fuera, 30 s. El gráfico de `?cuenta=cuenta2` se refresca en ese bucle.
+- «Cerrar ahora» lee la respuesta y el estado, pinta precio y P/L o el error, y vuelve a habilitar el botón si el cierre no salió. Sin recarga.
+- Un arranque normal borra una marca vieja y no aplana. La parada del operador es el cambio de `AI_FLOOR_ACCOUNT_2_ENABLED` a `exits` o a apagada mientras el proceso ya corre: aplana, avisa con `cuenta=cuenta2` y borra la marca. Un SIGTERM no aplana. El freno y el límite diario siguen en el fichero de la cuenta 2.
+- Comparar muestra dos columnas, el % sobre la base de cada una y las dos curvas. Sin fichero `_2`, la vista de la cuenta 2 queda cerrada, sin botones y sin leer la base de la cuenta 1.
+- `tests/` entra en `unittest discover` mediante `tests/__init__.py`. Sin deploy y sin encender la bandera.
+
+
 ## 2026-12-08 — cuenta 2 detrás de la bandera, sin tocar la cuenta 1
 
 - `AI_FLOOR_ACCOUNT_2_ENABLED` apagada por defecto. Solo `1` o `exits` construyen el proceso. Las claves van en `EXN_API_KEY_2`, `EXN_PRIVATE_KEY_2`, `EXN_ACCOUNT_ID_2` y el resto de nombres `_2`, leídos del entorno. El proceso hijo no hereda las cuatro `EXN_*` de la cuenta 1.

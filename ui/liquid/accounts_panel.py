@@ -61,6 +61,67 @@ def history_table(rows):
     return f'<table data-history="cuenta2"><thead>{head}</thead><tbody>{"".join(body)}</tbody></table>'
 
 
+def cuenta2_read_env(base):
+    """Env that can read only cuenta 2. None when that file is not configured (fail closed)."""
+    from execution.account_env import account2_state_path
+    path = account2_state_path(base)
+    if not path:
+        return None
+    env = {key: value for key, value in dict(base).items() if key != "AI_FLOOR_DB_PATH"}
+    env["AI_FLOOR_EXNESS_STATE_DB_PATH"] = path
+    return env
+
+
+def _pct(base, equity):
+    from decimal import Decimal
+    try:
+        start = Decimal(str(base))
+        now = Decimal(str(equity))
+    except Exception:  # noqa: BLE001
+        return None
+    if start <= 0:
+        return None
+    return (now - start) / start * Decimal(100)
+
+
+def comparison_columns(left, right):
+    """Two columns, percent versus each base, and both equity curves."""
+    def column(name, row):
+        row = row or {}
+        pct = _pct(row.get("base"), row.get("equity"))
+        shown = "sin datos" if pct is None else f"{pct:.2f}%"
+        return (
+            f'<article data-column="{name}"><h2>{_e(row.get("title") or name)}</h2>'
+            f'<p data-base>{_e(row.get("base"))}</p>'
+            f'<p data-equity>{_e(row.get("equity"))}</p>'
+            f'<p data-pnl-pct>{shown}</p></article>')
+
+    def line(name, values):
+        nums = []
+        for item in values or ():
+            try:
+                nums.append(float(item))
+            except (TypeError, ValueError):
+                continue
+        if len(nums) < 2:
+            return ""
+        low, high = min(nums), max(nums)
+        span = high - low or 1
+        points = []
+        last = len(nums) - 1
+        for index, value in enumerate(nums):
+            x = 20 + (560 * index / last)
+            y = 160 - ((value - low) / span) * 120
+            points.append(f"{x:.1f},{y:.1f}")
+        return f'<polyline data-curve="{name}" fill="none" stroke="currentColor" points="{" ".join(points)}"/>'
+
+    curves = line("cuenta1", (left or {}).get("curve")) + line("cuenta2", (right or {}).get("curve"))
+    return (
+        '<div class="compare" data-compare="columns">'
+        + column("cuenta1", left) + column("cuenta2", right)
+        + f'<svg data-curves="2" viewBox="0 0 600 180">{curves}</svg></div>')
+
+
 def comparison_block(closes):
     """Cuántos cierres manuales, su P/L, y el P/L que habría dado el cierre del programa."""
     summary = summarize_manual(closes)
@@ -71,6 +132,11 @@ def comparison_block(closes):
         f'<h2>Cierres manuales</h2><p data-manual-count>{summary["count"]}</p>'
         f'<p data-manual-pnl>P/L manual {_e(manual)}</p>'
         f'<p data-program-pnl>P/L del programa {_e(program)}</p></article>')
+
+
+def closed_cuenta2_panel():
+    """Fail closed: no path, no cuenta 1 book, no close buttons."""
+    return selector_bar("cuenta2") + '<p data-cuenta2="closed">Cuenta 2 sin estado</p>'
 
 
 def selector_bar(current):
@@ -88,7 +154,6 @@ def selector_bar(current):
 def render_enabled(st, section):
     """Same shell as today, with the selector and the cuenta 2 extras. Flag is already on."""
     import os
-    from execution.account_env import account2_state_path
     from execution.manual_close import list_closes
     from ui.liquid.page import _CHROME, _choice, _draw, load
     from ui.liquid.render import fragment, live_island
@@ -103,24 +168,32 @@ def render_enabled(st, section):
     cuenta = _choice(st, "cuenta", "cuenta1", ("cuenta1", "cuenta2", "comparar"))
     env = os.environ
     snapshot = None
-    if cuenta in ("cuenta2", "comparar"):
-        path = account2_state_path(env)
-        env = {key: value for key, value in os.environ.items() if key != "AI_FLOOR_DB_PATH"}
-        if path:
-            env["AI_FLOOR_EXNESS_STATE_DB_PATH"] = path
-        # The cycle snapshot is cuenta 1. Cuenta 2 must not paint those tickets.
-        snapshot = {}
-    view = load(env=env, live_reader=None if cuenta != "cuenta1" else panel_marks, snapshot=snapshot)
-    body = fragment(view, section=tab, chart_symbol=symbol, chart_tf=timeframe)
-    extra = selector_bar(cuenta)
+    closed = False
     if cuenta == "cuenta2":
+        env = cuenta2_read_env(os.environ)
+        if env is None:
+            closed = True
+        else:
+            snapshot = {}
+    elif cuenta == "comparar":
+        env = os.environ
+        snapshot = None
+    view = None if closed else load(
+        env=env, live_reader=None if cuenta != "cuenta1" else panel_marks, snapshot=snapshot)
+    body = "" if view is None else fragment(view, section=tab, chart_symbol=symbol, chart_tf=timeframe)
+    extra = selector_bar(cuenta)
+    if closed:
+        extra = closed_cuenta2_panel()
+    elif cuenta == "cuenta2":
         extra += account_cards(view.get("kpis"), modo=True)
         extra += close_controls((view.get("positions") or {}).get("rows"), list_closes(os.environ))
         if tab == "Historial":
             extra += history_table(_history_rows(view))
     if cuenta == "comparar":
-        extra += comparison_block(list_closes(os.environ))
-        extra += account_cards(view.get("kpis"), modo=False)
+        other = cuenta2_read_env(os.environ)
+        right = load(env=other, live_reader=None, snapshot={}) if other is not None else None
+        extra += comparison_columns(_column_from_view("Cuenta 1", view), _column_from_view("Cuenta 2", right))
+        extra += comparison_block(list_closes(os.environ) if other is not None else [])
     script_at = body.find("<script>")
     if script_at >= 0:
         body = body[:script_at] + extra + body[script_at:]
@@ -137,6 +210,27 @@ def render_enabled(st, section):
         paint(run_every="20s")(_tick)()
     else:
         _tick()
+
+
+def _column_from_view(title, view):
+    if not isinstance(view, dict):
+        return {"title": title, "base": None, "equity": None, "curve": []}
+    kpis = view.get("kpis") or {}
+    brakes = view.get("brakes") or {}
+    curve = view.get("curve") or {}
+    points = curve.get("points") if isinstance(curve, dict) else None
+    return {
+        "title": title,
+        "base": (brakes.get("brake_start") if isinstance(brakes, dict) else None) or _kpi_text(kpis.get("balance")),
+        "equity": _kpi_text(kpis.get("equity")),
+        "curve": points or [],
+    }
+
+
+def _kpi_text(item):
+    if not isinstance(item, dict):
+        return None
+    return item.get("main") or item.get("text")
 
 
 def _history_rows(view):

@@ -9,7 +9,7 @@ from ui.liquid.chart_feed import authorized
 _PATH = "/cuentas/cuenta2/cierres"
 
 
-def decide(method, path, body, env, headers, *, now=None):
+def decide(method, path, body, env, headers, *, now=None, query=""):
     """Status and JSON for the close route. ``None`` when the path is not ours."""
     if not isinstance(path, str) or not path.startswith("/cuentas/"):
         return None
@@ -17,12 +17,14 @@ def decide(method, path, body, env, headers, *, now=None):
         return 403, {"error": "cierre_manual_no_permitido"}
     if not account2_enabled(env):
         return 404, {"error": "cuenta_2_apagada"}
+    if not authorized(headers, env, now=now):
+        return 401, {"error": "unauthorized"}
+    if method == "GET":
+        return _status(env, query)
     if method != "POST":
         return 405, {"error": "method"}
     if not _header(headers, "x-floor-action") == "cerrar":
         return 403, {"error": "cierre_manual_no_permitido"}
-    if not authorized(headers, env, now=now):
-        return 401, {"error": "unauthorized"}
     try:
         payload = json.loads(body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body or "{}")
     except (ValueError, UnicodeError):
@@ -43,6 +45,20 @@ def decide(method, path, body, env, headers, *, now=None):
     if not result.get("ok"):
         return 403, {"error": "cierre_manual_no_permitido"}
     return 202, {"status": "queued", "request_id": result["request_id"]}
+
+
+def _status(env, query):
+    from urllib.parse import parse_qs
+    from execution.manual_close import list_closes
+    if not account2_enabled(env):
+        return 404, {"error": "cuenta_2_apagada"}
+    parsed = parse_qs(str(query or ""), keep_blank_values=False)
+    request_id = str((parsed.get("request_id") or [""])[0])
+    for row in list_closes(env):
+        if row.get("request_id") == request_id:
+            return 200, {"status": row.get("status"), "price": row.get("price"), "pnl": row.get("pnl"),
+                         "error": row.get("detail")}
+    return 404, {"error": "missing"}
 
 
 def _header(headers, name):
@@ -77,7 +93,11 @@ class CloseFeedMiddleware:
             if not message.get("more_body"):
                 break
         import os
-        decided = decide(scope.get("method"), path, b"".join(chunks), os.environ, scope.get("headers") or ())
+        query = scope.get("query_string") or b""
+        if isinstance(query, (bytes, bytearray)):
+            query = query.decode("ascii", "ignore")
+        decided = decide(scope.get("method"), path, b"".join(chunks), os.environ, scope.get("headers") or (),
+                         query=query)
         status, payload = decided if decided is not None else (403, {"error": "cierre_manual_no_permitido"})
         body = json.dumps(payload).encode("utf-8")
         await send({"type": "http.response.start", "status": status, "headers": [

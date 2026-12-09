@@ -24,7 +24,7 @@ def execute_signal(env, broker, signal, *, mode="full", order=None, now=None):
     if signal_taken(env, signal["signal_id"]):
         return {"status": "duplicate", "signal_id": signal["signal_id"]}
     if not isinstance(order, dict) or not isinstance(order.get("quantity"), Decimal):
-        record_signal(env, signal["signal_id"])
+        # Do not consume the id: the next poll can size once a quote exists.
         return {"status": "rejected", "signal_id": signal["signal_id"], "error": "quote_missing"}
     try:
         result = broker.open_market(
