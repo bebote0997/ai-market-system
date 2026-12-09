@@ -911,7 +911,12 @@ class RealBrokerReviewTests(unittest.TestCase):
             f"<script src=\"{script.as_uri()}\"></script>"
             "<script>function press(id){var b=document.getElementById(id);b.click();b.click();}press('ok');press('bad');</script>",
             encoding="utf-8")
-        chrome = "/usr/local/bin/google-chrome"
+        import shutil
+        chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+        if chrome is None and Path("/usr/local/bin/google-chrome").is_file():
+            chrome = "/usr/local/bin/google-chrome"
+        if not chrome:
+            self.skipTest("headless Chrome is not installed")
         proc = subprocess.Popen(
             [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--virtual-time-budget=8000",
              "--dump-dom", page.as_uri()],
