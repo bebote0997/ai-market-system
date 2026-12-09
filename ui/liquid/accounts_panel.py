@@ -99,8 +99,9 @@ def comparison_columns(left, right):
     def line(name, values):
         nums = []
         for item in values or ():
+            raw = item.get("equity") if isinstance(item, dict) else item
             try:
-                nums.append(float(item))
+                nums.append(float(raw))
             except (TypeError, ValueError):
                 continue
         if len(nums) < 2:
@@ -192,7 +193,7 @@ def render_enabled(st, section):
     if cuenta == "comparar":
         other = cuenta2_read_env(os.environ)
         right = load(env=other, live_reader=None, snapshot={}) if other is not None else None
-        extra += comparison_columns(_column_from_view("Cuenta 1", view), _column_from_view("Cuenta 2", right))
+        extra += comparison_html(view, right)
         extra += comparison_block(list_closes(os.environ) if other is not None else [])
     script_at = body.find("<script>")
     if script_at >= 0:
@@ -212,25 +213,28 @@ def render_enabled(st, section):
         _tick()
 
 
+def comparison_html(left_view, right_view):
+    """Two columns from two ``load()`` views: each base, the percent, and both curves."""
+    return comparison_columns(_column_from_view("Cuenta 1", left_view), _column_from_view("Cuenta 2", right_view))
+
+
 def _column_from_view(title, view):
     if not isinstance(view, dict):
         return {"title": title, "base": None, "equity": None, "curve": []}
-    kpis = view.get("kpis") or {}
-    brakes = view.get("brakes") or {}
-    curve = view.get("curve") or {}
-    points = curve.get("points") if isinstance(curve, dict) else None
+    brakes = view.get("brakes") if isinstance(view.get("brakes"), dict) else {}
+    curve = view.get("curve") if isinstance(view.get("curve"), dict) else {}
+    points = []
+    for item in curve.get("points") or ():
+        if isinstance(item, dict):
+            points.append(item.get("equity"))
+        else:
+            points.append(item)
     return {
         "title": title,
-        "base": (brakes.get("brake_start") if isinstance(brakes, dict) else None) or _kpi_text(kpis.get("balance")),
-        "equity": _kpi_text(kpis.get("equity")),
-        "curve": points or [],
+        "base": brakes.get("brake_start"),
+        "equity": brakes.get("equity_amount"),
+        "curve": points,
     }
-
-
-def _kpi_text(item):
-    if not isinstance(item, dict):
-        return None
-    return item.get("main") or item.get("text")
 
 
 def _history_rows(view):

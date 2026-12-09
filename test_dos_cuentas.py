@@ -559,6 +559,375 @@ class ReviewNTests(unittest.TestCase):
         self.assertNotIn("AI_FLOOR_DB_PATH", html)
 
 
+class RealBrokerReviewTests(unittest.TestCase):
+    """N1, N13, N3, N6, N8 and N2 against ExnessBroker, load() and the chart route."""
+
+    def _child(self, folder, **extra):
+        from execution.exness_broker import REAL_CONFIRM
+        parent = _env(folder, AI_FLOOR_EXNESS_REAL_CONFIRM_2=REAL_CONFIRM,
+                      AI_FLOOR_EXNESS_RISK_CAP_2="400", **extra)
+        return child_environ(parent), parent
+
+    def _book(self, clock):
+        from execution.broker_port import BrokerBalance
+        from execution.exness_transport import FakeExnessTransport
+        fake = FakeExnessTransport(clock=clock)
+        fake.balance = BrokerBalance(Decimal("31000"), Decimal("31000"), Decimal("0"), "USC")
+        fake.instruments = ("USDJPY", "EURUSD", "GBPUSD")
+        fake.conditions = {
+            "USDJPY": {"volume_min": "0.01", "volume_step": "0.01", "volume_max": "200",
+                       "point_digits": 3, "contract_size": "100000", "quote_currency": "JPY"},
+            "EURUSD": {"volume_min": "0.01", "volume_step": "0.01", "volume_max": "200",
+                       "point_digits": 5, "contract_size": "100000", "quote_currency": "USD"},
+        }
+        return fake
+
+    def _ticks(self, fake, at):
+        fake.push_tick(Decimal("157.150"), Decimal("157.160"), at, symbol="USDJPY")
+        fake.push_tick(Decimal("1.10000"), Decimal("1.10002"), at, symbol="EURUSD")
+
+    def test_n1_main_sizes_combo_leg_and_exits_on_time(self):
+        import signal as signal_mod
+        from execution.exness_sizing import account_risk_cap
+        from execution.session_combo import size_for_cap
+        from runtime.cuenta2_runner import main
+        when = WHEN
+        london_exit = datetime(2026, 12, 16, 16, 1, tzinfo=timezone.utc)
+        fix_exit = datetime(2026, 12, 16, 16, 31, tzinfo=timezone.utc)
+
+        class Clock:
+            def __init__(self):
+                self.at = when
+
+            def __call__(self):
+                return self.at
+
+        with tempfile.TemporaryDirectory() as folder:
+            child, _parent = self._child(folder)
+            clock = Clock()
+            fake = self._book(clock)
+            self._ticks(fake, when)
+            publish(signal_path(child), {
+                "signal_id": "london-2026-12-16T02:15:00-05:00", "action": "enter", "kind": "london",
+                "symbol": "USDJPY", "side": "SHORT", "trigger_at": "2026-12-16T07:15:00+00:00",
+                "high": "157.250", "low": "157.200"})
+            seen = []
+
+            def sleep(_seconds):
+                seen.append({
+                    "tickets": set(open_tickets(child)),
+                    "markets": [item.idempotency_key for item in fake.commands if item.kind == "MARKET"],
+                })
+                if len(seen) == 1:
+                    clock.at = london_exit
+                    publish(signal_path(child), {
+                        "signal_id": "fix-2026-12-16T16:00:00+00:00", "action": "enter", "kind": "fix",
+                        "symbol": "EURUSD", "side": "SHORT", "trigger_at": "2026-12-16T16:00:00+00:00",
+                        "high": None, "low": None})
+                else:
+                    clock.at = fix_exit
+                self._ticks(fake, clock.at)
+
+            try:
+                session = main(child, transport=fake, clock=clock, sleep=sleep, cycles=3)
+            finally:
+                signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
+                signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
+            markets = [item for item in fake.commands if item.kind == "MARKET"]
+            closes = [item for item in fake.commands if item.kind == "CLOSE"]
+            self.assertEqual(len(markets), 2)
+            self.assertEqual(markets[0].symbol, "USDJPY")
+            self.assertTrue(markets[0].idempotency_key.startswith("combo-lon-"))
+            self.assertEqual(markets[1].symbol, "EURUSD")
+            self.assertTrue(markets[1].idempotency_key.startswith("combo-fix-"))
+            self.assertIsNotNone(markets[0].stop)
+            self.assertIsNotNone(markets[0].target)
+            self.assertIsNotNone(markets[1].stop)
+            self.assertIsNotNone(markets[1].target)
+            book = session.broker._read()
+            jpy_lots, jpy_why = size_for_cap(
+                Decimal("31000"), Decimal("31000"), Decimal("157.150"), Decimal("157.250"),
+                book.specs["USDJPY"], "USC", env=child)
+            eur_lots, eur_why = size_for_cap(
+                Decimal("31000"), Decimal("31000"), markets[1].price, markets[1].stop,
+                book.specs["EURUSD"], "USC", env=child)
+            self.assertIsNone(jpy_why)
+            self.assertIsNone(eur_why)
+            self.assertEqual(markets[0].volume, jpy_lots)
+            self.assertEqual(markets[1].volume, eur_lots)
+            self.assertLess(jpy_lots * Decimal("157.250") - jpy_lots * Decimal("157.150"),
+                            account_risk_cap("USC", child) + 1)
+            self.assertEqual(len(closes), 2)
+            self.assertEqual(fake.positions, [])
+            self.assertTrue(seen[0]["tickets"])
+            html = close_controls([{"ticket": ticket} for ticket in seen[0]["tickets"]], [])
+            self.assertIn("close-now", html)
+            self.assertIn(next(iter(seen[0]["tickets"])), html)
+            flags = {}
+            import sqlite3
+            con = sqlite3.connect(child["AI_FLOOR_EXNESS_STATE_DB_PATH"])
+            for key, raw in con.execute("SELECT key, value FROM flags"):
+                flags[key] = raw
+            con.close()
+            london = json.loads(flags["combo_lon_2026-12-16"])
+            fix = json.loads(flags["combo_fix_2026-12-16"])
+            self.assertEqual(london["exit_reason"], "london_1100")
+            self.assertEqual(london["status"], "done")
+            self.assertEqual(fix["exit_reason"], "fix_30m")
+            self.assertEqual(fix["status"], "done")
+
+    def test_n13_exits_cycles_manual_close_and_time_exit(self):
+        import signal as signal_mod
+        from execution.exness_brakes import SqliteFlags
+        from execution.exness_transport import Position
+        from runtime.cuenta2_runner import main
+        when = WHEN
+
+        class Clock:
+            def __init__(self):
+                self.at = when
+
+            def __call__(self):
+                return self.at
+
+        with tempfile.TemporaryDirectory() as folder:
+            child, _parent = self._child(folder, AI_FLOOR_ACCOUNT_2_ENABLED="exits")
+            self.assertEqual(child["AI_FLOOR_ACCOUNT_2_MODE"], "exits")
+            clock = Clock()
+            fake = self._book(clock)
+            self._ticks(fake, when)
+            fake.positions.append(Position(
+                "11", "USDJPY", "SHORT", Decimal("0.01"), Decimal("157.150"), Decimal("157.250"),
+                Decimal("156.950"), "combo-lon-2026-12-16-SHORT", when, -4.0))
+            later = when + __import__("datetime").timedelta(hours=2)
+            fake.positions.append(Position(
+                "12", "EURUSD", "SHORT", Decimal("0.01"), Decimal("1.10000"), Decimal("1.10300"),
+                Decimal("1.09400"), "combo-fix-2026-12-16-EURUSD", when, -3.0))
+            store = SqliteFlags(child["AI_FLOOR_EXNESS_STATE_DB_PATH"])
+            store.set_flag("combo_lon_2026-12-16", json.dumps({
+                "status": "filled", "exited": False, "position_id": "11", "symbol": "USDJPY",
+                "side": "SHORT", "client_id": "combo-lon-2026-12-16-SHORT",
+                "exit_at": "2026-12-16T21:00:00+00:00", "opened_at": when.isoformat(),
+                "stop": "157.250", "target": "156.950", "entry": "157.150"}))
+            store.set_flag("combo_fix_2026-12-16", json.dumps({
+                "status": "filled", "exited": False, "position_id": "12", "symbol": "EURUSD",
+                "side": "SHORT", "client_id": "combo-fix-2026-12-16-EURUSD",
+                "exit_at": later.isoformat(), "opened_at": when.isoformat(),
+                "stop": "1.10300", "target": "1.09400", "entry": "1.10000"}))
+            queued = enqueue(child, ticket="11", request_id="a" * 32, now=when)
+            self.assertEqual(queued["status"], "queued")
+            publish(signal_path(child), {
+                "signal_id": "london-should-not-send", "action": "enter", "kind": "london",
+                "symbol": "USDJPY", "side": "SHORT", "trigger_at": when.isoformat(),
+                "high": "157.250", "low": "157.200"})
+
+            def sleep(_seconds):
+                clock.at = later
+                self._ticks(fake, clock.at)
+
+            try:
+                main(child, transport=fake, clock=clock, sleep=sleep, cycles=2)
+            finally:
+                signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
+                signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
+            markets = [item for item in fake.commands if item.kind == "MARKET"]
+            closed = {item.position_ref for item in fake.commands if item.kind == "CLOSE"}
+            self.assertEqual(markets, [])
+            self.assertEqual(closed, {"11", "12"})
+            self.assertEqual(fake.positions, [])
+            rows = list_closes(child)
+            self.assertTrue(any(row["ticket"] == "11" and row["reason"] == "manual" and row["status"] == "closed"
+                                for row in rows))
+
+    def test_n3_stop_file_flattens_clears_and_stops(self):
+        import os
+        import signal as signal_mod
+        from execution.exness_brakes import SqliteFlags
+        from execution.exness_transport import Position
+        from execution.manual_close import stop_request_path, write_stop_request
+        from runtime.cuenta2_runner import main, on_deploy_stop
+        when = WHEN
+
+        class Clock:
+            def __init__(self):
+                self.at = when
+
+            def __call__(self):
+                return self.at
+
+        with tempfile.TemporaryDirectory() as folder:
+            child, _parent = self._child(folder)
+            clock = Clock()
+            fake = self._book(clock)
+            self._ticks(fake, when)
+            fake.positions.append(Position(
+                "21", "USDJPY", "SHORT", Decimal("0.01"), Decimal("157.150"), Decimal("157.250"),
+                Decimal("156.950"), "combo-lon-2026-12-16-SHORT", when))
+            SqliteFlags(child["AI_FLOOR_EXNESS_STATE_DB_PATH"]).set_flag("combo_lon_2026-12-16", json.dumps({
+                "status": "filled", "exited": False, "position_id": "21", "symbol": "USDJPY", "side": "SHORT"}))
+            path = stop_request_path(child)
+            wrote = {"n": 0}
+
+            def sleep(_seconds):
+                wrote["n"] += 1
+                if wrote["n"] == 1:
+                    write_stop_request(child)
+                self._ticks(fake, clock.at)
+
+            try:
+                main(child, transport=fake, clock=clock, sleep=sleep, cycles=3)
+            finally:
+                signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
+                signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
+            self.assertFalse(path.is_file())
+            self.assertEqual(fake.positions, [])
+            self.assertTrue(any(item.kind == "CLOSE" and item.position_ref == "21" for item in fake.commands))
+
+            fake.commands.clear()
+            fake.positions.append(Position(
+                "22", "USDJPY", "SHORT", Decimal("0.01"), Decimal("157.150"), Decimal("157.250"),
+                Decimal("156.950"), "combo-lon-2026-12-16-SHORT", when))
+            write_stop_request(child)
+            from execution.exness_broker import ExnessBroker
+            from execution.exness_brakes import ExnessBrakes
+            broker = ExnessBroker(fake, env=child, brakes=ExnessBrakes.from_env(
+                SqliteFlags(child["AI_FLOOR_EXNESS_STATE_DB_PATH"]), child), clock=clock)
+            self.assertEqual(on_deploy_stop(child, broker), [])
+            self.assertEqual([item.ticket for item in fake.positions], ["22"])
+            self.assertTrue(path.is_file())
+
+            write_stop_request(child)
+            try:
+                main(child, transport=fake, clock=clock, sleep=lambda _seconds: None, cycles=1)
+            finally:
+                signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
+                signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
+            self.assertFalse(path.is_file())
+            self.assertEqual([item.ticket for item in fake.positions], ["22"])
+            self.assertFalse(any(item.kind == "CLOSE" and item.position_ref == "22" for item in fake.commands))
+
+            stopped = {"hit": False}
+
+            def sigterm(_seconds):
+                if not stopped["hit"]:
+                    stopped["hit"] = True
+                    os.kill(os.getpid(), signal_mod.SIGTERM)
+
+            try:
+                main(child, transport=fake, clock=clock, sleep=sigterm, cycles=3)
+            finally:
+                signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
+                signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
+            self.assertTrue(stopped["hit"])
+            self.assertEqual([item.ticket for item in fake.positions], ["22"])
+
+    def test_n6_load_compares_real_bases_percents_and_curves(self):
+        import sqlite3
+        from ui.liquid.accounts_panel import comparison_html
+        from ui.liquid.page import load
+        when = datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc)
+
+        def seed(path, base, equity, pnl, ticket):
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            rows = {
+                "exness_brake_start": base,
+                "exness_last_equity": equity,
+                "exness_last_balance": equity,
+                "exness_last_currency": "USC",
+                "exness_last_read_at": when.isoformat(),
+                "combo_lon_2026-12-02": json.dumps({
+                    "status": "done", "exited": True, "symbol": "USDJPY", "side": "SHORT",
+                    "position_id": ticket, "pnl": pnl, "exit_reason": "london_1100",
+                    "opened_at": "2026-12-02T14:00:00+00:00", "exit_at": "2026-12-02T16:00:00+00:00",
+                    "entry": "157.200", "exit_price": "157.000"}),
+            }
+            con.executemany("INSERT INTO flags(key, value) VALUES(?, ?)", rows.items())
+            con.commit()
+            con.close()
+
+        with tempfile.TemporaryDirectory() as folder:
+            one = str(Path(folder) / "cuenta1.db")
+            two = str(Path(folder) / "cuenta2.db")
+            seed(one, "31000", "31240", "240", "501")
+            seed(two, "28000", "27500", "-500", "502")
+            left = load(env={"AI_FLOOR_EXNESS_STATE_DB_PATH": one, "AI_FLOOR_BROKER": "exness"},
+                        now=when, snapshot={})
+            right_env = {"AI_FLOOR_EXNESS_STATE_DB_PATH": two, "AI_FLOOR_BROKER": "exness"}
+            right = load(env=right_env, now=when, snapshot={})
+            html = comparison_html(left, right)
+            self.assertIn('data-column="cuenta1"', html)
+            self.assertIn('data-column="cuenta2"', html)
+            self.assertIn(">31000<", html)
+            self.assertIn(">28000<", html)
+            self.assertIn("0.77%", html)
+            self.assertIn("-1.79%", html)
+            self.assertNotIn("sin datos", html)
+            self.assertIn('data-curve="cuenta1"', html)
+            self.assertIn('data-curve="cuenta2"', html)
+            self.assertGreaterEqual(html.count("<polyline"), 2)
+
+    def test_n8_chart_without_cuenta2_path_is_empty(self):
+        import sqlite3
+        from ui.liquid.chart_feed import answer
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "cuenta1.db")
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            feed = json.dumps({"symbols": {"USDJPY": {
+                "candles": [{"time": 1, "open": 1, "high": 2, "low": 1, "close": 2}],
+                "bid": "157.777", "ask": "157.779", "last_update": "2026-12-16T07:00:00+00:00",
+                "stale": False}}})
+            con.execute("INSERT INTO flags(key, value) VALUES('chart_feed', ?)", (feed,))
+            con.commit()
+            con.close()
+            env = _auth_env({"AI_FLOOR_EXNESS_STATE_DB_PATH": path, "AI_FLOOR_BROKER": "exness"})
+            env.pop("AI_FLOOR_EXNESS_STATE_DB_PATH_2", None)
+            status, body = answer("GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000,
+                                  query="cuenta=cuenta2")
+            text = body.decode("utf-8")
+            self.assertEqual(status, 404)
+            self.assertIn("cuenta2_sin_estado", text)
+            self.assertNotIn("157.777", text)
+            own = answer("GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000, query="")
+            self.assertEqual(own[0], 200)
+            self.assertIn("157.777", own[1].decode("utf-8"))
+
+    def test_n2_headless_close_paints_price_pnl_and_error(self):
+        import subprocess
+        page = Path(tempfile.mkdtemp()) / "close.html"
+        script = Path("ui/static/liquid/panel.js").resolve()
+        page.write_text(
+            "<!doctype html><meta charset=\"utf-8\"><div class=\"lg\">"
+            "<p data-ticket=\"1001\"><button type=\"button\" class=\"close-now\" id=\"ok\">x</button></p>"
+            "<p data-ticket=\"1002\"><button type=\"button\" class=\"close-now\" id=\"bad\">x</button></p>"
+            "</div><script>window.fetch=function(url, options){var body=options&&options.body?JSON.parse(options.body):null;"
+            "if(!body){var id=String(url).split('request_id=')[1];"
+            "if(window.__err&&window.__err[id]){return Promise.resolve({status:400,json:function(){return Promise.resolve({error:'ticket_not_open'});}});}"
+            "return Promise.resolve({status:200,json:function(){return Promise.resolve({status:'closed',price:'157.25',pnl:'-12.50'});}});} "
+            "if(body.ticket==='1002'){window.__err=window.__err||{};window.__err[body.request_id]=true;"
+            "return Promise.resolve({status:400,json:function(){return Promise.resolve({error:'ticket_not_open'});}});} "
+            "return Promise.resolve({status:202,json:function(){return Promise.resolve({status:'queued'});}});};</script>"
+            f"<script src=\"{script.as_uri()}\"></script>"
+            "<script>function press(id){var b=document.getElementById(id);b.click();b.click();}press('ok');press('bad');</script>",
+            encoding="utf-8")
+        chrome = "/usr/local/bin/google-chrome"
+        proc = subprocess.Popen(
+            [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--virtual-time-budget=8000",
+             "--dump-dom", page.as_uri()],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            dom, _err = proc.communicate(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            dom, _err = proc.communicate()
+        self.assertIn("precio 157.25", dom)
+        self.assertIn("P/L -12.50", dom)
+        self.assertIn("ticket_not_open", dom)
+        self.assertNotIn("location.reload", dom)
+        self.assertIn("disabled", dom)
+
+
 def _auth_env(env):
     out = dict(env)
     out["AI_FLOOR_ACCOUNT_2_ENABLED"] = "1"

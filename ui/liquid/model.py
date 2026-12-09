@@ -720,6 +720,22 @@ def _deploy_label(env):
     return MISSING
 
 
+def _plain_amount(value):
+    """A finite decimal as text. ``none`` and blanks stay empty."""
+    if value is None or value == "none":
+        return None
+    if isinstance(value, Decimal):
+        return format(value, "f") if value.is_finite() else None
+    text = str(value).strip()
+    if not text or text == "none":
+        return None
+    try:
+        parsed = Decimal(text)
+    except (ArithmeticError, ValueError):
+        return None
+    return format(parsed, "f") if parsed.is_finite() else None
+
+
 def _saved_account(flags):
     """Last startup reading, else the day-base equity. Neither is a live broker call."""
     from execution.exness_brakes import (
@@ -1091,6 +1107,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
                    "trade": _trade_use(brakes.get("cap"), positions),
                    "halt": "Activo" if brakes.get("halt") else "No",
                    "halt_badge": "Sí" if brakes.get("halt") else "No", "reason": reason_text,
+                   "brake_start": _plain_amount(brakes.get("brake_start")),
+                   "equity_amount": _plain_amount(account.get("equity")),
                    "state_line": _brake_state_line(flags, brakes, known, currency)},
         "history": _history(legs, currency, now), "system": system, "unavailable": unavailable, "banner": None,
     }

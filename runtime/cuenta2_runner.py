@@ -13,8 +13,8 @@ import time
 from execution.account2_run import execute_signal
 from execution.account_env import MODE, child_environ, signal_path
 from execution.combo_signal import load, signal_fresh
-from execution.manual_close import (clear_operator_stop, drain_one, flatten_open, mark_operator_stop,
-                                    quote_from_broker, should_flatten, watch_operator_mode)
+from execution.manual_close import (clear_operator_stop, clear_stop_request, drain_one, flatten_open,
+                                    mark_operator_stop, quote_from_broker, should_flatten, stop_requested)
 
 
 LOG = logging.getLogger("ai_floor.cuenta2")
@@ -27,34 +27,35 @@ def poll_seconds(now):
 
 
 def run_once(env, session, *, now=None, order_for=None):
-    """Drain a close, consume cuenta 1's signal, refresh the chart, then manage exits."""
+    """Drain a close, manage exits, then consume cuenta 1's signal when entries are allowed."""
     now = now or datetime.now(timezone.utc)
     broker = getattr(session, "broker", session)
     try:
         drain_one(env, broker, now=now, price_of=lambda ticket: quote_from_broker(broker, ticket))
     except Exception as exc:  # noqa: BLE001
         LOG.warning("component=cuenta2 event=DRAIN_FAILED error_type=%s", type(exc).__name__)
-    signal_result = {"status": "exits"}
-    if (env.get(MODE) or "full") == "full":
-        signal_result = _consume_signal(env, broker, now, order_for)
     refresh = getattr(session, "refresh_chart", None)
     if callable(refresh):
         try:
             refresh(now)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("component=cuenta2 event=CHART_REFRESH_FAILED error_type=%s", type(exc).__name__)
+    managed = None
     manage = getattr(session, "manage", None)
-    if not callable(manage):
-        return {"signal": signal_result, "managed": None}
-    try:
-        return {"signal": signal_result, "managed": manage(now)}
-    except Exception as exc:  # noqa: BLE001
-        LOG.warning("component=cuenta2 event=MANAGE_FAILED error_type=%s", type(exc).__name__)
-        return {"signal": signal_result, "managed": "failed"}
+    if callable(manage):
+        try:
+            managed = manage(now)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("component=cuenta2 event=MANAGE_FAILED error_type=%s", type(exc).__name__)
+            managed = "failed"
+    signal_result = {"status": "exits"}
+    if (env.get(MODE) or "full") == "full":
+        signal_result = _consume_signal(env, session, broker, now, order_for)
+    return {"signal": signal_result, "managed": managed}
 
 
-def _consume_signal(env, broker, now, order_for):
-    """Send cuenta 1's published signal once. This process does not compute another one."""
+def _consume_signal(env, session, broker, now, order_for):
+    """Send cuenta 1's published signal once, sized on this account. This process does not price another one."""
     try:
         signal = load(signal_path(env))
     except Exception as exc:  # noqa: BLE001
@@ -65,13 +66,21 @@ def _consume_signal(env, broker, now, order_for):
     if not signal_fresh(signal, now):
         LOG.info("component=cuenta2 event=SIGNAL_STALE")
         return execute_signal(env, broker, signal, mode="full", order=None, now=now)
-    order = None
     if callable(order_for):
         try:
             order = order_for(signal)
         except Exception:  # noqa: BLE001
             order = None
-    return execute_signal(env, broker, signal, mode="full", order=order, now=now)
+        return execute_signal(env, broker, signal, mode="full", order=order, now=now)
+    combo = getattr(session, "_combo", None)
+    enter = getattr(combo, "enter_shared", None)
+    if not callable(enter):
+        return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "no_combo"}
+    try:
+        return enter(signal, now)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("component=cuenta2 event=SIGNAL_FAILED error_type=%s", type(exc).__name__)
+        return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": type(exc).__name__}
 
 
 def step(env, broker, *, now=None, order_for=None):
@@ -114,9 +123,10 @@ def stop_and_flatten(env, broker, *, now=None, alert=None):
 
 
 def prepare_boot(env, broker=None):
-    """A process start never flattens. A stale operator mark is discarded."""
+    """A process start never flattens. A leftover stop file or mark is discarded."""
     del broker
     clear_operator_stop(env)
+    clear_stop_request(env)
     return []
 
 
@@ -134,12 +144,12 @@ def _still_open(broker):
         return True
 
 
-def open_session(env):
+def open_session(env, *, transport=None, clock=None):
     """This account's session, brakes and alert sink. None when the client cannot be built."""
     try:
         from execution.exness_session import session_from_env
         from runtime.service import attach_broker_alerts
-        session = session_from_env(env)
+        session = session_from_env(env, transport=transport, clock=clock)
     except Exception as exc:  # noqa: BLE001
         LOG.warning("component=cuenta2 event=CUENTA2_NO_ARRANCA error_type=%s", type(exc).__name__)
         return None
@@ -161,9 +171,10 @@ def _tagged(sink):
     return alert
 
 
-def main():
+def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
+    """Cuenta 2 loop. ``exits`` keeps cycling without new entries. A stop file flattens and ends the loop."""
     logging.basicConfig(level=logging.INFO, stream=__import__("sys").stdout, force=True)
-    env = os.environ
+    env = os.environ if environ is None else environ
     if env.get("AI_FLOOR_ACCOUNT_ROLE") != "cuenta2":
         raise RuntimeError("cuenta2 runner")
     stop = False
@@ -175,27 +186,35 @@ def main():
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    session = open_session(env)
+    session = open_session(env, transport=transport, clock=clock)
     prepare_boot(env)
-    seen = {}
+    sleeper = time.sleep if sleep is None else sleep
+
+    def now():
+        if clock is None:
+            return datetime.now(timezone.utc)
+        current = clock()
+        return current if isinstance(current, datetime) else datetime.now(timezone.utc)
+
+    done = 0
     while not stop:
-        action = watch_operator_mode(env, seen)
-        if action == "flatten":
+        if stop_requested(env) and session is not None:
             mark_operator_stop(env)
-            if seen.get("mode") == "exits":
-                env[MODE] = "exits"
-        if should_flatten(env) and session is not None:
             alert = getattr(session, "on_alert", None)
-            closed = stop_and_flatten(env, session.broker, alert=alert)
+            closed = stop_and_flatten(env, session.broker, alert=alert, now=now())
             if closed or not _still_open(session.broker):
                 clear_operator_stop(env)
-        elif action != "idle" and session is not None:
-            run_once(env, session)
-        if stop:
+                clear_stop_request(env)
+                break
+        elif session is not None:
+            run_once(env, session, now=now())
+        done += 1
+        if stop or (cycles is not None and done >= cycles):
             break
-        time.sleep(poll_seconds(datetime.now(timezone.utc)))
+        sleeper(poll_seconds(now()))
     if session is not None:
         on_deploy_stop(env, session.broker, alert=getattr(session, "on_alert", None))
+    return session
 
 
 def prepared_env(base):

@@ -1,5 +1,14 @@
 # Agent Changelog
 
+## 2026-12-09 — la cuenta 2 abre la señal compartida y se para con un archivo
+
+- `main()` dimensiona la señal de la cuenta 1 con el mismo 1 % sobre el equity de la cuenta 2 y la manda como pata del combo, con SL/TP. La salida de Londres es a las 11:00 ET y la del Fix a los 30 min.
+- El modo `exits` sigue en bucle: cierra a mano y por tiempo, y no abre entradas.
+- La parada explícita es el archivo `cuenta2_stop.request` junto a la base de la cuenta 2. El bucle aplana, borra el archivo y se detiene. Un arranque normal y un SIGTERM no aplanan. El panel no gana un botón.
+- Comparar usa la base y la curva que devuelve `load()`. Sin ruta `_2`, `?cuenta=cuenta2` no sirve el gráfico de la cuenta 1.
+- Sin deploy y sin encender la bandera.
+
+
 ## 2026-12-09 — la cuenta 2 usa la señal de la cuenta 1
 
 - La cuenta 2 no calcula su combo. Consume la señal que publica la cuenta 1, descarta la vieja (más de 5 min) y no repite un `signal_id`. El sondeo de 5 s queda en las ventanas de Londres y del Fix; fuera, 30 s. El gráfico de `?cuenta=cuenta2` se refresca en ese bucle.

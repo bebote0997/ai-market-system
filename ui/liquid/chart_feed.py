@@ -166,7 +166,7 @@ def _chart_env(env, query):
         return env
     path = account2_state_path(env)
     if not path:
-        return env
+        return None
     out = dict(env)
     out["AI_FLOOR_EXNESS_STATE_DB_PATH"] = path
     out.pop("AI_FLOOR_DB_PATH", None)
@@ -226,6 +226,8 @@ def answer(method, path, headers, env, *, now=None, cache=None, query=""):
         return 404, _body({"error": "not_found"})
     timeframe = _timeframe_from(query)
     env = _chart_env(env, query)
+    if env is None:
+        return 404, _body({"error": "cuenta2_sin_estado", "candles": []})
     if cache is not None and hasattr(cache, "note"):
         from execution.chart_cache import _as_time
         cache.note(symbol, timeframe, _as_time(now))

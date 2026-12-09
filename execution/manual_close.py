@@ -304,6 +304,37 @@ def _finish(path, request_id, ticket, *, status, detail=None, price=None, pnl=No
         con.execute("DELETE FROM close_mailbox WHERE request_id = ?", (request_id,))
 
 
+def stop_request_path(env):
+    """File the operator writes, next to the cuenta 2 state database, to ask for a flatten and a stop."""
+    state = account2_state_path(env)
+    if not state:
+        return None
+    return Path(state).with_name("cuenta2_stop.request")
+
+
+def stop_requested(env):
+    path = stop_request_path(env)
+    return path is not None and path.is_file()
+
+
+def write_stop_request(env):
+    """Test and operator helper. The panel does not call this."""
+    path = stop_request_path(env)
+    if path is None:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("stop\n", encoding="utf-8")
+    return True
+
+
+def clear_stop_request(env):
+    path = stop_request_path(env)
+    if path is None or not path.is_file():
+        return False
+    path.unlink()
+    return True
+
+
 def clear_operator_stop(env):
     """Drop a leftover mark. A normal start calls this and does not flatten."""
     path = account2_state_path(env)

@@ -547,6 +547,47 @@ class SessionCombo:
         except Exception:  # noqa: BLE001
             return True
 
+    def enter_shared(self, signal, at):
+        """Open cuenta 1's signal on this book. Lots use this account's equity. No second signal is priced."""
+        if not isinstance(signal, dict) or signal.get("action") != "enter" or not _aware(at):
+            return {"status": "skip", "signal_id": None if not isinstance(signal, dict) else signal.get("signal_id")}
+        kind, symbol, side = signal.get("kind"), signal.get("symbol"), signal.get("side")
+        if kind not in ("london", "fix") or side not in ("LONG", "SHORT") or not isinstance(symbol, str):
+            return {"status": "skip", "signal_id": signal.get("signal_id")}
+        fill = self._fill_price(symbol, side)
+        if fill is None:
+            return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "quote_missing"}
+        if kind == "london":
+            high, low = _as_decimal(signal.get("high")), _as_decimal(signal.get("low"))
+            if high is None or low is None or high <= low:
+                return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "range_missing"}
+            if (side == "LONG" and fill < high) or (side == "SHORT" and fill > low):
+                return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "not_through"}
+            stop = low if side == "LONG" else high
+            distance = fill - stop if side == "LONG" else stop - fill
+            if distance <= 0:
+                return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "entry_through_stop"}
+            target = fill + distance * 2 if side == "LONG" else fill - distance * 2
+            day = _ny(at).date()
+            key = london_key(day)
+            client = f"combo-lon-{day.isoformat()}-{side}"
+            exit_at = datetime.combine(day, time(11, 0), tzinfo=NY)
+        else:
+            stop, target = fix_prices(fill, side, symbol)
+            if stop is None or target is None:
+                return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "price_invalid"}
+            day = _lon(at).date()
+            key = fix_key(day)
+            client = f"combo-fix-{day.isoformat()}-{symbol}"
+            exit_at = at + FIX_HOLD
+        state = self._leg(key)
+        if state["status"] in _TERMINAL:
+            return {"status": "duplicate", "signal_id": signal.get("signal_id")}
+        opened = self._commit(key, state, day, symbol, side, fill, stop, target, client, exit_at, at)
+        if opened or state.get("status") == "filled":
+            return {"status": "sent", "signal_id": signal.get("signal_id"), "ticket": state.get("position_id")}
+        return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "not_filled"}
+
     def _london(self, at, bars):
         local = _ny(at)
         if local.weekday() >= 5:
