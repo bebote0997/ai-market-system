@@ -13,8 +13,8 @@ import time
 from execution.account2_run import execute_signal
 from execution.account_env import MODE, child_environ, signal_path
 from execution.combo_signal import load, signal_fresh
-from execution.manual_close import (clear_operator_stop, clear_stop_request, drain_one, flatten_open,
-                                    mark_operator_stop, quote_from_broker, should_flatten, stop_requested)
+from execution.manual_close import (clear_operator_stop, drain_one, flatten_open, mark_operator_stop,
+                                    quote_from_broker, should_flatten, stop_requested)
 
 
 LOG = logging.getLogger("ai_floor.cuenta2")
@@ -123,10 +123,9 @@ def stop_and_flatten(env, broker, *, now=None, alert=None):
 
 
 def prepare_boot(env, broker=None):
-    """A process start never flattens. A leftover stop file or mark is discarded."""
+    """A process start never flattens. The stop marker, if a human left it, stays."""
     del broker
     clear_operator_stop(env)
-    clear_stop_request(env)
     return []
 
 
@@ -184,10 +183,17 @@ def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
         stop = True
         LOG.info("component=cuenta2 event=STOP signal=%s", signum)
 
-    signal.signal(signal.SIGTERM, _stop)
-    signal.signal(signal.SIGINT, _stop)
+    try:
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+    except ValueError:
+        pass
     session = open_session(env, transport=transport, clock=clock)
     prepare_boot(env)
+    if stop_requested(env):
+        if session is not None:
+            on_deploy_stop(env, session.broker, alert=getattr(session, "on_alert", None))
+        return session
     sleeper = time.sleep if sleep is None else sleep
 
     def now():
@@ -204,7 +210,6 @@ def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
             closed = stop_and_flatten(env, session.broker, alert=alert, now=now())
             if closed or not _still_open(session.broker):
                 clear_operator_stop(env)
-                clear_stop_request(env)
                 break
         elif session is not None:
             run_once(env, session, now=now())

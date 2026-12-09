@@ -4,7 +4,7 @@ import sys
 import time
 
 from execution.account_env import account2_enabled, child_environ
-from execution.manual_close import publish_operator_mode
+from execution.manual_close import publish_operator_mode, stop_requested
 
 
 class Account2Slot:
@@ -18,7 +18,7 @@ class Account2Slot:
 
     def start(self):
         self._publish_mode()
-        if self.gave_up or not account2_enabled(self.env):
+        if self.gave_up or not account2_enabled(self.env) or stop_requested(self.env):
             return None
         child_env = child_environ(self.env)
         if child_env is None:
@@ -40,6 +40,9 @@ class Account2Slot:
         except Exception:  # noqa: BLE001
             return
         if code is None:
+            return
+        if stop_requested(self.env):
+            self.child = None
             return
         now = self._clock()
         self.failures = [stamp for stamp in self.failures if now - stamp < 600]

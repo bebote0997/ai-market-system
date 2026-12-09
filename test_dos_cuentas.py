@@ -779,7 +779,7 @@ class RealBrokerReviewTests(unittest.TestCase):
             finally:
                 signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
                 signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
-            self.assertFalse(path.is_file())
+            self.assertTrue(path.is_file())
             self.assertEqual(fake.positions, [])
             self.assertTrue(any(item.kind == "CLOSE" and item.position_ref == "21" for item in fake.commands))
 
@@ -802,9 +802,10 @@ class RealBrokerReviewTests(unittest.TestCase):
             finally:
                 signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
                 signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
-            self.assertFalse(path.is_file())
+            self.assertTrue(path.is_file())
             self.assertEqual([item.ticket for item in fake.positions], ["22"])
             self.assertFalse(any(item.kind == "CLOSE" and item.position_ref == "22" for item in fake.commands))
+            path.unlink()
 
             stopped = {"hit": False}
 
@@ -820,6 +821,123 @@ class RealBrokerReviewTests(unittest.TestCase):
                 signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
             self.assertTrue(stopped["hit"])
             self.assertEqual([item.ticket for item in fake.positions], ["22"])
+
+    def test_n14_stop_marker_persists_and_supervisor_does_not_relaunch(self):
+        import threading
+        from execution.exness_transport import Position
+        from execution.manual_close import stop_request_path, write_stop_request
+        from runtime.cuenta2_runner import main
+        from runtime.cuenta2_supervisor import Account2Slot
+        when = WHEN
+
+        class Clock:
+            def __init__(self):
+                self.at = when
+
+            def __call__(self):
+                return self.at
+
+        with tempfile.TemporaryDirectory() as folder:
+            child, parent = self._child(folder)
+            clock = Clock()
+            fake = self._book(clock)
+            self._ticks(fake, when)
+            fake.positions.append(Position(
+                "31", "USDJPY", "SHORT", Decimal("0.01"), Decimal("157.150"), Decimal("157.250"),
+                Decimal("156.950"), "combo-lon-2026-12-16-SHORT", when))
+            ready, go = threading.Event(), threading.Event()
+            starts = []
+
+            def sleep(_seconds):
+                ready.set()
+                go.wait(5)
+
+            def popen(_argv, env=None, **_kwargs):
+                starts.append(env)
+
+                class Proc:
+                    def __init__(self):
+                        self.thread = threading.Thread(
+                            target=lambda: main(env, transport=fake, clock=clock, sleep=sleep))
+                        self.thread.start()
+
+                    def poll(self):
+                        return None if self.thread.is_alive() else 0
+
+                    def terminate(self):
+                        return None
+
+                return Proc()
+
+            slot = Account2Slot(parent, popen=popen)
+            self.assertIsNotNone(slot.start())
+            self.assertEqual(len(starts), 1)
+            self.assertTrue(ready.wait(5))
+            self.assertTrue(write_stop_request(parent))
+            go.set()
+            slot.child.thread.join(5)
+            self.assertFalse(slot.child.thread.is_alive())
+            slot.tend()
+            closes = [item for item in fake.commands if item.kind == "CLOSE"]
+            self.assertEqual([item.position_ref for item in closes], ["31"])
+            self.assertEqual(fake.positions, [])
+            marker = stop_request_path(parent)
+            self.assertTrue(marker.is_file())
+            self.assertFalse(marker.is_symlink())
+            self.assertEqual(len(starts), 1)
+            again = Account2Slot(parent, popen=popen)
+            self.assertIsNone(again.start())
+            self.assertEqual(len(starts), 1)
+            before = len(closes)
+            main(child, transport=fake, clock=clock, sleep=lambda _seconds: None, cycles=2)
+            self.assertEqual(len([item for item in fake.commands if item.kind == "CLOSE"]), before)
+            self.assertTrue(marker.is_file())
+
+    def test_n15_default_risk_matches_account1(self):
+        from execution.exness_sizing import USC_RISK_CAP, account_risk_cap, spec_from_conditions
+        from execution.session_combo import size_for_cap
+        with tempfile.TemporaryDirectory() as folder:
+            parent = _env(folder)
+            parent.pop("AI_FLOOR_EXNESS_RISK_CAP", None)
+            parent.pop("AI_FLOOR_EXNESS_RISK_CAP_2", None)
+            child = child_environ(parent)
+            self.assertNotIn("AI_FLOOR_EXNESS_RISK_CAP", child)
+            spec, reason = spec_from_conditions(
+                {"volume_min": "0.01", "volume_step": "0.01", "volume_max": "200", "point_digits": 3,
+                 "contract_size": "100000", "quote_currency": "JPY"},
+                "USC", Decimal("157.20"))
+            self.assertIsNone(reason)
+            equity = balance = Decimal("31000")
+            entry, stop = Decimal("157.150"), Decimal("157.250")
+            one, why = size_for_cap(equity, balance, entry, stop, spec, "USC", env=parent)
+            two, why2 = size_for_cap(equity, balance, entry, stop, spec, "USC", env=child)
+            self.assertEqual((why, why2), (None, None))
+            self.assertEqual(one, two)
+            self.assertEqual(account_risk_cap("USC", parent), USC_RISK_CAP)
+            self.assertEqual(account_risk_cap("USC", child), USC_RISK_CAP)
+            wider, wider_why = size_for_cap(
+                equity, balance, entry, stop, spec, "USC", env={"AI_FLOOR_EXNESS_RISK_CAP": "310"})
+            self.assertIsNone(wider_why)
+            self.assertGreater(wider, one)
+
+    def test_n16_stop_file_rejects_symlink_and_is_private(self):
+        import os
+        import stat
+        from execution.manual_close import stop_request_path, stop_requested, write_stop_request
+        with tempfile.TemporaryDirectory() as folder:
+            child = child_environ(_env(folder))
+            marker = stop_request_path(child)
+            target = Path(folder) / "other"
+            target.write_text("keep", encoding="utf-8")
+            marker.symlink_to(target)
+            self.assertFalse(write_stop_request(child))
+            self.assertFalse(stop_requested(child))
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+            marker.unlink()
+            self.assertTrue(write_stop_request(child))
+            self.assertTrue(stop_requested(child))
+            self.assertFalse(marker.is_symlink())
+            self.assertEqual(stat.S_IMODE(os.lstat(marker).st_mode), 0o600)
 
     def test_n6_load_compares_real_bases_percents_and_curves(self):
         import sqlite3

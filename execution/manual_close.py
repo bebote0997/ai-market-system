@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from pathlib import Path
 
 from execution.account_env import account2_state_path, flatten_disabled
@@ -305,33 +306,72 @@ def _finish(path, request_id, ticket, *, status, detail=None, price=None, pnl=No
 
 
 def stop_request_path(env):
-    """File the operator writes, next to the cuenta 2 state database, to ask for a flatten and a stop."""
+    """Persistent stop marker, next to the cuenta 2 state database. Only a human removes it."""
     state = account2_state_path(env)
     if not state:
         return None
     return Path(state).with_name("cuenta2_stop.request")
 
 
+def _marker_stat(path):
+    """lstat of the marker. A symlink is refused and never followed."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    return st
+
+
 def stop_requested(env):
     path = stop_request_path(env)
-    return path is not None and path.is_file()
+    if path is None:
+        return False
+    st = _marker_stat(path)
+    return st is not None and stat.S_ISREG(st.st_mode)
 
 
 def write_stop_request(env):
-    """Test and operator helper. The panel does not call this."""
+    """Create the marker at mode 0600. A symlink is rejected and its target is not written."""
     path = stop_request_path(env)
     if path is None:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("stop\n", encoding="utf-8")
+    existing = _marker_stat(path)
+    if existing is not None:
+        return stat.S_ISREG(existing.st_mode)
+    try:
+        if os.lstat(path):
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        return False
+    try:
+        os.write(fd, b"stop\n")
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
     return True
 
 
 def clear_stop_request(env):
+    """Human removal of a regular marker. A symlink is left in place so its target is not deleted."""
     path = stop_request_path(env)
-    if path is None or not path.is_file():
+    if path is None:
         return False
-    path.unlink()
+    st = _marker_stat(path)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        return False
+    os.unlink(path)
     return True
 
 

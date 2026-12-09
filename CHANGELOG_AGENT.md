@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-09 — la parada de la cuenta 2 no se relanza
+
+- `cuenta2_stop.request` se queda después de aplanar. El supervisor no vuelve a arrancar mientras el archivo exista, y un arranque con el archivo presente no opera ni aplana. Un SIGTERM de deploy no aplana y no crea el archivo. El archivo no es un enlace, y se crea con modo 0600.
+- El riesgo efectivo de las dos cuentas, con los valores por defecto, es el mínimo entre el 1 % del equity, el 1 % del balance y 100 USC (`USC_RISK_CAP`). Para igualar ese tope a mano: `AI_FLOOR_EXNESS_RISK_CAP_2=100`.
+- Sin deploy y sin botón nuevo de parada.
+
+
 ## 2026-12-09 — la cuenta 2 abre la señal compartida y se para con un archivo
 
 - `main()` dimensiona la señal de la cuenta 1 con el mismo 1 % sobre el equity de la cuenta 2 y la manda como pata del combo, con SL/TP. La salida de Londres es a las 11:00 ET y la del Fix a los 30 min.
