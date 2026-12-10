@@ -234,8 +234,9 @@ def brake_view(env=None, flags=None):
     env = os.environ if env is None else env
     found = _flags(env) if flags is None else dict(flags)
     from execution.exness_brakes import (
-        DAILY_ENV, DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, DRAWDOWN_ENV, HALT_FLAG, REASON_FLAG,
-        START_FLAG, START_TRANSFERS_FLAG, USC_DAILY, USC_DRAWDOWN, _env_amount, _stored)
+        DAILY_ENV, DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, DAY_UNRECONCILED_FLAG, DRAWDOWN_ENV,
+        HALT_FLAG, REASON_FLAG, START_FLAG, START_TRANSFERS_FLAG, START_UNRECONCILED_FLAG,
+        USC_DAILY, USC_DRAWDOWN, _env_amount, _stored)
     from execution.exness_sizing import account_risk_cap
     store = _FlagMap(found)
     return {
@@ -246,6 +247,8 @@ def brake_view(env=None, flags=None):
         "day_base": _stored(store, DAY_EQUITY_FLAG),
         "day_transfers": _stored(store, DAY_TRANSFERS_FLAG),
         "cycle_transfers": _stored(store, START_TRANSFERS_FLAG),
+        "day_unreconciled": _stored(store, DAY_UNRECONCILED_FLAG),
+        "cycle_unreconciled": _stored(store, START_UNRECONCILED_FLAG),
         "halt": _stored(store, HALT_FLAG) == "1",
         "halt_reason": _stored(store, REASON_FLAG),
     }

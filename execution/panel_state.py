@@ -10,7 +10,8 @@ import os
 
 from execution.daily_loss_limit import trading_pnl
 from execution.exness_brakes import (
-    DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, START_FLAG, START_TRANSFERS_FLAG,
+    ANOMALY_FLAG, DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, DAY_UNRECONCILED_FLAG,
+    START_FLAG, START_TRANSFERS_FLAG, START_UNRECONCILED_FLAG,
     USC_DAILY, USC_DRAWDOWN, _money)
 from execution.exness_sizing import InstrumentSpec, floating_pnl
 
@@ -106,7 +107,7 @@ def _row_live(item, now, connected):
 def build_panel_state(*, at, seq, balance, equity_book, currency, day_base, brake_start,
                       day_transfers, cycle_transfers, daily_limit, drawdown_limit,
                       positions, book_at, cycle_at, connected, market_closed,
-                      halt=False, halt_reason="none", market_quotes=()):
+                      halt=False, halt_reason="none", market_quotes=(), reconcile="none"):
     """One ``at`` for every figure. Positions are keyed by ticket. Deterministic."""
     if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("at must be a timezone-aware datetime")
@@ -210,6 +211,7 @@ def build_panel_state(*, at, seq, balance, equity_book, currency, day_base, brak
             "market_closed": market_closed,
             "halt": halt is True,
             "halt_reason": halt_reason if isinstance(halt_reason, str) and halt_reason else "none",
+            "reconcile": reconcile if reconcile in ("sin conciliar", "anomalia") else "none",
         },
         "account": {
             "currency": code,
@@ -351,6 +353,17 @@ def snapshot_from_book(book, *, at, seq, store, cycle_at=None, market_closed=Fal
     brake_start = _stored_money(store, START_FLAG)
     day_transfers = _stored_money(store, DAY_TRANSFERS_FLAG) or Decimal(0)
     cycle_transfers = _stored_money(store, START_TRANSFERS_FLAG) or Decimal(0)
+    day_unreconciled = _stored_money(store, DAY_UNRECONCILED_FLAG) or Decimal(0)
+    cycle_unreconciled = _stored_money(store, START_UNRECONCILED_FLAG) or Decimal(0)
+    anomaly = None
+    try:
+        anomaly = store.get_flag(ANOMALY_FLAG) if store is not None else None
+    except Exception:  # noqa: BLE001
+        anomaly = None
+    reconcile = "sin conciliar" if (day_unreconciled or cycle_unreconciled) else (
+        "anomalia" if isinstance(anomaly, str) and anomaly.startswith("{") else "none")
+    day_transfers = day_transfers + day_unreconciled
+    cycle_transfers = cycle_transfers + cycle_unreconciled
     daily = daily_limit if isinstance(daily_limit, Decimal) else (USC_DAILY if code == "USC" else Decimal("10"))
     drawdown = drawdown_limit if isinstance(drawdown_limit, Decimal) else (
         USC_DRAWDOWN if code == "USC" else Decimal("50"))
@@ -383,7 +396,7 @@ def snapshot_from_book(book, *, at, seq, store, cycle_at=None, market_closed=Fal
         cycle_transfers=cycle_transfers, daily_limit=daily, drawdown_limit=drawdown,
         positions=rows, book_at=book_at, cycle_at=cycle_at,
         connected=connected, market_closed=market_closed,
-        market_quotes=_book_quotes(book, quotes))
+        market_quotes=_book_quotes(book, quotes), reconcile=reconcile)
 
 
 def publish_panel_state(session, at):
@@ -465,6 +478,5 @@ def _live_deal_source(session, at):
         rows, complete = fetch_transfer_deals(client, at - timedelta(days=2), at)
     except Exception:  # noqa: BLE001 - a failed read is a stale source
         return None
-    # The poll clock is not the response clock. Age is measured from this instant,
-    # or from the latest deal when that deal is older than the response.
+    # Freshness is the response clock only. An old last deal does not age this read.
     return anchor_deal_source(rows, datetime.now(timezone.utc), complete=complete)

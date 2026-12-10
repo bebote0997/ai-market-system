@@ -817,6 +817,31 @@ if (aifAgeLabel(aged).age !== 20) process.exit(6);
         result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_mobile_blank_row_is_an_article_in_the_browser(self):
+        import subprocess
+        page = Path("/tmp/mini-row.html")
+        live = (ROOT / "ui/static/liquid/live.js").resolve().as_uri()
+        page.write_text(
+            "<!DOCTYPE html><html><body>"
+            "<div data-live-slot=\"book\"><div class=\"row-cards\" id=\"cards\"></div></div>"
+            "<script>window.__aifNoPoll=true;</script>"
+            f"<script src=\"{live}\"></script><script>"
+            "var snap={positions:[{ticket:'723463',symbol:'USDJPY',side:'LONG',lots:'1.08',"
+            "entry:'161.175',sl:'160.800',tp:'162.300'}],"
+            "display:{positions:{'723463':{mark:'161.583',floating:'+272.70 USC'}}}};"
+            "document.getElementById('cards').appendChild("
+            "aifBlankRow('723463', snap, document.getElementById('cards')));"
+            "</script></body></html>",
+            encoding="utf-8")
+        result = subprocess.run(
+            ["timeout", "8", "/usr/local/bin/google-chrome", "--headless=new", "--disable-gpu",
+             "--no-sandbox", "--virtual-time-budget=1000", "--dump-dom", page.resolve().as_uri()],
+            capture_output=True, text=True, timeout=15)
+        dom = result.stdout
+        self.assertIn('class="mini"', dom)
+        self.assertIn('data-ticket="723463"', dom)
+        self.assertNotIn("<tr", dom.split("<article", 1)[0])
+
     def test_detection_stays_off_without_its_own_flag(self):
         store = MemoryFlags()
         session = _session(store, NOW)

@@ -38,8 +38,12 @@ START_TRANSFERS_FLAG = "exness_brake_transfers"
 TRANSFER_IDS_FLAG = "exness_brake_transfer_ids"
 BALANCE_MARK_FLAG = "exness_brake_balance_mark"
 DEAL_IDS_FLAG = "exness_brake_seen_deals"
+DAY_UNRECONCILED_FLAG = "exness_brake_day_unreconciled"
+START_UNRECONCILED_FLAG = "exness_brake_unreconciled"
+ANOMALY_FLAG = "exness_brake_anomaly"
 DETECT_ENV = "AI_FLOOR_TRANSFER_DETECT"
 TRANSFER_MIN = Decimal("50")
+CASH_TOLERANCE = Decimal("1")
 SOURCE_FRESH_SECONDS = 60
 CASH_TYPES = frozenset({"balance", "withdrawal", "deposit", "credit", "transfer", "inout"})
 STATE_FLAG = "exness_brake_state"
@@ -210,19 +214,8 @@ def _source_fresh(source, now):
 
 
 def anchor_deal_source(rows, received, *, complete):
-    """Freshness uses the API response clock, or the latest deal if that is older.
-
-    It does not reuse the poll's ``at``, which would make every read look new.
-    """
-    latest = None
-    for row in rows or ():
-        if not isinstance(row, dict):
-            continue
-        stamp = _stamp(row.get("event_time") or row.get("create_time"))
-        if stamp is not None and (latest is None or stamp > latest):
-            latest = stamp
-    anchor = latest if latest is not None and latest < received else received
-    return DealSource(rows, anchor, live=True, complete=complete)
+    """Freshness is only the API response clock. An old deal does not age the read."""
+    return DealSource(rows, received, live=True, complete=complete)
 
 
 def _is_cash(deal):
@@ -352,16 +345,20 @@ class ExnessBrakes:
             self._store.set_flag(DAY_EQUITY_FLAG, format(equity, "f"))
             if detect:
                 self._store.set_flag(DAY_TRANSFERS_FLAG, "0")
+                self._store.set_flag(DAY_UNRECONCILED_FLAG, "0")
             day_open = equity
             day_transfers = Decimal(0)
+            day_open_extra = Decimal(0)
         else:
             day_open = _money(self._store.get_flag(DAY_EQUITY_FLAG))
             day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG) if detect else Decimal(0)
+            day_open_extra = self._net_transfers(DAY_UNRECONCILED_FLAG) if detect else Decimal(0)
         start = _money(self._store.get_flag(START_FLAG))
         if start is None:
             start = self._configured_start if self._configured_start is not None else equity
             self._store.set_flag(START_FLAG, format(start, "f"))
         cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG) if detect else Decimal(0)
+        cycle_extra = self._net_transfers(START_UNRECONCILED_FLAG) if detect else Decimal(0)
         if day_open is None or start is None or day_open <= 0 or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
         # An unreadable transfer flag is zero. The brake still evaluates and still flattens.
@@ -369,8 +366,12 @@ class ExnessBrakes:
             day_transfers = Decimal(0)
         if cycle_transfers is None:
             cycle_transfers = Decimal(0)
-        day_pnl = trading_pnl(equity, day_open, day_transfers)
-        cycle_pnl = trading_pnl(equity, start, cycle_transfers)
+        if day_open_extra is None:
+            day_open_extra = Decimal(0)
+        if cycle_extra is None:
+            cycle_extra = Decimal(0)
+        day_pnl = trading_pnl(equity, day_open, day_transfers + day_open_extra)
+        cycle_pnl = trading_pnl(equity, start, cycle_transfers + cycle_extra)
         if day_pnl is None or cycle_pnl is None:
             return BrakeStatus(False, False, "equity_unavailable")
         if day_pnl <= -daily_limit:
@@ -496,17 +497,39 @@ class ExnessBrakes:
         # The book has not caught up with a trading loss yet. Keep the window open.
         if trading < 0 and change > trading and change < TRANSFER_MIN:
             return None
-        if abs(cash) < TRANSFER_MIN:
+        moved = change - trading
+        if abs(cash) >= TRANSFER_MIN:
+            if abs(moved) <= CASH_TOLERANCE or (moved > 0) != (cash > 0) or abs(moved) < TRANSFER_MIN:
+                self._store.set_flag(ANOMALY_FLAG, json.dumps(
+                    {"amount": format(cash, "f"), "at": now.astimezone(timezone.utc).isoformat()},
+                    separators=(",", ":")))
+                LOG.info("component=exness event=TRANSFER_ANOMALY amount=%s moved=%s",
+                         format(cash, "f"), format(moved, "f"))
+                self._close_window(balance, now, ids)
+                return None
+            ident = transfer_identity(start, previous_balance, balance, cash)
+            if ident not in self._seen_transfer_ids():
+                self.record_transfer(cash, now, transfer_id=ident)
+                LOG.info("component=exness event=TRANSFER_DETECTED amount=%s id=%s", format(cash, "f"), ident)
+            self._close_window(balance, now, ids)
+            return cash
+        if moved >= TRANSFER_MIN:
+            self._add_unreconciled(moved, now)
+            LOG.info("component=exness event=TRANSFER_UNRECONCILED amount=%s", format(moved, "f"))
             self._close_window(balance, now, ids)
             return None
-        ident = transfer_identity(start, previous_balance, balance, cash)
-        if ident in self._seen_transfer_ids():
-            self._close_window(balance, now, ids)
-            return None
-        self.record_transfer(cash, now, transfer_id=ident)
-        LOG.info("component=exness event=TRANSFER_DETECTED amount=%s id=%s", format(cash, "f"), ident)
         self._close_window(balance, now, ids)
-        return cash
+        return None
+
+    def _add_unreconciled(self, amount, now):
+        """Park an unexplained deposit so it is not trading P/L and not a brake loss."""
+        key = day_key(now.astimezone(timezone.utc))
+        if self._store.get_flag(DAY_FLAG) == key and _money(self._store.get_flag(DAY_EQUITY_FLAG)) is not None:
+            current = self._net_transfers(DAY_UNRECONCILED_FLAG) or Decimal(0)
+            self._store.set_flag(DAY_UNRECONCILED_FLAG, format(current + amount, "f"))
+        if _money(self._store.get_flag(START_FLAG)) is not None:
+            current = self._net_transfers(START_UNRECONCILED_FLAG) or Decimal(0)
+            self._store.set_flag(START_UNRECONCILED_FLAG, format(current + amount, "f"))
 
 
 def _stored(store, key):

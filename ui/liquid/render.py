@@ -816,7 +816,12 @@ def _header_when(view):
     """One freshness chip next to the data's own date. Flag off keeps the old line."""
     chip = _age_chip(view)
     if chip:
-        return (f'<p class="when">{_e(view["clock"])} {chip}'
+        note = ""
+        if view.get("reconcile") == "sin conciliar":
+            note = '<span class="badge wait">sin conciliar</span>'
+        elif view.get("reconcile") == "anomalia":
+            note = '<span class="badge bad">anomalia de caja</span>'
+        return (f'<p class="when">{_e(view["clock"])} {chip}{note}'
                 f'<span class="fresh" data-bind="head.fresh" hidden></span></p>')
     sub = (view.get("kpis") or {}).get("equity") or {}
     return (f'<p>{_e(view["clock"])} '

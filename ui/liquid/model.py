@@ -1049,6 +1049,9 @@ def apply_panel_state(view, raw, now=None):
     info = present(snap, now)
     view["fresh_badge"] = info.get("badge") or ""
     view["fresh_tone"] = info.get("tone") or ""
+    state = snap.get("state") if isinstance(snap, dict) else None
+    if isinstance(state, dict) and state.get("reconcile") in ("sin conciliar", "anomalia"):
+        view["reconcile"] = state["reconcile"]
     view["panel_json"] = json.dumps(panel_payload(snap, now), ensure_ascii=True, separators=(",", ":"))
     view["age_chip"] = age_chip(snap, now)
     at = _aware(snap.get("at")) if isinstance(snap, dict) else None
@@ -1297,8 +1300,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     clock = session_clock(env, now=now, flags=flags)
     currency = account.get("currency") or "USC"
     known = account.get("equity") if account.get("kind") in ("snapshot", "reader", "last") else None
-    day_moves = _transfer_amount(brakes.get("day_transfers"))
-    cycle_moves = _transfer_amount(brakes.get("cycle_transfers"))
+    day_moves = _transfer_amount(brakes.get("day_transfers")) + _transfer_amount(brakes.get("day_unreconciled"))
+    cycle_moves = _transfer_amount(brakes.get("cycle_transfers")) + _transfer_amount(brakes.get("cycle_unreconciled"))
     today_amount = None if known is None else (None if _money(brakes.get("day_base")) is None else known - _money(brakes["day_base"]) - day_moves)
     total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]) - cycle_moves)
     today_text, today_tone = _signed(today_amount, currency)
@@ -1344,8 +1347,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     cycle_pct = 0 if day == 0 else 100 if day > 30 else float(Decimal(day) / Decimal(30) * 100)
     daily_cap = brakes.get("daily") if brakes.get("daily") is not None else USC_DAILY
     total_cap = brakes.get("drawdown") if brakes.get("drawdown") is not None else USC_DRAWDOWN
-    daily = _brake_line(daily_cap, None if known is None else _used(brakes.get("day_base"), known, brakes.get("day_transfers")), "USC")
-    total_brake = _brake_line(total_cap, None if known is None else _used(brakes.get("brake_start"), known, brakes.get("cycle_transfers")), "USC")
+    daily = _brake_line(daily_cap, None if known is None else _used(brakes.get("day_base"), known, day_moves), "USC")
+    total_brake = _brake_line(total_cap, None if known is None else _used(brakes.get("brake_start"), known, cycle_moves), "USC")
     if known is None:
         daily = {**daily, "used": _gap(now), "text": _gap(now)}
         total_brake = {**total_brake, "used": _gap(now), "text": _gap(now)}

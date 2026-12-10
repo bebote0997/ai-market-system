@@ -197,13 +197,22 @@ class TransferDetectTests(unittest.TestCase):
         self.assertIsNone(found)
         self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
 
-    def test_deposit_without_a_cash_deal_is_not_a_transfer(self):
+    def test_deposit_without_a_cash_deal_is_unreconciled_not_profit(self):
+        from execution.daily_loss_limit import trading_pnl
+        from execution.exness_brakes import DAY_UNRECONCILED_FLAG
         brakes = _brakes()
         brakes.note_balance(BASE, _src([], T0), T0)
-        found = brakes.note_balance(Decimal("35810"), _src([], T0 + timedelta(seconds=5)),
-                                    T0 + timedelta(seconds=5))
+        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
+            found = brakes.note_balance(Decimal("35810"), _src([], T0 + timedelta(seconds=5)),
+                                        T0 + timedelta(seconds=5))
         self.assertIsNone(found)
         self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+        self.assertEqual(brakes._net_transfers(DAY_UNRECONCILED_FLAG), Decimal("4810"))
+        self.assertEqual(trading_pnl(Decimal("35810"), BASE, Decimal("4810")), Decimal(0))
+        self.assertTrue(any("TRANSFER_UNRECONCILED" in line for line in logs.output))
+        status = brakes.evaluate(Decimal("35810"), "USC", T0 + timedelta(seconds=6))
+        self.assertTrue(status.entry_allowed)
+        self.assertFalse(status.flatten)
 
     def test_cash_deposit_leaves_the_hidden_loss(self):
         from execution.daily_loss_limit import trading_pnl
@@ -262,6 +271,38 @@ class TransferDetectTests(unittest.TestCase):
         self.assertTrue(any("TRANSFER_SOURCE_STALE" in line for line in logs.output))
         self.assertTrue(brakes.evaluate(Decimal("30300"), "USC", T0 + timedelta(seconds=6)).flatten)
 
+    def test_cash_deal_without_a_balance_change_is_an_anomaly(self):
+        from execution.exness_brakes import ANOMALY_FLAG
+        brakes = _brakes()
+        brakes.note_balance(BASE, _src([], T0), T0)
+        cash = _deal(T0 + timedelta(seconds=2), "-250", typ="withdrawal", position_id=None)
+        cash["deal_id"] = "cash-250"
+        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
+            found = brakes.note_balance(BASE, _src([cash], T0 + timedelta(seconds=5)),
+                                        T0 + timedelta(seconds=5))
+        self.assertIsNone(found)
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+        self.assertTrue(any("TRANSFER_ANOMALY" in line for line in logs.output))
+        self.assertIn("-250", brakes._store.get_flag(ANOMALY_FLAG) or "")
+        status = brakes.evaluate(BASE, "USC", T0 + timedelta(seconds=6))
+        self.assertTrue(status.entry_allowed)
+        self.assertFalse(status.flatten)
+
+    def test_fresh_response_with_an_old_deal_stays_fresh(self):
+        from execution.exness_brakes import anchor_deal_source
+        old = _deal(T0 - timedelta(hours=2), "-10")
+        source = anchor_deal_source([old], T0, complete=True)
+        self.assertEqual(source.fetched_at, T0)
+        brakes = _brakes()
+        brakes.note_balance(BASE, _src([], T0 - timedelta(hours=3)), T0 - timedelta(hours=3))
+        cash = _deal(T0 - timedelta(minutes=1), "5000", typ="deposit", position_id=None)
+        cash["deal_id"] = "cash5000"
+        # The old deal is in the source, but freshness follows the response clock (T0).
+        found = brakes.note_balance(
+            Decimal("36000"), DealSource([old, cash], T0, live=True, complete=True), T0)
+        self.assertEqual(found, Decimal("5000"))
+        self.assertNotEqual(source.fetched_at, T0 - timedelta(hours=2))
+
     def test_live_read_uses_the_response_clock_not_the_poll(self):
         from execution.panel_state import _live_deal_source
         old = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -279,15 +320,13 @@ class TransferDetectTests(unittest.TestCase):
         poll = datetime.now(timezone.utc)
         source = _live_deal_source(Session(), poll)
         self.assertIsNotNone(source)
-        self.assertLess(abs((source.fetched_at - old).total_seconds()), 1)
-        self.assertGreater((poll - source.fetched_at).total_seconds(), 60)
+        self.assertLess(abs((source.fetched_at - poll).total_seconds()), 5)
+        self.assertGreater(abs((source.fetched_at - old).total_seconds()), 60)
         brakes = _brakes()
         opened = poll - timedelta(minutes=30)
         brakes.note_balance(BASE, _src([], opened), opened)
-        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
-            found = brakes.note_balance(Decimal("30300"), source, poll)
+        found = brakes.note_balance(Decimal("30300"), source, poll)
         self.assertIsNone(found)
-        self.assertTrue(any("TRANSFER_SOURCE_STALE" in line for line in logs.output))
         self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
         self.assertTrue(brakes.evaluate(Decimal("30300"), "USC", T0 + timedelta(hours=2)).flatten)
 

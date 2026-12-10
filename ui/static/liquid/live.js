@@ -175,7 +175,7 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
 
 (function () {
   "use strict";
-  if (typeof document === "undefined") return;
+  if (typeof document === "undefined" || window.__aifNoPoll) return;
 
   var seq = null;
   var hidden = false;
