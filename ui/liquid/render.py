@@ -122,16 +122,16 @@ def _chart_svg(points, *, ink, muted, chart, grad_id):
         f'<stop offset="0" stop-color="{chart}" stop-opacity="0.35"/>'
         f'<stop offset="1" stop-color="{chart}" stop-opacity="0.02"/></linearGradient></defs>'
         f'<polygon points="{area}" fill="url(#{grad_id})"/>'
-        f'<polyline points="{" ".join(coords)}" fill="none" stroke="{chart}" stroke-width="2.5" '
+        f'<polyline points="{" ".join(coords)}" fill="none" stroke="{chart}" stroke-width="2.75" '
         f'stroke-linecap="round" stroke-linejoin="round"/>'
         + "".join(
             f'<circle cx="{xy.split(",")[0]}" cy="{xy.split(",")[1]}" r="3.5" fill="{chart}"/>'
             for xy in coords) +
-        f'<text font-size="11" fill="{muted}" x="4" y="{top + 4:.0f}">{y_hi}</text>'
-        f'<text font-size="11" fill="{muted}" x="4" y="{floor:.0f}">{y_lo}</text>'
-        f'<text font-size="11" fill="{muted}" x="{left:.0f}" y="{height - 8}">{x0}</text>'
-        f'<text font-size="11" fill="{muted}" x="{last_x:.0f}" y="{height - 8}" text-anchor="end">{x1}</text>'
-        f'<text font-size="12" font-weight="700" fill="{ink}" x="{last_x:.1f}" y="{label_y:.1f}" '
+        f'<text font-family="Segoe UI, Helvetica Neue, sans-serif" font-size="11" fill="{muted}" x="4" y="{top + 4:.0f}">{y_hi}</text>'
+        f'<text font-family="Segoe UI, Helvetica Neue, sans-serif" font-size="11" fill="{muted}" x="4" y="{floor:.0f}">{y_lo}</text>'
+        f'<text font-family="Segoe UI, Helvetica Neue, sans-serif" font-size="11" fill="{muted}" x="{left:.0f}" y="{height - 8}">{x0}</text>'
+        f'<text font-family="Segoe UI, Helvetica Neue, sans-serif" font-size="11" fill="{muted}" x="{last_x:.0f}" y="{height - 8}" text-anchor="end">{x1}</text>'
+        f'<text font-family="Segoe UI, Helvetica Neue, sans-serif" font-size="12" font-weight="700" fill="{ink}" x="{last_x:.1f}" y="{label_y:.1f}" '
         f'text-anchor="end">{label}</text>'
         f'</svg>')
 
@@ -181,8 +181,9 @@ def _kpi(label, item, key=""):
     minor = f'<div class="minor">{_e(item.get("minor"))}</div>' if item.get("minor") else ""
     note = f'<div class="hint">{_e(item["note"])}</div>' if item.get("note") else ""
     marker = f' data-kpi="{_e(key)}"' if key else ""
+    bind = f' data-bind="kpi.{_e(key)}"' if key else ""
     return (f'<article class="card kpi"{marker}><div class="label">{_e(label)}</div>'
-            f'<div class="value {tone}">{_value(item.get("main") or item["text"])}</div>{minor}'
+            f'<div class="value {tone}"{bind}>{_value(item.get("main") or item["text"])}</div>{minor}'
             f'<div class="hint">{_e(item["sub"])}</div>{note}</article>')
 
 
@@ -207,9 +208,10 @@ def _position_cards(rows):
     for row in rows:
         title = f'{_e(row["symbol"])} {_side(row)}'
         cards.append(_mini(title, (
-            ("Lotes", _e(row["lots"])), ("Entrada", _e(row["entry"])), ("Precio actual", _e(row["current"])),
+            ("Lotes", _e(row["lots"])), ("Entrada", _e(row["entry"])),
+            ("Precio actual", f'<span data-live-field="current" data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.mark">{_e(row["current"])}</span>'),
             ("SL", _e(row["sl"])), ("TP", _e(row["tp"])),
-            ("P/L flotante", f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}">{_e(row["floating"])}</span>'),
+            ("P/L flotante", f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.floating">{_e(row["floating"])}</span>'),
             ("Ticket", _e(row["ticket"])), ("Cierre programado", _e(row["close"])),
         )))
     return f'<div class="row-cards">{"".join(cards)}</div>'
@@ -241,8 +243,9 @@ def _positions_table(rows, trades=False):
     built = []
     for row in rows:
         cells = [_td(_e(row["symbol"])), _td(_side(row)), _td(_e(row["lots"])), _td(_e(row["entry"])),
-                 _td(_e(row["current"])), _td(_e(row["sl"])), _td(_e(row["tp"])),
-                 _td(f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}">{_e(row["floating"])}</span>')]
+                 _td(f'<span data-live-field="current" data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.mark">{_e(row["current"])}</span>'),
+                 _td(_e(row["sl"])), _td(_e(row["tp"])),
+                 _td(f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.floating">{_e(row["floating"])}</span>')]
         if not trades:
             cells += [_td(_e(row["ticket"]), True), _td(_e(row["close"]), True)]
         built.append(cells)
@@ -355,7 +358,7 @@ def _brakes_card(view):
               f'<div class="hint">Motivo: {_e(brakes["reason"])}</div></div>')
     return (f'<article class="card"><h2>Frenos de riesgo</h2>'
             f'<p class="hint">Solo lectura. Estos topes no se cambian desde el panel.</p>'
-            f'<p class="hint">BRAKE_STATE: {_e(brakes.get("state_line"))}</p>'
+            f'<p class="hint" data-bind="brakes.state_line">BRAKE_STATE: {_e(brakes.get("state_line"))}</p>'
             f'<div class="split brake-split"><div>{rows}</div>{shield}</div></article>')
 
 
@@ -469,8 +472,8 @@ def _live_chart_card(view, symbol=None, timeframe=None):
         '<article class="card live-chart-card"><h2>Gráfico en vivo</h2>'
         f'<div class="chart-toolbar"><div class="filters">{buttons}</div>'
         f'<div class="filters">{frames}</div>'
-        '<p class="hint chart-status" data-chart-status></p></div>'
-        '<p class="hint chart-position" data-chart-position>Sin posición · 0.00 USC</p>'
+        '<p class="hint chart-status" data-chart-status data-bind="chart.status"></p></div>'
+        '<p class="hint chart-position" data-chart-position data-bind="chart.position">Sin posición · 0.00 USC</p>'
         f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{_e(frame)}" '
         f'role="img" aria-label="Gráfico {_e(frame)}"></div>'
         '<p class="chart-note">Powered by <a href="https://www.tradingview.com" '
@@ -505,9 +508,11 @@ def _positions_body(view):
             for label, value in fields:
                 extra = ""
                 if label == "P/L flotante":
-                    extra = f' data-live-field="floating" data-ticket="{_e(row["ticket"])}" class="{_e(row["floating_tone"])}"'
+                    extra = (f' data-live-field="floating" data-ticket="{_e(row["ticket"])}" '
+                             f'data-bind="pos.{_e(row["ticket"])}.floating" class="{_e(row["floating_tone"])}"')
                 elif label == "Precio actual":
-                    extra = f' data-live-field="current" data-ticket="{_e(row["ticket"])}"'
+                    extra = (f' data-live-field="current" data-ticket="{_e(row["ticket"])}" '
+                             f'data-bind="pos.{_e(row["ticket"])}.mark"')
                 lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>')
             cards.append(f'<article class="card"><h2>{_e(row["symbol"])}</h2><div class="kv">{"".join(lines)}</div></article>')
         body = "".join(cards)
@@ -557,11 +562,31 @@ def _history_page(view):
             f'<article class="card"><h2>Estadísticas clave</h2>{clave}</article>')
 
 
+# Nav icons: Lucide home, list, history, shield, settings. ISC license.
+# https://github.com/lucide-icons/lucide — paths copied, no remote request.
+_ICON_ATTRS = ('viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+               'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"')
+_ICONS = {
+    "Inicio": '<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+    "Posiciones": ('<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/>'
+                   '<line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/>'
+                   '<line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>'),
+    "Historial": ('<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
+                  '<path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>'),
+    "Riesgo": '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+    "Sistema": ('<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>'
+                '<circle cx="12" cy="12" r="3"/>'),
+}
+
+
+def _icon(name):
+    return f'<svg {_ICON_ATTRS}>{_ICONS[name]}</svg>'
+
+
 def _nav(current):
-    marks = {"Inicio": "⌂", "Posiciones": "▤", "Historial": "◷", "Riesgo": "⛨", "Sistema": "⚙"}
     return "".join(
         f'<button type="button" data-nav="{_e(name)}"{" aria-current=\"page\"" if name == current else ""}>'
-        f'<i aria-hidden="true">{marks[name]}</i><span>{_e(name)}</span></button>'
+        f'<i aria-hidden="true">{_icon(name)}</i><span>{_e(name)}</span></button>'
         for name in SECTIONS)
 
 
@@ -618,12 +643,37 @@ def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=
         f'<div class="tools"><span class="{live}">{_e(view["safety_short"])}</span></div></header>'
         f'<header class="desk-head"><div class="brand-row">{_mark("page")}'
         f'<p>{_e(view["clock"])} '
-        f'<span class="fresh">Datos: {_e(view["kpis"]["equity"]["sub"])}</span></p></div>'
+        f'<span class="fresh" data-bind="head.fresh">Datos: {_e(view["kpis"]["equity"]["sub"])}</span>'
+        f'{_badge(view)}</p></div>'
         f'<div class="tools"><span class="{live}">{_e(view["safety_short"])}</span>'
         f'</div></header>{body}'
         f'<p class="hint">Solo lectura. Este panel no cierra operaciones ni cambia frenos.</p>'
-        f'</div></div><nav class="tabs" aria-label="Secciones">{nav}</nav><script>{_script()}</script><script src="{asset_src('lightweight-charts.js')}"></script><script src="{asset_src('chart.js')}"></script></div>'
+        f'</div></div><nav class="tabs" aria-label="Secciones">{nav}</nav><script>{_script()}</script>'
+        f'{_snap(view)}<script src="{asset_src("lightweight-charts.js")}"></script>'
+        f'<script src="{asset_src("chart.js")}"></script>{_live(view)}</div>'
     )
+
+
+def _badge(view):
+    text = view.get("fresh_badge") if isinstance(view, dict) else ""
+    if not text:
+        return ""
+    tone = view.get("fresh_tone") if view.get("fresh_tone") in ("wait", "bad") else ""
+    klass = f"badge {tone}".strip()
+    return f'<span class="{klass}" data-bind="head.badge">{_e(text)}</span>'
+
+
+def _snap(view):
+    raw = view.get("panel_json") if isinstance(view, dict) else None
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return ""
+    return f'<script type="application/json" id="aif-snap">{raw}</script><script>window.__aifUnified=1;</script>'
+
+
+def _live(view):
+    if not isinstance(view, dict) or not view.get("panel_on"):
+        return ""
+    return f'<script src="{asset_src("live.js")}"></script>'
 
 
 def document(view, *, section="Inicio", theme=None):

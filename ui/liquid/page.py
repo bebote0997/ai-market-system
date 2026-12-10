@@ -38,25 +38,35 @@ def _system(now):
 
 
 def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None):
-    """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo."""
+    """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo.
+
+    ``AI_FLOOR_PANEL_STATE=1`` reads one snapshot and does not call the broker.
+    Unset keeps the cycle photo, the cached marks, and the chart feed.
+    """
     import os
     from execution.chart_cache import FLAG as CHART_FLAG
+    from execution.panel_state import FLAG as PANEL_FLAG
+    from execution.panel_state import enabled as panel_enabled
     from ui.exness_present import _flags
-    from ui.liquid.model import apply_chart_feed, build_dashboard
+    from ui.liquid.model import apply_chart_feed, apply_panel_state, build_dashboard
     from ui.liquid.snapshot import latest
     env = os.environ if env is None else env
     now = now or datetime.now(timezone.utc)
     health, errors = _system(now)
+    flags = _flags(env)
+    if panel_enabled(env):
+        view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
+                               health=health, errors=errors, curve=curve, snapshot=latest(env), marks=None)
+        return apply_panel_state(view, flags.get(PANEL_FLAG), now)
     marks = None
     if live_reader is not None:
         try:
             marks = live_reader(env, now)
         except Exception:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
             marks = None
-    flags = _flags(env)
     view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
                            health=health, errors=errors, curve=curve, snapshot=latest(env), marks=marks)
-    return apply_chart_feed(view, flags.get(CHART_FLAG))
+    return apply_chart_feed(view, flags.get(CHART_FLAG), now=now)
 
 
 _CHROME = """<style>
@@ -117,8 +127,11 @@ def render(st, section):
     tab = _choice(st, "tab", section if section in PAGES else "Inicio", PAGES)
     symbol = _choice(st, "chart", symbols[0] if symbols else "", symbols)
     timeframe = _choice(st, "tf", "M5", TIMEFRAMES)
+    from execution.panel_state import enabled as panel_enabled
     body = fragment(load(live_reader=panel_marks), section=tab, chart_symbol=symbol, chart_tf=timeframe)
     _draw(st, body)
+    if panel_enabled():
+        return
 
     def _tick():
         _draw(st, live_island(load(live_reader=panel_marks)))

@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 from typing import Optional, Protocol
 
-from execution.daily_loss_limit import day_key
+from execution.daily_loss_limit import day_key, trading_pnl
 
 
 LOG = logging.getLogger("ai_floor.exness")
@@ -32,6 +32,8 @@ LAST_EQUITY_FLAG = "exness_last_equity"
 LAST_CURRENCY_FLAG = "exness_last_currency"
 LAST_READ_FLAG = "exness_last_read_at"
 START_FLAG = "exness_brake_start"
+DAY_TRANSFERS_FLAG = "exness_brake_day_transfers"
+START_TRANSFERS_FLAG = "exness_brake_transfers"
 STATE_FLAG = "exness_brake_state"
 LINK_FLAG = "exness_link"
 LINK_AT_FLAG = "exness_link_at"
@@ -184,22 +186,64 @@ class ExnessBrakes:
         if self._store.get_flag(DAY_FLAG) != key or _money(self._store.get_flag(DAY_EQUITY_FLAG)) is None:
             self._store.set_flag(DAY_FLAG, key)
             self._store.set_flag(DAY_EQUITY_FLAG, format(equity, "f"))
+            self._store.set_flag(DAY_TRANSFERS_FLAG, "0")
             day_open = equity
+            day_transfers = Decimal(0)
         else:
             day_open = _money(self._store.get_flag(DAY_EQUITY_FLAG))
+            day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG)
         start = _money(self._store.get_flag(START_FLAG))
         if start is None:
             start = self._configured_start if self._configured_start is not None else equity
             self._store.set_flag(START_FLAG, format(start, "f"))
+        cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG)
         if day_open is None or start is None or day_open <= 0 or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
-        if day_open - equity >= daily_limit:
+        if day_transfers is None or cycle_transfers is None:
+            return BrakeStatus(False, False, "equity_unavailable")
+        # Deposits and withdrawals are not P/L. Amounts and percentages stay as configured.
+        day_pnl = trading_pnl(equity, day_open, day_transfers)
+        cycle_pnl = trading_pnl(equity, start, cycle_transfers)
+        if day_pnl is None or cycle_pnl is None:
+            return BrakeStatus(False, False, "equity_unavailable")
+        if day_pnl <= -daily_limit:
             self._halt("daily_loss")
             return BrakeStatus(False, True, "daily_loss")
-        if start - equity >= drawdown_limit:
+        if cycle_pnl <= -drawdown_limit:
             self._halt("drawdown")
             return BrakeStatus(False, True, "drawdown")
         return BrakeStatus(True, False, None)
+
+    def _net_transfers(self, key):
+        raw = self._store.get_flag(key)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return Decimal(0)
+        return _money(raw)
+
+    def record_transfer(self, amount, now):
+        """Remember a deposit (+) or withdrawal (−) so the brakes and the P/L ignore it.
+
+        The sign matches ``daily_loss_limit.record_transfer``. The day bucket moves only
+        after that day's base exists; the cycle bucket moves only after the start exists.
+        A cash movement before the base is set is already inside the next base.
+        """
+        amount = _money(amount)
+        if amount is None or amount == 0:
+            raise ValueError("amount must be a non-zero number")
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be a timezone-aware datetime")
+        key = day_key(now.astimezone(timezone.utc))
+        if self._store.get_flag(DAY_FLAG) == key and _money(self._store.get_flag(DAY_EQUITY_FLAG)) is not None:
+            current = self._net_transfers(DAY_TRANSFERS_FLAG)
+            if current is None:
+                raise ValueError("transfers unreadable")
+            self._store.set_flag(DAY_TRANSFERS_FLAG, format(current + amount, "f"))
+        if _money(self._store.get_flag(START_FLAG)) is not None:
+            current = self._net_transfers(START_TRANSFERS_FLAG)
+            if current is None:
+                raise ValueError("transfers unreadable")
+            self._store.set_flag(START_TRANSFERS_FLAG, format(current + amount, "f"))
+        LOG.info("component=exness event=TRANSFER_RECORDED amount=%s", format(amount, "f"))
 
 
 def _stored(store, key):

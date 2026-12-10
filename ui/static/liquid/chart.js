@@ -181,7 +181,7 @@
       layout: {
         background: { type: "solid", color: "transparent" },
         textColor: colors.ink,
-        fontFamily: "Segoe UI,system-ui,sans-serif"
+        fontFamily: "Segoe UI Variable, Segoe UI, Helvetica Neue, system-ui, sans-serif"
       },
       grid: { vertLines: { color: colors.stroke }, horzLines: { color: colors.stroke } },
       rightPriceScale: { borderColor: colors.stroke },
@@ -387,15 +387,55 @@
         return res.json();
       }).then(function (data) {
         if (mine !== requestId || pair !== symbol || asked !== timeframe) return;
-        paint(data);
+        paint(quoteFromSnapshot(data));
       }).catch(function () {
         if (mine !== requestId) return;
         setStatus(chartStatus({ candles: lastBars, stale: true, last_update: null }, new Date()));
       });
     }
 
+    function quoteFromSnapshot(data) {
+      if (!window.__aifUnified || !window.__aifSnap || !data) return data;
+      var snap = window.__aifSnap;
+      var quote = snap.quotes && snap.quotes[symbol];
+      var held = null;
+      var list = snap.positions || [];
+      var i;
+      for (i = 0; i < list.length; i += 1) {
+        if (list[i] && String(list[i].symbol || "").toUpperCase() === symbol) {
+          held = list[i];
+          break;
+        }
+      }
+      var next = {};
+      var key;
+      for (key in data) {
+        if (Object.prototype.hasOwnProperty.call(data, key)) next[key] = data[key];
+      }
+      if (quote && quote.bid) {
+        next.bid = quote.bid;
+        next.ask = quote.ask;
+        next.last_update = snap.at;
+        next.stale = !!(snap.state && snap.state.stale);
+      }
+      if (held) {
+        next.position = {
+          entry: held.entry,
+          stop: held.sl,
+          target: held.tp,
+          side: held.side,
+          floating: held.floating
+        };
+      }
+      return next;
+    }
+
     tick();
-    window.__aifChartTimer = setInterval(tick, POLL_MS);
+    if (window.__aifUnified) {
+      window.__aifChartHook = function () { tick(); };
+    } else {
+      window.__aifChartTimer = setInterval(tick, POLL_MS);
+    }
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(function () { reveal(); }).observe(el);
     }

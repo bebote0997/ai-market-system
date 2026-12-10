@@ -148,9 +148,11 @@ class FloatingTests(unittest.TestCase):
             "orders": [],
         })
         self.assertIn("1.00", view["positions"]["floating"])
-        raw = json.dumps({"symbols": {"EURUSD": {"position": {
-            "entry": "1.08000", "stop": None, "target": None, "side": "LONG", "floating": "2.40"}}}})
-        apply_chart_feed(view, raw)
+        raw = json.dumps({"symbols": {"EURUSD": {
+            "stale": False, "last_update": NOW.isoformat(), "bid": "1.08100", "ask": "1.08120",
+            "position": {"ticket": "55", "entry": "1.08000", "side": "LONG", "floating": "2.40",
+                         "mark": "1.08100"}}}})
+        apply_chart_feed(view, raw, now=NOW)
         self.assertIn("2.40", view["positions"]["rows"][0]["floating"])
         self.assertIn("2.40", view["positions"]["floating"])
         page = (ROOT / "ui/liquid/page.py").read_text(encoding="utf-8")

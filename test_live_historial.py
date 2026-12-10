@@ -111,7 +111,8 @@ class LiveEightRowsTests(unittest.TestCase):
         self.assertIn("data:image/svg+xml;base64,", html)
         self.assertIn('class="equity on-light"', html)
         self.assertIn('class="equity on-dark"', html)
-        self.assertIsNone(__import__("re").search(r"<svg\b", html))
+        curve = html.split("<h2>Rendimiento</h2>", 1)[1].split("<h2>", 1)[0]
+        self.assertIsNone(__import__("re").search(r"<svg\b", curve))
         self.assertNotIn('height=""', html)
 
     def test_a_flagged_ticket_is_not_added_twice(self):

@@ -1,0 +1,463 @@
+"""Shared panel snapshot, ticket marks, transfer-neutral brakes, sizing flag, nav icons."""
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from zoneinfo import ZoneInfo
+
+from execution.daily_loss_limit import trading_pnl
+from execution.exness_brakes import (
+    DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, START_FLAG, START_TRANSFERS_FLAG, MemoryFlags,
+    SqliteFlags, USC_DAILY, USC_DRAWDOWN, ExnessBrakes)
+from execution.exness_sizing import InstrumentSpec, capped_lots, floating_pnl, size_lots, spec_from_conditions
+from execution.panel_state import (
+    FLAG, build_panel_state, enabled, publish_panel_state)
+from ui.auth import issue_remember_token
+from ui.liquid.chart_feed import panel_answer
+from ui.liquid.model import apply_chart_feed, apply_panel_state, build_dashboard
+from ui.liquid.page import load
+from ui.liquid.render import fragment
+
+
+ROOT = Path(__file__).resolve().parent
+NOW = datetime(2026, 12, 10, 14, 44, 35, tzinfo=timezone.utc)
+NY = ZoneInfo("America/New_York")
+PASSWORD = "panel-password-1"
+JPY = {"volume_min": "0.01", "volume_max": "200", "volume_step": "0.01", "point_digits": 3,
+       "contract_size": "1000", "quote_currency": "JPY", "base_currency": "USD"}
+EUR = {"volume_min": "0.01", "volume_max": "200", "volume_step": "0.01", "point_digits": 5,
+       "contract_size": "1000", "quote_currency": "USD", "base_currency": "EUR"}
+BASE = Decimal("30948.81")
+ENTRY = Decimal("161.175")
+LOTS = Decimal("1.08")
+BID = Decimal("161.583")
+ASK = Decimal("161.597")
+
+
+def _spec(price=BID):
+    spec, reason = spec_from_conditions(JPY, "USC", price)
+    if reason:
+        raise AssertionError(reason)
+    return spec
+
+
+def _position(**extra):
+    spec = extra.pop("spec", _spec())
+    row = {
+        "ticket": "723463", "symbol": "USDJPY", "side": "LONG", "lots": LOTS, "entry": ENTRY,
+        "sl": None, "tp": None, "profit_book": Decimal("130.50"),
+        "contract_size": spec.contract_size, "profit_rate": spec.profit_rate,
+        "bid": BID, "ask": ASK, "tick_at": NOW - timedelta(seconds=1),
+    }
+    row.update(extra)
+    return row
+
+
+def _snap(**kw):
+    base = dict(
+        at=NOW, seq=18342, balance=Decimal("30975.54"), equity_book=Decimal("31106.04"),
+        currency="USC", day_base=BASE, brake_start=BASE, day_transfers=Decimal(0),
+        cycle_transfers=Decimal(0), daily_limit=Decimal("600"), drawdown_limit=Decimal("3000"),
+        positions=[_position()], book_at=NOW - timedelta(seconds=15), cycle_at=NOW - timedelta(minutes=14),
+        connected=True, market_closed=False, halt=False, halt_reason="none")
+    base.update(kw)
+    return build_panel_state(**base)
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_snapshot_one_timestamp(self):
+        first = _snap()
+        second = _snap()
+        self.assertEqual(first, second)
+        self.assertEqual(first["at"], NOW.isoformat())
+        self.assertEqual(first["v"], 1)
+        self.assertTrue(first["positions"])
+        self.assertNotIn("account_id", json.dumps(first))
+        self.assertNotIn("http://", json.dumps(first))
+        self.assertNotIn("https://", json.dumps(first))
+
+    def test_snapshot_price_and_pnl_same_mark(self):
+        spec = _spec()
+        snap = _snap()
+        row = snap["positions"][0]
+        expected = floating_pnl("LONG", ENTRY, BID, LOTS, spec)
+        self.assertEqual(row["mark_side"], "bid")
+        self.assertEqual(row["mark"], format(BID, "f"))
+        self.assertEqual(Decimal(row["floating"]), expected)
+        self.assertEqual(expected.quantize(Decimal("0.01")), Decimal("272.70"))
+        other = _spec(Decimal("161.585"))
+        again = floating_pnl("LONG", ENTRY, Decimal("161.585"), LOTS, other)
+        self.assertEqual(again.quantize(Decimal("0.01")), Decimal("274.04"))
+
+    def test_snapshot_matches_by_ticket(self):
+        spec = _spec()
+        first = _position(ticket="723463", entry=ENTRY, lots=LOTS)
+        second = _position(ticket="723464", entry=Decimal("161.000"), lots=Decimal("0.50"),
+                           profit_book=Decimal("10"))
+        snap = _snap(positions=[first, second])
+        rows = {row["ticket"]: row for row in snap["positions"]}
+        self.assertEqual(set(rows), {"723463", "723464"})
+        a = floating_pnl("LONG", ENTRY, BID, LOTS, spec)
+        b = floating_pnl("LONG", Decimal("161.000"), BID, Decimal("0.50"), spec)
+        self.assertEqual(Decimal(rows["723463"]["floating"]), a)
+        self.assertEqual(Decimal(rows["723464"]["floating"]), b)
+        self.assertNotEqual(a, b)
+        self.assertEqual(Decimal(snap["floating_total"]), a + b)
+
+    def test_snapshot_short_uses_ask(self):
+        spec = _spec()
+        snap = _snap(positions=[_position(side="SHORT", ticket="800")])
+        row = snap["positions"][0]
+        self.assertEqual(row["mark_side"], "ask")
+        self.assertEqual(row["mark"], format(ASK, "f"))
+        self.assertEqual(Decimal(row["floating"]), floating_pnl("SHORT", ENTRY, ASK, LOTS, spec))
+
+    def test_snapshot_equity_live_formula(self):
+        spec = _spec()
+        book = Decimal("31106.04")
+        profit_book = Decimal("130.50")
+        live = floating_pnl("LONG", ENTRY, BID, LOTS, spec)
+        snap = _snap(equity_book=book, positions=[_position(profit_book=profit_book)])
+        self.assertEqual(snap["account"]["equity_basis"], "book+delta")
+        self.assertEqual(Decimal(snap["account"]["equity_live"]), book + (live - profit_book))
+
+    def test_snapshot_equity_check_delta(self):
+        balance = Decimal("30975.54")
+        profit_book = Decimal("130.50")
+        equity = balance + profit_book
+        snap = _snap(balance=balance, equity_book=equity, positions=[_position(profit_book=profit_book)])
+        self.assertEqual(Decimal(snap["account"]["equity_check_delta"]), Decimal("0"))
+        drifted = _snap(balance=balance, equity_book=equity + Decimal("1.25"),
+                        positions=[_position(profit_book=profit_book)])
+        self.assertEqual(Decimal(drifted["account"]["equity_check_delta"]), Decimal("1.25"))
+
+    def test_snapshot_stale_rules(self):
+        old_tick = _snap(positions=[_position(tick_at=NOW - timedelta(seconds=6))])
+        self.assertEqual(old_tick["state"]["stale_reason"], "quotes")
+        down = _snap(connected=False)
+        self.assertEqual(down["state"]["stale_reason"], "quotes")
+        book = _snap(book_at=NOW - timedelta(seconds=61), positions=[])
+        self.assertEqual(book["state"]["stale_reason"], "book")
+        closed = _snap(market_closed=True)
+        self.assertEqual(closed["state"]["stale_reason"], "closed")
+        self.assertTrue(closed["state"]["market_closed"])
+
+    def test_snapshot_published_overnight_without_cycle(self):
+        at = datetime(2026, 12, 10, 22, 0, tzinfo=NY)
+        store = MemoryFlags()
+        session = _session(store, at)
+        self.assertTrue(publish_panel_state(session, at))
+        raw = store.get_flag(FLAG)
+        self.assertTrue(raw and raw.startswith("{"))
+        body = json.loads(raw)
+        self.assertEqual(body["seq"], 1)
+        self.assertNotIn("run_cycle", Path("execution/panel_state.py").read_text(encoding="utf-8"))
+        source = Path("execution/exness_session.py").read_text(encoding="utf-8")
+        self.assertIn("self._publish_panel_state(at)", source)
+
+    def test_snapshot_request_budget(self):
+        class Client:
+            def __init__(self):
+                self.gets = 0
+
+            def get_json(self, path):
+                self.gets += 1
+                raise AssertionError(path)
+
+        client = Client()
+        store = MemoryFlags()
+        at = NOW
+        session = _session(store, at)
+        session.broker._transport = type("T", (), {"_client": client})()
+        for step in range(120):
+            publish_panel_state(session, at + timedelta(seconds=5 * step))
+        self.assertEqual(client.gets, 0)
+        self.assertGreaterEqual(session._panel_seq, 120)
+
+    def test_flag_off_does_not_publish(self):
+        store = MemoryFlags()
+        session = _session(store, NOW)
+        session._env = {}
+        self.assertFalse(enabled(session._env))
+        self.assertFalse(publish_panel_state(session, NOW))
+        self.assertIsNone(store.get_flag(FLAG))
+
+
+class FeedAndPageTests(unittest.TestCase):
+    def test_apply_chart_feed_rejects_stale_and_keeps_price_with_pnl(self):
+        view = _rows()
+        view["positions"]["rows"][0]["current"] = "161.37"
+        view["positions"]["rows"][0]["floating"] = "+130.51 USC"
+        stale = json.dumps({"symbols": {"USDJPY": {
+            "stale": True, "last_update": NOW.isoformat(), "bid": BID_TEXT, "ask": "161.597",
+            "position": {"ticket": "723463", "side": "LONG", "floating": "272.70", "mark": "161.583"}}}})
+        apply_chart_feed(view, stale, now=NOW)
+        self.assertEqual(view["positions"]["rows"][0]["current"], "161.37")
+        self.assertIn("130.51", view["positions"]["rows"][0]["floating"])
+        fresh = json.dumps({"symbols": {"USDJPY": {
+            "stale": False, "last_update": NOW.isoformat(), "bid": "161.583", "ask": "161.597",
+            "position": {"ticket": "723463", "side": "LONG", "floating": "272.70", "mark": "161.583"}}}})
+        apply_chart_feed(view, fresh, now=NOW)
+        self.assertEqual(view["positions"]["rows"][0]["current"], "161.583")
+        self.assertIn("272.70", view["positions"]["rows"][0]["floating"])
+
+    def test_apply_chart_feed_matches_ticket_not_symbol(self):
+        view = _rows()
+        view["positions"]["rows"].append(dict(view["positions"]["rows"][0], ticket="723464", current="161.000"))
+        raw = json.dumps({"symbols": {"USDJPY": {
+            "stale": False, "last_update": NOW.isoformat(),
+            "positions": [
+                {"ticket": "723463", "side": "LONG", "floating": "272.70", "mark": "161.583"},
+                {"ticket": "723464", "side": "LONG", "floating": "40.00", "mark": "161.200"},
+            ]}}})
+        apply_chart_feed(view, raw, now=NOW)
+        by_ticket = {row["ticket"]: row for row in view["positions"]["rows"]}
+        self.assertEqual(by_ticket["723463"]["current"], "161.583")
+        self.assertIn("272.70", by_ticket["723463"]["floating"])
+        self.assertEqual(by_ticket["723464"]["current"], "161.2")
+        self.assertIn("40.00", by_ticket["723464"]["floating"])
+
+    def test_endpoint_auth_405_304_nostore(self):
+        snap = _snap()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.db"
+            SqliteFlags(path).set_flag(FLAG, json.dumps(snap))
+            env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true",
+                   "AI_FLOOR_EXNESS_STATE_DB_PATH": str(path)}
+            status, _body, _headers = panel_answer("POST", "/panel/snapshot.json", [], env, now=NOW)
+            self.assertEqual(status, 405)
+            status, body, _headers = panel_answer("GET", "/panel/snapshot.json", [], env, now=NOW)
+            self.assertEqual(status, 401)
+            headers = [("cookie", f"aif_remember={issue_remember_token(PASSWORD, NOW.timestamp())}")]
+            status, body, extra = panel_answer(
+                "GET", "/panel/snapshot.json", headers, env, now=NOW.timestamp())
+            self.assertEqual(status, 200)
+            text = body.decode("ascii")
+            for banned in ("account_id", "99887766", "exnsk", "https://", "http://", "password", PASSWORD):
+                self.assertNotIn(banned, text, banned)
+            self.assertIn('"seq":18342', text)
+            status, empty, extra = panel_answer(
+                "GET", "/panel/snapshot.json", headers + [("if-none-match", '"18342"')], env,
+                now=NOW.timestamp())
+            self.assertEqual(status, 304)
+            self.assertEqual(empty, b"")
+            self.assertIn((b"etag", b'"18342"'), extra)
+            source = Path("ui/liquid/chart_feed.py").read_text(encoding="utf-8")
+            panel = source.split('path.split("?", 1)[0] == "/panel/snapshot.json"', 1)[1].split("if not path.startswith", 1)[0]
+            self.assertIn(b'no-store'.decode(), panel)
+            self.assertNotIn("remember_chart_view", inspect_source(panel_answer))
+            self.assertNotIn("set_flag", inspect_source(panel_answer))
+
+    def test_first_render_embeds_same_seq(self):
+        snap = _snap()
+        view = _rows()
+        apply_panel_state(view, json.dumps(snap), NOW)
+        html = fragment(view)
+        self.assertIn('id="aif-snap"', html)
+        embedded = json.loads(html.split('id="aif-snap">', 1)[1].split("</script>", 1)[0])
+        self.assertEqual(embedded["seq"], snap["seq"])
+        self.assertEqual(embedded["positions"][0]["mark"], snap["positions"][0]["mark"])
+        self.assertEqual(embedded["positions"][0]["floating"], snap["positions"][0]["floating"])
+
+    def test_page_never_builds_exness_client(self):
+        page = (ROOT / "ui/liquid/page.py").read_text(encoding="utf-8")
+        self.assertNotIn("ExnessClient", page)
+        self.assertNotIn("ExnessClient", (ROOT / "execution/panel_state.py").read_text(encoding="utf-8"))
+        calls = {"n": 0}
+
+        def reader(env, now):
+            calls["n"] += 1
+            raise AssertionError("the panel must not call Exness")
+
+        env = {"AI_FLOOR_BROKER": "exness", "AI_FLOOR_PANEL_STATE": "1",
+               "AI_FLOOR_EXNESS_STATE_DB_PATH": "/nonexistent/exness.db"}
+        load(env=env, now=NOW, live_reader=reader)
+        self.assertEqual(calls["n"], 0)
+        off = {"AI_FLOOR_BROKER": "exness", "AI_FLOOR_EXNESS_STATE_DB_PATH": "/nonexistent/exness.db"}
+
+        def counted(env, now):
+            calls["n"] += 1
+            return None
+
+        load(env=off, now=NOW, live_reader=counted)
+        self.assertEqual(calls["n"], 1)
+
+    def test_every_number_is_bound(self):
+        view = _rows()
+        html = fragment(apply_panel_state(view, json.dumps(_snap()), NOW))
+        for key in ("kpi.equity", "kpi.balance", "kpi.today", "head.fresh", "brakes.state_line",
+                    "pos.723463.mark", "pos.723463.floating"):
+            self.assertIn(f'data-bind="{key}"', html, key)
+
+    def test_single_interval_for_numbers(self):
+        live = (ROOT / "ui/static/liquid/live.js").read_text(encoding="utf-8")
+        panel = (ROOT / "ui/static/liquid/panel.js").read_text(encoding="utf-8")
+        chart = (ROOT / "ui/static/liquid/chart.js").read_text(encoding="utf-8")
+        self.assertEqual(live.count("setInterval"), 1)
+        self.assertEqual(panel.count("setInterval"), 0)
+        self.assertIn("if (window.__aifUnified)", chart)
+        self.assertIn("setInterval(tick, POLL_MS)", chart)
+        self.assertLess(chart.index("if (window.__aifUnified)"), chart.index("setInterval(tick, POLL_MS)"))
+
+    def test_live_js_stale_badges_15s_60s(self):
+        node = __import__("shutil").which("node") or "/exec-daemon/node"
+        import subprocess
+        script = r"""
+const { aifAgeLabel } = require("./ui/static/liquid/live.js");
+function snap(seconds, extra) {
+  const at = "2026-12-10T14:44:35Z";
+  const server = new Date(Date.parse(at) + seconds * 1000).toISOString();
+  return Object.assign({ at: at, server_now: server, state: {} }, extra || {});
+}
+const young = aifAgeLabel(snap(3));
+const amber = aifAgeLabel(snap(20));
+const red = aifAgeLabel(snap(90));
+if (young.tone !== "" || young.age !== 3) process.exit(2);
+if (amber.tone !== "wait" || amber.badge.indexOf("retrasado") < 0) process.exit(3);
+if (red.tone !== "bad" || red.badge.indexOf("DATOS VIEJOS") < 0) process.exit(4);
+const closed = aifAgeLabel(snap(3, { state: { market_closed: true } }));
+if (closed.badge !== "Mercado cerrado") process.exit(5);
+"""
+        result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_live_js_uses_server_now_for_age(self):
+        source = (ROOT / "ui/static/liquid/live.js").read_text(encoding="utf-8")
+        age = source.split("function aifAgeLabel", 1)[1].split("\n(function", 1)[0]
+        self.assertIn("server_now", age)
+        self.assertNotIn("Date.now", age)
+        self.assertIn("status === 304", source)
+        self.assertIn('visibilityState === "hidden"', source)
+
+    def test_chart_js_reads_snapshot_not_chart_json_for_bid_and_position(self):
+        source = (ROOT / "ui/static/liquid/chart.js").read_text(encoding="utf-8")
+        self.assertIn("window.__aifSnap", source)
+        self.assertIn("quoteFromSnapshot", source)
+        self.assertIn("next.bid = quote.bid", source)
+        self.assertIn("floating: held.floating", source)
+
+
+class BrakeAndSizingTests(unittest.TestCase):
+    def test_withdrawal_250_and_deposit_5000_do_not_move_brakes_or_pnl(self):
+        self.assertEqual((USC_DAILY, USC_DRAWDOWN), (Decimal("200"), Decimal("1000")))
+        for _name in ("account-1", "account-2"):
+            brakes = ExnessBrakes.from_env(MemoryFlags(), {})
+            self.assertEqual(brakes._limits("USC"), (Decimal("200"), Decimal("1000")))
+            self.assertTrue(brakes.evaluate(BASE, "USC", NOW).entry_allowed)
+            bare = ExnessBrakes.from_env(MemoryFlags(), {})
+            bare.evaluate(BASE, "USC", NOW)
+            self.assertEqual(bare.evaluate(BASE - Decimal("250"), "USC", NOW).reason, "daily_loss")
+            brakes.record_transfer(Decimal("-250"), NOW)
+            after_withdrawal = brakes.evaluate(BASE - Decimal("250"), "USC", NOW)
+            self.assertTrue(after_withdrawal.entry_allowed)
+            self.assertFalse(after_withdrawal.flatten)
+            self.assertIsNone(after_withdrawal.reason)
+            self.assertEqual(trading_pnl(BASE - Decimal("250"), BASE, Decimal("-250")), Decimal("0"))
+            brakes.record_transfer(Decimal("5000"), NOW)
+            equity = BASE - Decimal("250") + Decimal("5000")
+            after_deposit = brakes.evaluate(equity, "USC", NOW)
+            self.assertTrue(after_deposit.entry_allowed)
+            self.assertFalse(after_deposit.flatten)
+            self.assertEqual(trading_pnl(equity, BASE, Decimal("4750")), Decimal("0"))
+            flags = {
+                DAY_EQUITY_FLAG: format(BASE, "f"),
+                START_FLAG: format(BASE, "f"),
+                DAY_TRANSFERS_FLAG: "4750",
+                START_TRANSFERS_FLAG: "4750",
+            }
+            view = build_dashboard(
+                env={"AI_FLOOR_BROKER": "exness", "AI_FLOOR_EXNESS_STATE_DB_PATH": "/nonexistent/exness.db"},
+                now=NOW, flags=flags,
+                snapshot={"as_of": NOW.isoformat(), "account_state": {
+                    "balance": format(equity, "f"), "equity": format(equity, "f"), "currency": "USC"}})
+            self.assertIn("0.00", view["kpis"]["today"]["text"])
+            self.assertIn("0.00", view["kpis"]["total"]["text"])
+            self.assertNotIn("5,000.00", view["kpis"]["today"]["text"])
+            self.assertNotIn("4,810", view["kpis"]["today"]["text"])
+            self.assertNotIn("250.00", view["kpis"]["today"]["text"])
+
+    def test_unified_sizing_flag_off_is_byte_identical(self):
+        spec, reason = spec_from_conditions(EUR, "USC")
+        self.assertIsNone(reason)
+        before, why = capped_lots(
+            Decimal("10000"), Decimal("10000"), Decimal("1.10000"), Decimal("1.09700"), spec,
+            usd_cap=Decimal("100"), unified=False)
+        self.assertEqual((before, why), (Decimal("0.33"), None))
+        self.assertEqual(format(before, "f"), "0.33")
+        sized, sized_why = size_lots(Decimal("10000"), Decimal("0.01"), Decimal("1.10000"), Decimal("1.09700"), spec,
+                                     unified=False)
+        self.assertEqual((sized, sized_why), (Decimal("0.33"), None))
+        tight = InstrumentSpec(spec.volume_min, spec.volume_step, spec.point_digits, spec.contract_size,
+                               spec.profit_rate, Decimal("0.10"))
+        unchanged, _why = capped_lots(
+            Decimal("10000"), Decimal("10000"), Decimal("1.10000"), Decimal("1.09700"), tight,
+            usd_cap=Decimal("100"), unified=False)
+        unified, _why = capped_lots(
+            Decimal("10000"), Decimal("10000"), Decimal("1.10000"), Decimal("1.09700"), tight,
+            usd_cap=Decimal("100"), unified=True)
+        self.assertEqual(unchanged, Decimal("0.33"))
+        self.assertEqual(unified, Decimal("0.10"))
+        self.assertEqual(format(unchanged, "f"), "0.33")
+        self.assertNotEqual(format(unchanged, "f"), format(unified, "f"))
+
+
+class NavIconTests(unittest.TestCase):
+    def test_nav_renders_five_inline_svg_icons_and_no_emoji(self):
+        html = fragment(_rows())
+        side = html.split('<nav aria-label="Secciones">', 1)[1].split("</nav>", 1)[0]
+        tabs = html.split('<nav class="tabs"', 1)[1].split("</nav>", 1)[0]
+        self.assertEqual(side.count("<svg"), 5)
+        self.assertEqual(tabs.count("<svg"), 5)
+        self.assertEqual(side.count('stroke="currentColor"'), 5)
+        self.assertEqual(side.count('stroke-width="2"'), 5)
+        self.assertNotIn("⚙", side + tabs)
+        self.assertNotIn("⌂", side + tabs)
+        self.assertNotIn("▤", side + tabs)
+        emoji = __import__("re").compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+        self.assertIsNone(emoji.search(side + tabs))
+        self.assertIn("Lucide", (ROOT / "ui/liquid/render.py").read_text(encoding="utf-8"))
+
+
+def inspect_source(fn):
+    import inspect
+    return inspect.getsource(fn)
+
+
+def _session(store, at):
+    quotes = type("Q", (), {"connected": True, "quote": lambda self, symbol: None})()
+    book = type("B", (), {"positions": (), "balance": None, "quotes": quotes, "specs": {}})()
+    brakes = ExnessBrakes(store)
+    broker = type("Broker", (), {"_brakes": brakes, "_transport": None})()
+    session = type("S", (), {})()
+    session._env = {"AI_FLOOR_PANEL_STATE": "1"}
+    session._panel_seq = 0
+    session._chart_book = book
+    session._desk_refresh_at = at
+    session._cycle_at = None
+    session.broker = broker
+    return session
+
+
+def _rows():
+    return build_dashboard(
+        env={"AI_FLOOR_BROKER": "exness", "AI_FLOOR_EXNESS_STATE_DB_PATH": "/nonexistent/exness.db"},
+        now=NOW,
+        flags={DAY_EQUITY_FLAG: "30948.81", START_FLAG: "30948.81"},
+        snapshot={
+            "as_of": NOW.isoformat(),
+            "account_state": {"balance": "31106.04", "equity": "31106.04", "currency": "USC"},
+            "positions": [{
+                "position_id": "723463", "instrument": "USDJPY", "side": "LONG", "volume": "1.08",
+                "open_price": "161.175", "current_price": "161.37", "profit": "130.51",
+            }],
+            "orders": [],
+        })
+
+
+BID_TEXT = "161.583"
+
+
+if __name__ == "__main__":
+    unittest.main()

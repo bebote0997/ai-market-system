@@ -573,7 +573,8 @@ class HistorySquareTests(unittest.TestCase):
         self.assertIn('data-range="30"', html)
         self.assertNotIn("No hay una serie de equity guardada", html)
         self.assertIn("data:image/svg+xml;base64,", html)
-        self.assertIsNone(__import__("re").search(r"<svg\b", html))
+        curve = html.split("<h2>Rendimiento</h2>", 1)[1].split("<h2>", 1)[0]
+        self.assertIsNone(__import__("re").search(r"<svg\b", curve))
 
     def test_a_short_stored_curve_uses_the_closed_history(self):
         flags = {
