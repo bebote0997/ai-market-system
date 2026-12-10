@@ -3,7 +3,7 @@ import subprocess
 import sys
 import time
 
-from execution.account_env import account2_enabled, child_environ
+from execution.account_env import MODE, account2_enabled, child_environ, flatten_disabled
 from execution.manual_close import publish_operator_mode, stop_requested
 
 
@@ -18,12 +18,18 @@ class Account2Slot:
 
     def start(self):
         self._publish_mode()
-        if self.gave_up or not account2_enabled(self.env) or stop_requested(self.env):
+        if self.gave_up or not account2_enabled(self.env):
+            return None
+        # Flatten still armed: the marker means stay down. Flatten off: keep exits alive.
+        exits_only = stop_requested(self.env) and flatten_disabled(self.env)
+        if stop_requested(self.env) and not exits_only:
             return None
         child_env = child_environ(self.env)
         if child_env is None:
             self.gave_up = True
             return None
+        if exits_only:
+            child_env[MODE] = "exits"
         self.child = self._popen([sys.executable, "-m", "runtime.cuenta2_runner"], env=child_env)
         return self.child
 
@@ -41,7 +47,7 @@ class Account2Slot:
             return
         if code is None:
             return
-        if stop_requested(self.env):
+        if stop_requested(self.env) and not flatten_disabled(self.env):
             self.child = None
             return
         now = self._clock()

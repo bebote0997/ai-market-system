@@ -899,7 +899,6 @@ class RealBrokerReviewTests(unittest.TestCase):
         from execution.exness_transport import Position
         from execution.manual_close import stop_request_path, write_stop_request
         from runtime.cuenta2_runner import main
-        from runtime.cuenta2_supervisor import Account2Slot
         when = WHEN
         london_exit = datetime(2026, 12, 16, 16, 1, tzinfo=timezone.utc)
 
@@ -967,12 +966,50 @@ class RealBrokerReviewTests(unittest.TestCase):
             con.close()
             self.assertEqual(json.loads(raw)["exit_reason"], "london_1100")
             self.assertTrue(stop_request_path(parent).is_file())
-            starts = []
-            slot = Account2Slot(parent, popen=lambda *_a, **_k: starts.append(1))
-            self.assertIsNone(slot.start())
-            slot.child = type("Dead", (), {"poll": lambda self: 0})()
-            slot.tend()
-            self.assertEqual(starts, [])
+
+    def test_n19_supervisor_exits_only_when_flatten_is_off(self):
+        from execution.manual_close import write_stop_request
+        from runtime.cuenta2_supervisor import Account2Slot
+
+        class Proc:
+            def __init__(self):
+                self.code = None
+
+            def poll(self):
+                return self.code
+
+            def terminate(self):
+                self.code = 0
+
+        def run(flatten):
+            launches = []
+
+            def popen(_argv, env=None, **_kwargs):
+                launches.append(env)
+                return Proc()
+
+            with tempfile.TemporaryDirectory() as folder:
+                _child, parent = self._child(folder, AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=flatten)
+                self.assertTrue(write_stop_request(parent))
+                slot = Account2Slot(parent, popen=popen)
+                first = slot.start()
+                if flatten == "0":
+                    self.assertIsNotNone(first)
+                    self.assertEqual(launches[0]["AI_FLOOR_ACCOUNT_2_MODE"], "exits")
+                    slot.child.code = 1
+                    slot.tend()
+                    self.assertEqual(len(launches), 2)
+                    self.assertEqual(launches[1]["AI_FLOOR_ACCOUNT_2_MODE"], "exits")
+                else:
+                    self.assertIsNone(first)
+                    self.assertEqual(launches, [])
+                    slot.child = Proc()
+                    slot.child.code = 1
+                    slot.tend()
+                    self.assertEqual(launches, [])
+
+        run("0")
+        run("1")
 
     def test_risk_cap_2_unset_inherits_account1_cap(self):
         from execution.exness_sizing import account_risk_cap, spec_from_conditions
