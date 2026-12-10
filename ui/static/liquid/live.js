@@ -52,6 +52,74 @@ function aifSyncPlan(have, want) {
   return { add: add, remove: remove };
 }
 
+function aifHeaderChip(snap) {
+  var label = aifAgeLabel(snap);
+  var at = Date.parse(snap && snap.at);
+  var clock = "";
+  if (isFinite(at)) {
+    var parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+    }).formatToParts(new Date(at));
+    function piece(kind) {
+      var i;
+      for (i = 0; i < parts.length; i += 1) if (parts[i].type === kind) return parts[i].value;
+      return "00";
+    }
+    clock = piece("hour") + ":" + piece("minute") + ":" + piece("second");
+  }
+  var age = label.age == null ? null : Math.floor(label.age);
+  var state = "fresh";
+  if (age == null || age > 60 || label.tone === "bad") state = "stale";
+  else if (age > 15 || label.tone === "wait") state = "aging";
+  var text = clock ? ("Actualizado " + clock + " ET · hace " + age + " s") : label.text;
+  return { text: text, state: state, age: label.age };
+}
+
+function aifCuentaQuery() {
+  var raw = "";
+  try { raw = String(window.location.search || ""); } catch (err) { raw = ""; }
+  var match = raw.match(/[?&]cuenta=([^&]*)/);
+  if (!match) return "";
+  return "?cuenta=" + match[1];
+}
+
+function aifPositionFields(snap, ticket) {
+  var list = (snap && snap.positions) || [];
+  var i;
+  for (i = 0; i < list.length; i += 1) {
+    if (list[i] && String(list[i].ticket) === String(ticket)) return list[i];
+  }
+  return {};
+}
+
+function aifBlankRow(ticket, snap) {
+  var info = aifPositionFields(snap, ticket);
+  var show = (snap && snap.display && snap.display.positions && snap.display.positions[ticket]) || {};
+  var fields = ["symbol", "side", "lots", "entry", "mark", "sl", "tp", "floating"];
+  var tr = document.createElement("tr");
+  tr.setAttribute("data-ticket", ticket);
+  fields.forEach(function (name) {
+    var td = document.createElement("td");
+    if (name !== "symbol" && name !== "side") td.className = "num";
+    var text = "";
+    if (name === "mark") text = show.mark || info.mark || "";
+    else if (name === "floating") text = show.floating || info.floating || "";
+    else text = info[name] || "";
+    if (name === "mark" || name === "floating") {
+      var span = document.createElement("span");
+      span.setAttribute("data-bind", "pos." + ticket + "." + name);
+      span.setAttribute("data-ticket", ticket);
+      span.textContent = String(text);
+      if (name === "floating") span.className = "pl-pill " + aifTone(text);
+      td.appendChild(span);
+    } else {
+      td.textContent = String(text);
+    }
+    tr.appendChild(td);
+  });
+  return tr;
+}
+
 function aifAgedSnapshot(snap, nowMs, receivedAt) {
   var server = Date.parse(snap && (snap.server_now || snap.at));
   if (!snap || !isFinite(server) || !isFinite(nowMs) || !isFinite(receivedAt)) return snap;
@@ -84,6 +152,23 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
     if (value == null) return;
     root().querySelectorAll(selector).forEach(function (node) {
       if (node.textContent !== String(value)) node.textContent = String(value);
+    });
+  }
+
+  function writeFloating(selector, value) {
+    if (value == null) return;
+    var text = String(value);
+    var cut = text.indexOf(" · ");
+    var main = cut < 0 ? text : text.slice(0, cut);
+    var minor = cut < 0 ? "" : text.slice(cut + 3);
+    var tone = aifTone(main);
+    root().querySelectorAll(selector).forEach(function (node) {
+      if (node.textContent !== main) node.textContent = main;
+      node.classList.remove("pos", "neg", "flat");
+      node.classList.add(tone);
+      var host = node.parentNode;
+      var usd = host ? host.querySelector(".usd") : null;
+      if (usd && usd.textContent !== minor) usd.textContent = minor;
     });
   }
 
@@ -144,20 +229,7 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
         node = sample.cloneNode(true);
         fillClone(node, ticket, rows[ticket]);
       } else {
-        node = document.createElement("tr");
-        node.setAttribute("data-ticket", ticket);
-        var mark = document.createElement("span");
-        mark.setAttribute("data-bind", "pos." + ticket + ".mark");
-        mark.setAttribute("data-ticket", ticket);
-        var floating = document.createElement("span");
-        floating.setAttribute("data-bind", "pos." + ticket + ".floating");
-        floating.setAttribute("data-ticket", ticket);
-        var markCell = document.createElement("td");
-        var floatCell = document.createElement("td");
-        markCell.appendChild(mark);
-        floatCell.appendChild(floating);
-        node.appendChild(markCell);
-        node.appendChild(floatCell);
+        node = aifBlankRow(ticket, snap);
       }
       parent.appendChild(node);
     });
@@ -172,6 +244,14 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
     });
   }
 
+  function paintChip(snap) {
+    var chip = aifHeaderChip(snap);
+    write('[data-bind="head.age-text"]', chip.text);
+    root().querySelectorAll('[data-bind="head.age"]').forEach(function (node) {
+      node.setAttribute("data-state", chip.state);
+    });
+  }
+
   function paint(snap) {
     if (!snap || !snap.display) return;
     painting = true;
@@ -182,7 +262,7 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
     ["balance", "equity", "today", "total", "floating_total"].forEach(function (key) {
       if (show[key] == null) return;
       var selector = key === "floating_total" ? '[data-bind="kpi.positions-floating"]' : '[data-bind="kpi.' + key + '"]';
-      write(selector, show[key]);
+      writeTone(selector, show[key]);
     });
     root().querySelectorAll('[data-live-slot="book"], [data-live-slot="positions"]').forEach(function (slot) {
       syncSlot(slot, snap);
@@ -192,9 +272,10 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
       if (!safeTicket(ticket)) return;
       var row = rows[ticket] || {};
       write('[data-bind="pos.' + ticket + '.mark"]', row.mark);
-      writeTone('[data-bind="pos.' + ticket + '.floating"]', row.floating);
+      writeFloating('[data-bind="pos.' + ticket + '.floating"]', row.floating);
     });
     paintBadge(aifAgeLabel(snap));
+    paintChip(snap);
     painting = false;
     if (window.__aifChartHook) window.__aifChartHook();
   }
@@ -212,14 +293,18 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
     if (pace > 1) skip = pace - 1;
     var headers = { "Accept": "application/json" };
     if (seq != null) headers["If-None-Match"] = '"' + seq + '"';
-    fetch("/panel/snapshot.json", {
+    fetch("/panel/snapshot.json" + aifCuentaQuery(), {
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
       headers: headers
     }).then(function (res) {
       if (res.status === 304) {
-        if (last) paintBadge(aifAgeLabel(aifAgedSnapshot(last, Date.now(), receivedAt)));
+        if (last) {
+          var aged = aifAgedSnapshot(last, Date.now(), receivedAt);
+          paintBadge(aifAgeLabel(aged));
+          paintChip(aged);
+        }
         penalty = 0;
         return null;
       }
@@ -233,6 +318,7 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
         last = body;
         window.__aifSnap = body;
         paintBadge(aifAgeLabel(body));
+        paintChip(body);
         return;
       }
       paint(body);
@@ -258,6 +344,7 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
     receivedAt = Date.now();
     window.__aifSnap = first;
     paintBadge(aifAgeLabel(first));
+    paintChip(first);
   }
   window.__aifLiveTimer = setInterval(tick, POLL_MS);
   window.__aifRepaint = paint;
@@ -268,6 +355,9 @@ if (typeof module !== "undefined" && module.exports) {
     aifAgeLabel: aifAgeLabel,
     aifTone: aifTone,
     aifSyncPlan: aifSyncPlan,
-    aifAgedSnapshot: aifAgedSnapshot
+    aifAgedSnapshot: aifAgedSnapshot,
+    aifHeaderChip: aifHeaderChip,
+    aifCuentaQuery: aifCuentaQuery,
+    aifBlankRow: aifBlankRow
   };
 }

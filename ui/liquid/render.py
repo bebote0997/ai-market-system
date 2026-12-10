@@ -249,7 +249,8 @@ def _kpi(label, item, key=""):
     note = f'<div class="hint">{_e(item["note"])}</div>' if item.get("note") else ""
     marker = f' data-kpi="{_e(key)}"' if key else ""
     bind = f' data-bind="kpi.{_e(key)}"' if key else ""
-    return (f'<article class="card kpi"{marker}><div class="label">{_e(label)}</div>'
+    mark = '<span class="badge wait">stale</span>' if item.get("mark") == "stale" else ""
+    return (f'<article class="card kpi"{marker}><div class="label">{_e(label)}{mark}</div>'
             f'<div class="value {tone}"{bind}>{_value(item.get("main") or item["text"])}</div>{minor}'
             f'<div class="hint">{_e(item["sub"])}</div>{note}</article>')
 
@@ -277,8 +278,21 @@ def _td(value, desk=False, num=False):
 def _mark_cell(row):
     price = _history_price(row.get("current"), row.get("symbol"))
     badge = '<span class="badge bad">desincronizado</span>' if row.get("desync") else ""
+    if row.get("stale_mark"):
+        badge += '<span class="badge wait">stale</span>'
     return (f'<span data-live-field="current" data-ticket="{_e(row["ticket"])}" '
             f'data-bind="pos.{_e(row["ticket"])}.mark">{_e(price)}</span>{badge}')
+
+
+def _pl_html(row):
+    """One line for the USC figure. The USD equivalent sits under it, in grey."""
+    text = str(row.get("floating") or "")
+    main, minor = text.split(" · ", 1) if " · " in text else (text, "")
+    usd = f'<span class="usd">{_e(minor)}</span>' if minor else ""
+    tone = row.get("floating_tone") or ""
+    return (f'<span class="pl"><span class="pl-pill {_e(tone)}" data-live-field="floating" '
+            f'data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.floating">{_e(main)}</span>'
+            f'{usd}</span>')
 
 
 def _mini(title, pairs, ticket=""):
@@ -295,7 +309,7 @@ def _position_cards(rows):
             ("Lotes", _e(row["lots"])), ("Entrada", _e(_history_price(row["entry"], row["symbol"]))),
             ("Precio actual", _mark_cell(row)),
             ("SL", _e(_history_price(row["sl"], row["symbol"]))), ("TP", _e(_history_price(row["tp"], row["symbol"]))),
-            ("P/L flotante", f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.floating">{_e(row["floating"])}</span>'),
+            ("P/L flotante", _pl_html(row)),
             ("Ticket", _e(row["ticket"])), ("Cierre programado", _e(row["close"])),
         ), ticket=row.get("ticket") or ""))
     return f'<div class="row-cards">{"".join(cards)}</div>'
@@ -331,7 +345,7 @@ def _positions_table(rows, trades=False):
                  _td(_mark_cell(row), num=True),
                  _td(_e(_history_price(row["sl"], row["symbol"])), num=True),
                  _td(_e(_history_price(row["tp"], row["symbol"])), num=True),
-                 _td(f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.floating">{_e(row["floating"])}</span>')]
+                 _td(_pl_html(row))]
         if not trades:
             cells += [_td(_e(row["ticket"]), True), _td(_e(row["close"]), True)]
         built.append(cells)
@@ -445,15 +459,16 @@ def _brakes_card(view):
     rows = (f'{_brake_row("Tope por operación", trade)}'
             f'{_brake_row("Pérdida diaria", brakes["daily"])}'
             f'{_brake_row("Caída máxima", brakes["total"])}')
-    shield = (f'<div class="shield"><b>Freno activado: {_e(brakes["halt_badge"])}</b>'
-              f'<div class="hint">Motivo: {_e(brakes["reason"])}</div></div>')
     halt_on = brakes.get("halt") == "Activo"
     chip = "Activo" if halt_on else "En calma"
     chip_tone = "bad" if halt_on else "ok"
-    return (f'<article class="card"><h2>Frenos de riesgo</h2>'
-            f'<p class="hint">Solo lectura. Estos topes no se cambian desde el panel.</p>'
+    reason = brakes.get("reason") or ""
+    motive = (f'<p class="hint">Motivo: {_e(reason)}</p>'
+              if halt_on and reason not in ("", "ninguno", MISSING) else "")
+    return (f'<article class="card"><h2 title="Solo lectura. Estos topes no se cambian desde el panel.">'
+            f'Frenos de riesgo</h2>'
             f'<span class="chip {chip_tone}" data-bind="brakes.state_line">Freno: {_e(chip)}</span>'
-            f'<div class="split brake-split"><div>{rows}</div>{shield}</div></article>')
+            f'{motive}<div class="brake-split">{rows}</div></article>')
 
 
 def _chart_card(view, key, title, *, show_title=True):
@@ -620,7 +635,9 @@ def _positions_body(view):
                     extra = (f' data-live-field="current" data-ticket="{_e(row["ticket"])}" '
                              f'data-bind="pos.{_e(row["ticket"])}.mark"')
                     value = _history_price(value, row.get("symbol"))
-                    badge = ' <span class="badge bad">desincronizado</span>' if row.get("desync") else ""
+                    badge = '<span class="badge bad">desincronizado</span>' if row.get("desync") else ""
+                    if row.get("stale_mark"):
+                        badge += '<span class="badge wait">stale</span>'
                     lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>{badge}')
                     continue
                 elif label in ("Entrada", "SL", "TP"):
@@ -769,10 +786,9 @@ def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=
         f'<header class="mob-bar"><button type="button" class="burger" data-menu="1" aria-label="Abrir menú">☰</button>'
         f'{_mark("navy")}'
         f'<div class="tools"><span class="{live}">{_e(view["safety_short"])}</span></div></header>'
+        f'{_mobile_when(view)}'
         f'<header class="desk-head"><div class="brand-row">{_mark("page")}'
-        f'<p>{_e(view["clock"])} '
-        f'<span class="fresh" data-bind="head.fresh">Datos: {_e(view["kpis"]["equity"]["sub"])}</span>'
-        f'{_badge(view)}</p></div>'
+        f'{_header_when(view)}</div>'
         f'<div class="tools"><span class="{live}">{_e(view["safety_short"])}</span>'
         f'</div></header>{body}'
         f'<p class="hint">Solo lectura. Este panel no cierra operaciones ni cambia frenos.</p>'
@@ -780,15 +796,7 @@ def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=
         f'{_snap(view)}<script src="{asset_src("lightweight-charts.js")}"></script>'
         f'<script src="{asset_src("chart.js")}"></script>{_live(view)}</div>'
     )
-    return _paint_ages(page, view)
-
-
-def _paint_ages(html, view):
-    chip = _age_chip(view)
-    if not chip:
-        return html
-    import re
-    return re.sub(r'<article class="(?:card|mini)\b[^>]*>', lambda match: match.group(0) + chip, html)
+    return page
 
 
 def _age_chip(view):
@@ -796,7 +804,27 @@ def _age_chip(view):
     if not isinstance(chip, dict) or not chip.get("text"):
         return ""
     state = chip.get("state") if chip.get("state") in ("fresh", "aging", "stale") else "fresh"
-    return f'<span class="age" data-state="{state}" data-bind="head.age"><i></i>{_e(chip["text"])}</span>'
+    return (f'<span class="age" data-state="{state}" data-bind="head.age"><i></i>'
+            f'<b data-bind="head.age-text">{_e(chip["text"])}</b></span>')
+
+
+def _header_when(view):
+    """One freshness chip next to the data's own date. Flag off keeps the old line."""
+    chip = _age_chip(view)
+    if chip:
+        return (f'<p class="when">{_e(view["clock"])} {chip}'
+                f'<span class="fresh" data-bind="head.fresh" hidden></span></p>')
+    sub = (view.get("kpis") or {}).get("equity") or {}
+    return (f'<p>{_e(view["clock"])} '
+            f'<span class="fresh" data-bind="head.fresh">Datos: {_e(sub.get("sub"))}</span>'
+            f'{_badge(view)}</p>')
+
+
+def _mobile_when(view):
+    chip = _age_chip(view)
+    if not chip:
+        return ""
+    return f'<p class="mob-when">{_e(view["clock"])} {chip}</p>'
 
 
 def _badge(view):

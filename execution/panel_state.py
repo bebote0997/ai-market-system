@@ -389,7 +389,7 @@ def snapshot_from_book(book, *, at, seq, store, cycle_at=None, market_closed=Fal
 def publish_panel_state(session, at):
     """Write ``panel_state`` when the flag is on. No broker call. Off → no write.
 
-    Balance observation for transfers runs either way: the brakes do not wait for the panel flag.
+    Transfer detection runs only when ``AI_FLOOR_TRANSFER_DETECT`` is exactly ``1``.
     """
     if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
         return False
@@ -429,7 +429,15 @@ def publish_panel_state(session, at):
 
 
 def _observe_transfers(session, at):
-    """Closed-deal P/L versus the balance change. No new broker request."""
+    """Live deals versus the balance change. The closed-deal cache is not a source.
+
+    ``AI_FLOOR_TRANSFER_DETECT`` unset skips the call, so nothing is written.
+    """
+    import os
+    from execution.exness_brakes import transfer_detect_enabled
+    env = getattr(session, "_env", None)
+    if not transfer_detect_enabled(env if env is not None else os.environ):
+        return
     broker = getattr(session, "broker", None)
     brakes = getattr(broker, "_brakes", None) if broker is not None else None
     book = getattr(session, "_chart_book", None)
@@ -437,22 +445,24 @@ def _observe_transfers(session, at):
     balance = _money(getattr(money, "balance", None)) if money is not None else None
     if brakes is None or not hasattr(brakes, "note_balance") or balance is None:
         return
-    store = getattr(brakes, "_store", None)
-    deals = []
-    if store is not None and hasattr(store, "get_flag"):
-        try:
-            from execution.combo_history import CLOSED_DEALS_FLAG
-            raw = store.get_flag(CLOSED_DEALS_FLAG)
-        except Exception:  # noqa: BLE001 - an unreadable deal cache is an empty window
-            raw = None
-        if isinstance(raw, str) and raw.startswith("["):
-            try:
-                parsed = json.loads(raw)
-            except ValueError:
-                parsed = []
-            if isinstance(parsed, list):
-                deals = parsed
     try:
-        brakes.note_balance(balance, deals, at)
+        brakes.note_balance(balance, _live_deal_source(session, at), at)
     except Exception:  # noqa: BLE001 - a transfer note must not stop the poll
         return
+
+
+def _live_deal_source(session, at):
+    """One live history read. A missing client is not a fresh source."""
+    from datetime import timedelta
+    from execution.exness_brakes import DealSource
+    from execution.combo_history import fetch_transfer_deals
+    broker = getattr(session, "broker", None)
+    transport = getattr(broker, "_transport", None) if broker is not None else None
+    client = getattr(transport, "_client", None) if transport is not None else None
+    if client is None or not callable(getattr(client, "get_json", None)):
+        return None
+    try:
+        rows, complete = fetch_transfer_deals(client, at - timedelta(days=2), at)
+    except Exception:  # noqa: BLE001 - a failed read is a stale source
+        return None
+    return DealSource(rows, at, live=True, complete=complete)

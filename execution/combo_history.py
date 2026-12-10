@@ -190,6 +190,57 @@ def fetch_deals(client, start, end, *, get_json=None):
     return rows
 
 
+def fetch_transfer_deals(client, start, end, *, get_json=None):
+    """Live deal pages for transfer detection. Rows without a position id stay.
+
+    Returns ``(rows, complete)``. ``complete`` is false when a further page was still
+    waiting, or the payload was not a list. The history cache is not read.
+    """
+    if client is None:
+        return [], False
+    reader = get_json or getattr(client, "get_json", None)
+    if not callable(reader):
+        return [], False
+    if not isinstance(start, datetime) or not isinstance(end, datetime):
+        return [], False
+    if start.tzinfo is None or end.tzinfo is None or end < start:
+        return [], False
+    account = getattr(client, "account_id", None)
+    if not account:
+        return [], False
+    frm = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    to = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base = "/v1/history/accounts/%s/deals?" % account
+    query = {"from": frm, "to": to, "limit": 200}
+    rows, pages, cursor = [], 0, None
+    while pages < 8:
+        path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
+        if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
+            raise RuntimeError("blocked_non_history_get")
+        payload = reader(path)
+        pages += 1
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return rows, False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            row = _deal_node(item)
+            if row is None:
+                continue
+            raw_id = item.get("id") or item.get("deal_id")
+            inner = item.get("deal") if isinstance(item.get("deal"), dict) else None
+            if raw_id in (None, "") and inner is not None:
+                raw_id = inner.get("id") or inner.get("deal_id")
+            if raw_id not in (None, ""):
+                row["deal_id"] = str(raw_id)
+            rows.append(row)
+        cursor = payload.get("next_cursor") if payload.get("has_more") else None
+        if not cursor:
+            return rows, True
+    return rows, False
+
+
 def _deal_side(direction):
     text = str(direction or "").strip().lower()
     if text in ("sell", "short"):

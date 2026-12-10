@@ -153,7 +153,7 @@ def age_chip(snap, now):
     else:
         state = "stale"
     local = at.astimezone(NY)
-    return {"text": f"{local:%H:%M:%S} ET · hace {int(age)} s", "state": state, "age_s": age}
+    return {"text": f"Actualizado {local:%H:%M:%S} ET · hace {int(age)} s", "state": state, "age_s": age}
 
 
 def _signed(amount, currency):
@@ -1049,11 +1049,13 @@ def apply_panel_state(view, raw, now=None):
     info = present(snap, now)
     view["fresh_badge"] = info.get("badge") or ""
     view["fresh_tone"] = info.get("tone") or ""
-    if info.get("text") and isinstance(view.get("kpis"), dict) and isinstance(view["kpis"].get("equity"), dict):
-        view["kpis"]["equity"]["sub"] = info["text"]
     view["panel_json"] = json.dumps(panel_payload(snap, now), ensure_ascii=True, separators=(",", ":"))
     view["age_chip"] = age_chip(snap, now)
+    at = _aware(snap.get("at")) if isinstance(snap, dict) else None
+    if at is not None:
+        view["clock"] = long_date_et(at)
     _mark_desync(view, snap)
+    _mark_divergence(view, bool(info.get("overlay")) and snap is not None)
     if not info.get("overlay") or snap is None:
         return view
     account = snap.get("account") if isinstance(snap.get("account"), dict) else {}
@@ -1065,6 +1067,21 @@ def apply_panel_state(view, raw, now=None):
     _overlay_positions(view, snap, currency)
     _mark_desync(view, snap)
     return view
+
+
+def _mark_divergence(view, overlay):
+    """A card is marked only when its numbers are not the global snapshot."""
+    mark = None if overlay else "stale"
+    kpis = view.get("kpis") if isinstance(view.get("kpis"), dict) else {}
+    for item in kpis.values():
+        if isinstance(item, dict):
+            if mark:
+                item["mark"] = mark
+            else:
+                item.pop("mark", None)
+    for row in (view.get("positions") or {}).get("rows") or []:
+        if isinstance(row, dict):
+            row["stale_mark"] = not overlay
 
 
 def _mark_desync(view, snap):

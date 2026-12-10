@@ -1,8 +1,16 @@
 # Agent Changelog
 
+## 2026-12-10 — un solo chip de frescura y cifras de ejemplo coherentes
+
+- El encabezado lleva un solo «Actualizado hh:mm:ss ET · hace N s», con la fecha de la foto. Las tarjetas ya no repiten el chip: solo marcan `stale` o «desincronizado» si se apartan de esa foto.
+- «Día N de 30» y el USC de P/L de hoy no se cortan. La tabla de posiciones es más ancha, los números no parten, y el P/L flotante es una píldora de una línea con el USD debajo en gris.
+- El texto «Solo lectura…» de los frenos queda en un tooltip. Queda una insignia de estado, no las dos frases a la vez.
+- El ejemplo del 10 dic cumple equity = balance + flotante, y el P/L de hoy sale de esa equity menos la base del día.
+
+
 ## 2026-12-10 — transferencias reales, panel idéntico con el flag apagado, cuenta 2
 
-- Una transferencia es el cambio de balance menos el P/L, el swap y la comisión de los deals cerrados en esa ventana. Un residuo menor de 1 USC no cuenta. El id es un hash de la ventana y del importe, así que un reintento no suma dos veces. Cada detección deja `TRANSFER_DETECTED`.
+- La detección de transferencias solo corre con `AI_FLOOR_TRANSFER_DETECT=1`. Apagada, no se llama y no escribe (ni la marca de balance). Un depósito de al menos 50 USC puede anotarse. Un retiro solo si un deal de caja lo confirma, o si el mismo residuo se ve dos veces con 60 s de por medio, y los deals salen del API en vivo con menos de 60 s. Si la fuente no está fresca se anota `TRANSFER_SOURCE_STALE` y no se calcula el residuo. En la duda, la caída cuenta como pérdida: un −700 sin deal dispara el freno.
 - Si la bandera de transferencias no se puede leer, el freno usa 0 y evalúa igual que antes, incluido el cierre. No sale `equity_unavailable` sin aplanar.
 - Con `AI_FLOOR_PANEL_STATE` apagado, `apply_chart_feed` vuelve a ser el de main: casa por símbolo y reescribe solo el P/L, también si falta el ticket o la marca está vieja. El casamiento por ticket y el rechazo de marcas viejas corren solo con el flag en `1`.
 - `GET /panel/snapshot.json?cuenta=cuenta2` lee el libro de esa cuenta. `snapshot={}` no cae en la base de la cuenta 1. El bucle de 20 s no arranca mientras la instantánea sondea.

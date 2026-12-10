@@ -37,7 +37,13 @@ DAY_TRANSFERS_FLAG = "exness_brake_day_transfers"
 START_TRANSFERS_FLAG = "exness_brake_transfers"
 TRANSFER_IDS_FLAG = "exness_brake_transfer_ids"
 BALANCE_MARK_FLAG = "exness_brake_balance_mark"
-TRANSFER_MIN = Decimal("1")
+PENDING_FLAG = "exness_brake_transfer_pending"
+DEAL_IDS_FLAG = "exness_brake_seen_deals"
+DETECT_ENV = "AI_FLOOR_TRANSFER_DETECT"
+TRANSFER_MIN = Decimal("50")
+SOURCE_FRESH_SECONDS = 60
+STABLE_SECONDS = 60
+CASH_TYPES = frozenset({"balance", "withdrawal", "deposit", "credit", "transfer", "inout"})
 STATE_FLAG = "exness_brake_state"
 LINK_FLAG = "exness_link"
 LINK_AT_FLAG = "exness_link_at"
@@ -106,14 +112,32 @@ def _money(value):
     return out if out.is_finite() else None
 
 
-def transfer_identity(start, end, amount):
-    """Stable id of one window and one amount. A retry hashes to the same id."""
+def transfer_detect_enabled(env=None):
+    """Exactly ``AI_FLOOR_TRANSFER_DETECT=1``. Unset is off. Off writes nothing."""
+    source = os.environ if env is None else env
+    raw = source.get(DETECT_ENV) if hasattr(source, "get") else None
+    return str(raw or "").strip() == "1"
+
+
+def transfer_identity(start, previous_balance, balance, amount):
+    """Id of one balance move. It does not include the clock of the reading."""
     raw = "|".join((
         start.astimezone(timezone.utc).isoformat(),
-        end.astimezone(timezone.utc).isoformat(),
+        format(previous_balance, "f"),
+        format(balance, "f"),
         format(amount, "f"),
     ))
     return hashlib.sha256(raw.encode("ascii")).hexdigest()[:32]
+
+
+class DealSource:
+    """A live deal read. A cache list is not a source."""
+
+    def __init__(self, deals, fetched_at, *, live=False, complete=True):
+        self.deals = list(deals) if isinstance(deals, (list, tuple)) else []
+        self.fetched_at = fetched_at
+        self.live = live is True
+        self.complete = complete is True
 
 
 def _stamp(value):
@@ -164,7 +188,7 @@ def _deal_pnl_between(deals, start, end):
         if not isinstance(deal, dict):
             continue
         stamp = _stamp(deal.get("event_time") or deal.get("create_time"))
-        if stamp is None or not (start < stamp <= end):
+        if stamp is None or stamp < start or stamp > end:
             continue
         total += _leg(deal, "profit") + _leg(deal, "swap") + _leg(deal, "commission")
     return total
@@ -174,6 +198,56 @@ def _write_mark(store, balance, now):
     store.set_flag(BALANCE_MARK_FLAG, json.dumps(
         {"balance": format(balance, "f"), "at": now.astimezone(timezone.utc).isoformat()},
         separators=(",", ":")))
+
+
+def _source_fresh(source, now):
+    if not isinstance(source, DealSource) or not source.live or not source.complete:
+        return False
+    fetched = source.fetched_at
+    if not isinstance(fetched, datetime) or fetched.tzinfo is None or fetched.utcoffset() is None:
+        return False
+    age = (now - fetched.astimezone(timezone.utc)).total_seconds()
+    return 0 <= age <= SOURCE_FRESH_SECONDS
+
+
+def _is_cash(deal):
+    return str(deal.get("type") or "").strip().lower() in CASH_TYPES
+
+
+def _deal_id(deal):
+    raw = deal.get("deal_id") or deal.get("id")
+    if raw not in (None, ""):
+        return str(raw)
+    parts = (
+        str(deal.get("type") or ""),
+        str(deal.get("event_time") or deal.get("create_time") or ""),
+        str(deal.get("position_id") or ""),
+        format(_leg(deal, "profit"), "f"),
+        format(_leg(deal, "swap"), "f"),
+        format(_leg(deal, "commission"), "f"),
+    )
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _window_sums(deals, start, end, seen):
+    """Trading P/L and cash moves with ``start <= t <= end``. Seen deal ids are skipped."""
+    trading, cash, ids = Decimal(0), Decimal(0), []
+    for deal in deals or ():
+        if not isinstance(deal, dict):
+            continue
+        stamp = _stamp(deal.get("event_time") or deal.get("create_time"))
+        if stamp is None or stamp < start or stamp > end:
+            continue
+        ident = _deal_id(deal)
+        if ident in seen:
+            continue
+        amount = _leg(deal, "profit") + _leg(deal, "swap") + _leg(deal, "commission")
+        ids.append(ident)
+        if _is_cash(deal):
+            cash += amount
+        else:
+            trading += amount
+    return trading, cash, ids
 
 
 def _env_amount(raw, default):
@@ -257,20 +331,22 @@ class ExnessBrakes:
             key = day_key(now.astimezone(timezone.utc))
         except (ValueError, OverflowError):
             return BrakeStatus(False, False, "invalid_time")
+        detect = transfer_detect_enabled()
         if self._store.get_flag(DAY_FLAG) != key or _money(self._store.get_flag(DAY_EQUITY_FLAG)) is None:
             self._store.set_flag(DAY_FLAG, key)
             self._store.set_flag(DAY_EQUITY_FLAG, format(equity, "f"))
-            self._store.set_flag(DAY_TRANSFERS_FLAG, "0")
+            if detect:
+                self._store.set_flag(DAY_TRANSFERS_FLAG, "0")
             day_open = equity
             day_transfers = Decimal(0)
         else:
             day_open = _money(self._store.get_flag(DAY_EQUITY_FLAG))
-            day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG)
+            day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG) if detect else Decimal(0)
         start = _money(self._store.get_flag(START_FLAG))
         if start is None:
             start = self._configured_start if self._configured_start is not None else equity
             self._store.set_flag(START_FLAG, format(start, "f"))
-        cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG)
+        cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG) if detect else Decimal(0)
         if day_open is None or start is None or day_open <= 0 or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
         # An unreadable transfer flag is zero. The brake still evaluates and still flattens.
@@ -350,12 +426,77 @@ class ExnessBrakes:
             LOG.info("component=exness event=TRANSFER_RECORDED amount=%s", format(amount, "f"))
         return moved
 
-    def note_balance(self, balance, deals, now):
-        """A transfer is the balance change minus closed-deal P/L, swap and commission.
+    def _seen_deals(self):
+        try:
+            raw = self._store.get_flag(DEAL_IDS_FLAG)
+        except Exception:  # noqa: BLE001
+            return []
+        if not isinstance(raw, str) or not raw.startswith("["):
+            return []
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+        return [item for item in parsed if isinstance(item, str) and item] if isinstance(parsed, list) else []
 
-        A residual under 1 USC is ignored. The id is a hash of the window and the amount,
-        so the same window is recorded once. Logs ``TRANSFER_DETECTED`` for each new one.
+    def _remember_deals(self, ids):
+        if not ids:
+            return
+        seen = self._seen_deals()
+        for ident in ids:
+            if ident not in seen:
+                seen.append(ident)
+        self._store.set_flag(DEAL_IDS_FLAG, json.dumps(seen[-200:]))
+
+    def _pending(self):
+        try:
+            raw = self._store.get_flag(PENDING_FLAG)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(raw, str) or not raw.startswith("{"):
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        amount = _money(parsed.get("amount"))
+        first = _stamp(parsed.get("first"))
+        count = parsed.get("n")
+        if amount is None or first is None or not isinstance(count, int):
+            return None
+        return {"amount": amount, "first": first, "n": count}
+
+    def _same_pending(self, residual, now):
+        """True when this negative residual has already been seen at least 60 s ago."""
+        pending = self._pending()
+        if pending is None or pending["amount"] != residual:
+            self._store.set_flag(PENDING_FLAG, json.dumps(
+                {"amount": format(residual, "f"), "first": now.astimezone(timezone.utc).isoformat(), "n": 1},
+                separators=(",", ":")))
+            return False
+        count = pending["n"] + 1
+        self._store.set_flag(PENDING_FLAG, json.dumps(
+            {"amount": format(residual, "f"), "first": pending["first"].astimezone(timezone.utc).isoformat(),
+             "n": count},
+            separators=(",", ":")))
+        return count >= 2 and (now - pending["first"]).total_seconds() >= STABLE_SECONDS
+
+    def _close_window(self, balance, now, ids):
+        self._remember_deals(ids)
+        self._store.set_flag(PENDING_FLAG, None)
+        _write_mark(self._store, balance, now)
+
+    def note_balance(self, balance, source, now):
+        """Balance change minus live trading P/L. Off, or a stale source, writes nothing.
+
+        A deposit (positive residual) of at least 50 USC may be recorded. A withdrawal is
+        recorded only when a cash deal confirms it, or the same residual is seen twice at
+        least 60 s apart. Anything else stays inside the loss, so the brake still sees it.
         """
+        if not transfer_detect_enabled():
+            return None
         balance = _money(balance)
         if balance is None:
             return None
@@ -368,18 +509,28 @@ class ExnessBrakes:
         start, previous_balance = previous
         if now <= start:
             return None
-        explained = _deal_pnl_between(deals, start, now)
-        residual = (balance - previous_balance) - explained
-        if abs(residual) < TRANSFER_MIN:
-            _write_mark(self._store, balance, now)
+        if not _source_fresh(source, now):
+            LOG.info("component=exness event=TRANSFER_SOURCE_STALE")
             return None
-        ident = transfer_identity(start, now, residual)
+        trading, cash, ids = _window_sums(source.deals, start, now, set(self._seen_deals()))
+        change = balance - previous_balance
+        residual = change - trading
+        if residual > 0 and trading < 0 and change < TRANSFER_MIN:
+            return None
+        if abs(residual) < TRANSFER_MIN:
+            self._close_window(balance, now, ids)
+            return None
+        if residual < 0:
+            confirmed = cash < 0 and abs(cash - residual) < TRANSFER_MIN
+            if not confirmed and not self._same_pending(residual, now):
+                return None
+        ident = transfer_identity(start, previous_balance, balance, residual)
         if ident in self._seen_transfer_ids():
-            _write_mark(self._store, balance, now)
+            self._close_window(balance, now, ids)
             return None
         self.record_transfer(residual, now, transfer_id=ident)
         LOG.info("component=exness event=TRANSFER_DETECTED amount=%s id=%s", format(residual, "f"), ident)
-        _write_mark(self._store, balance, now)
+        self._close_window(balance, now, ids)
         return residual
 
 

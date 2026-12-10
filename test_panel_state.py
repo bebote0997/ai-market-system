@@ -343,7 +343,16 @@ if (closed.badge !== "Mercado cerrado") process.exit(5);
 
 class BrakeAndSizingTests(unittest.TestCase):
     def test_withdrawal_250_and_deposit_5000_do_not_move_brakes_or_pnl(self):
+        import os
+        from execution.exness_brakes import DETECT_ENV
         self.assertEqual((USC_DAILY, USC_DRAWDOWN), (Decimal("200"), Decimal("1000")))
+        os.environ[DETECT_ENV] = "1"
+        try:
+            self._withdrawal_and_deposit()
+        finally:
+            os.environ.pop(DETECT_ENV, None)
+
+    def _withdrawal_and_deposit(self):
         for _name in ("account-1", "account-2"):
             brakes = ExnessBrakes.from_env(MemoryFlags(), {})
             self.assertEqual(brakes._limits("USC"), (Decimal("200"), Decimal("1000")))
@@ -442,6 +451,7 @@ class PolishTests(unittest.TestCase):
         self.assertEqual(aging["state"], "aging")
         self.assertEqual(stale["state"], "stale")
         self.assertIn("hace 90 s", stale["text"])
+        self.assertTrue(fresh["text"].startswith("Actualizado "))
         self.assertRegex(fresh["text"], r"\d{2}:\d{2}:\d{2} ET · hace \d+ s")
         self.assertFalse(prices_desynced("161.175", "161.185", "USDJPY"))
         self.assertTrue(prices_desynced("161.370", "161.585", "USDJPY"))
@@ -458,6 +468,47 @@ class PolishTests(unittest.TestCase):
         html = fragment(painted)
         self.assertIn('data-state="stale"', html)
         self.assertIn("desincronizado", html)
+        self.assertEqual(html.count('class="age"'), 2)
+        self.assertNotRegex(html, r'<article class="(?:card|mini)\b[^>]*>\s*<span class="age"')
+
+    def test_header_date_follows_the_snapshot(self):
+        view = _rows()
+        view["clock"] = "viernes 27 de noviembre de 2026 · 16:00 ET"
+        painted = apply_panel_state(view, json.dumps(_snap()), NOW)
+        self.assertIn("diciembre", painted["clock"])
+        self.assertNotIn("noviembre", painted["clock"])
+
+    def test_shot_equity_is_balance_plus_floating(self):
+        from ui.liquid.preview import shot_view
+        view = shot_view()
+        balance = Decimal(view["shot_balance"])
+        equity = Decimal(view["shot_equity"])
+        floating = Decimal(view["shot_floating"])
+        today = Decimal(view["shot_today"])
+        self.assertEqual(equity, balance + floating)
+        self.assertEqual(today, equity - Decimal(view["shot_day_base"]))
+        self.assertLess(abs(equity - balance - floating), Decimal("0.02"))
+        self.assertIn("diciembre", view["clock"])
+        self.assertNotIn("noviembre", view["clock"])
+        body = json.loads(view["panel_json"])
+        account = body["account"]
+        self.assertEqual(Decimal(account["equity_live"]), Decimal(account["balance"]) + Decimal(body["positions"][0]["floating"]))
+        html = fragment(view)
+        self.assertNotIn("desincronizado", html)
+        self.assertIn("Actualizado", html)
+        stale = shot_view(stale=True)
+        self.assertEqual(
+            Decimal(stale["shot_equity"]),
+            Decimal(stale["shot_balance"]) + Decimal(stale["shot_floating"]))
+        stale_html = fragment(stale)
+        self.assertIn("desincronizado", stale_html)
+        self.assertIn(">stale<", stale_html)
+        self.assertIn('data-state="stale"', stale_html)
+        self.assertIn("diciembre", stale["clock"])
+        equity = _usc(view["kpis"]["equity"])
+        balance = _usc(view["kpis"]["balance"])
+        floating = _usc(view["positions"]["rows"][0])
+        self.assertLess(abs(equity - balance - floating), Decimal("0.02"))
 
     def test_brake_bars_show_percent_and_a_status_chip(self):
         html = fragment(_rows())
@@ -571,52 +622,67 @@ class ReviewFixesTests(unittest.TestCase):
         self.assertEqual(QUOTE_FRESH_SECONDS, 12)
 
     def test_unreadable_transfers_still_flatten(self):
-        brakes = ExnessBrakes.from_env(MemoryFlags(), {})
-        brakes.evaluate(BASE, "USC", NOW)
-        brakes._store.set_flag(DAY_TRANSFERS_FLAG, "???")
-        brakes._store.set_flag(START_TRANSFERS_FLAG, "???")
-        lost = brakes.evaluate(BASE - Decimal("250"), "USC", NOW)
-        self.assertEqual(lost.reason, "daily_loss")
-        self.assertTrue(lost.flatten)
-        self.assertFalse(lost.entry_allowed)
+        import os
+        from execution.exness_brakes import DETECT_ENV
+        os.environ[DETECT_ENV] = "1"
+        try:
+            brakes = ExnessBrakes.from_env(MemoryFlags(), {})
+            brakes.evaluate(BASE, "USC", NOW)
+            brakes._store.set_flag(DAY_TRANSFERS_FLAG, "???")
+            brakes._store.set_flag(START_TRANSFERS_FLAG, "???")
+            lost = brakes.evaluate(BASE - Decimal("250"), "USC", NOW)
+            self.assertEqual(lost.reason, "daily_loss")
+            self.assertTrue(lost.flatten)
+            self.assertFalse(lost.entry_allowed)
 
-        class Boom(MemoryFlags):
-            def get_flag(self, key):
-                if key in (DAY_TRANSFERS_FLAG, START_TRANSFERS_FLAG):
-                    raise OSError("unreadable")
-                return super().get_flag(key)
+            class Boom(MemoryFlags):
+                def get_flag(self, key):
+                    if key in (DAY_TRANSFERS_FLAG, START_TRANSFERS_FLAG):
+                        raise OSError("unreadable")
+                    return super().get_flag(key)
 
-        broken = ExnessBrakes.from_env(Boom(), {})
-        broken.evaluate(BASE, "USC", NOW)
-        lost = broken.evaluate(BASE - Decimal("250"), "USC", NOW)
-        self.assertEqual(lost.reason, "daily_loss")
-        self.assertTrue(lost.flatten)
+            broken = ExnessBrakes.from_env(Boom(), {})
+            broken.evaluate(BASE, "USC", NOW)
+            lost = broken.evaluate(BASE - Decimal("250"), "USC", NOW)
+            self.assertEqual(lost.reason, "daily_loss")
+            self.assertTrue(lost.flatten)
+        finally:
+            os.environ.pop(DETECT_ENV, None)
 
     def test_transfer_detected_from_balance_minus_closed_deals(self):
-        brakes = ExnessBrakes.from_env(MemoryFlags(), {})
-        brakes.evaluate(BASE, "USC", NOW)
-        start = NOW - timedelta(minutes=5)
-        self.assertIsNone(brakes.note_balance(BASE, [], start))
-        deals = [{
-            "event_time": (start + timedelta(minutes=1)).isoformat(),
-            "profit": "100", "swap": "-1.50", "commission": {"amount": "-0.40"},
-        }, {
-            "event_time": (start - timedelta(minutes=1)).isoformat(),
-            "profit": "999",
-        }]
-        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
-            residual = brakes.note_balance(BASE + Decimal("598.10"), deals, NOW)
-        self.assertEqual(residual, Decimal("500"))
-        self.assertTrue(any("TRANSFER_DETECTED" in line for line in logs.output))
-        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
-        again = brakes.note_balance(BASE + Decimal("598.10"), deals, NOW)
-        self.assertIsNone(again)
-        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
-        dust = ExnessBrakes.from_env(MemoryFlags(), {})
-        dust.evaluate(BASE, "USC", NOW)
-        dust.note_balance(BASE, [], start)
-        self.assertIsNone(dust.note_balance(BASE + Decimal("0.99"), [], NOW))
-        self.assertEqual(dust._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+        import os
+        from execution.exness_brakes import DETECT_ENV, DealSource
+        os.environ[DETECT_ENV] = "1"
+        try:
+            brakes = ExnessBrakes.from_env(MemoryFlags(), {})
+            brakes.evaluate(BASE, "USC", NOW)
+            start = NOW - timedelta(minutes=5)
+            self.assertIsNone(brakes.note_balance(BASE, DealSource([], start, live=True), start))
+            deals = [{
+                "event_time": (start + timedelta(minutes=1)).isoformat(),
+                "profit": "100", "swap": "-1.50", "commission": {"amount": "-0.40"},
+            }, {
+                "event_time": (start - timedelta(minutes=1)).isoformat(),
+                "profit": "999",
+            }]
+            with self.assertLogs("ai_floor.exness", level="INFO") as logs:
+                residual = brakes.note_balance(
+                    BASE + Decimal("598.10"), DealSource(deals, NOW, live=True), NOW)
+            self.assertEqual(residual, Decimal("500"))
+            self.assertTrue(any("TRANSFER_DETECTED" in line for line in logs.output))
+            self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
+            again = brakes.note_balance(
+                BASE + Decimal("598.10"), DealSource(deals, NOW, live=True), NOW)
+            self.assertIsNone(again)
+            self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
+            dust = ExnessBrakes.from_env(MemoryFlags(), {})
+            dust.evaluate(BASE, "USC", NOW)
+            dust.note_balance(BASE, DealSource([], start, live=True), start)
+            self.assertIsNone(dust.note_balance(
+                BASE + Decimal("0.99"), DealSource([], NOW, live=True), NOW))
+            self.assertEqual(dust._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+        finally:
+            os.environ.pop(DETECT_ENV, None)
 
     def test_record_transfer_same_id_is_once(self):
         brakes = ExnessBrakes.from_env(MemoryFlags(), {})
@@ -652,6 +718,28 @@ class ReviewFixesTests(unittest.TestCase):
             headers = [("cookie", f"aif_remember={issue_remember_token(PASSWORD, NOW.timestamp())}")]
             status, body, _headers = panel_answer(
                 "GET", "/panel/snapshot.json", headers, env, now=NOW.timestamp(), query="cuenta=cuenta2")
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["error"], "cuenta2_sin_estado")
+
+    def test_cuenta2_off_does_not_fall_through_to_cuenta_1(self):
+        import sys
+        import types
+        snap = _snap()
+        module = types.ModuleType("execution.account_env")
+        module.account2_enabled = lambda env=None: False
+        module.account2_state_path = lambda env=None: "/tmp/cuenta2.db"
+        sys.modules["execution.account_env"] = module
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "state.db"
+                SqliteFlags(path).set_flag(FLAG, json.dumps(snap))
+                env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true",
+                       "AI_FLOOR_EXNESS_STATE_DB_PATH": str(path), "AI_FLOOR_ACCOUNT_2_ENABLED": "0"}
+                headers = [("cookie", f"aif_remember={issue_remember_token(PASSWORD, NOW.timestamp())}")]
+                status, body, _headers = panel_answer(
+                    "GET", "/panel/snapshot.json", headers, env, now=NOW.timestamp(), query="cuenta=cuenta2")
+        finally:
+            sys.modules.pop("execution.account_env", None)
         self.assertEqual(status, 404)
         self.assertEqual(json.loads(body)["error"], "cuenta2_sin_estado")
 
@@ -701,6 +789,9 @@ if (!only || only.ticket !== "3") process.exit(4);
         handler = source.split("status === 304", 1)[1].split("penalty = 0", 1)[0]
         self.assertIn("Date.now", handler)
         self.assertIn("aifAgedSnapshot", handler)
+        self.assertIn("?cuenta=", source)
+        self.assertIn("aifBlankRow", source)
+        self.assertIn("writeTone(selector, show[key])", source)
         script = r"""
 const { aifTone, aifSyncPlan, aifAgedSnapshot, aifAgeLabel } = require("./ui/static/liquid/live.js");
 if (aifTone("+1.00 USC") !== "pos") process.exit(2);
@@ -716,7 +807,7 @@ if (aifAgeLabel(aged).age !== 20) process.exit(6);
         result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
-    def test_detection_runs_with_the_panel_flag_off(self):
+    def test_detection_stays_off_without_its_own_flag(self):
         store = MemoryFlags()
         session = _session(store, NOW)
         session._env = {}
@@ -728,7 +819,9 @@ if (aifAgeLabel(aged).age !== 20) process.exit(6);
         self.assertIsNone(store.get_flag(FLAG))
         session._chart_book.balance.balance = BASE + Decimal("250")
         publish_panel_state(session, NOW + timedelta(minutes=5))
-        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("250"))
+        from execution.exness_brakes import BALANCE_MARK_FLAG
+        self.assertIsNone(store.get_flag(DAY_TRANSFERS_FLAG))
+        self.assertIsNone(store.get_flag(BALANCE_MARK_FLAG))
         self.assertIsNone(store.get_flag(FLAG))
 
 
@@ -764,6 +857,13 @@ def _rows():
 
 
 BID_TEXT = "161.583"
+
+
+def _usc(item):
+    text = item.get("main") or item.get("floating") or ""
+    text = str(text).split(" · ")[0].replace(",", "").replace(" USC", "")
+    text = text.replace("+", "").replace("\u2212", "-").replace("−", "-")
+    return Decimal(text)
 
 
 if __name__ == "__main__":

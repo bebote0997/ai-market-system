@@ -232,7 +232,7 @@ def _panel_env(env, query):
     except ImportError:
         return None
     if not account2_enabled(env):
-        return env
+        return None
     path = account2_state_path(env)
     if not path:
         return None
