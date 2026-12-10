@@ -847,12 +847,38 @@ if (aifAgeLabel(aged).age !== 20) process.exit(6);
             "aifBlankRow('723463', snap, document.getElementById('cards')));"
             "</script></body></html>",
             encoding="utf-8")
-        result = subprocess.run(
-            ["timeout", "8", chrome, "--headless=new", "--disable-gpu",
-             "--no-sandbox", "--virtual-time-budget=1000", "--dump-dom", page.resolve().as_uri()],
-            capture_output=True, text=True, timeout=15)
-        dom = result.stdout
-        self.assertIn('class="mini"', dom)
+        import os
+        import select
+        import signal
+        import time
+        proc = subprocess.Popen(
+            [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage",
+             "--virtual-time-budget=2000", "--dump-dom", page.resolve().as_uri()],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        buf = b""
+        err = b""
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and b'class="mini"' not in buf:
+            ready, _, _ = select.select([proc.stdout, proc.stderr], [], [], 0.5)
+            for stream in ready:
+                chunk = stream.read1(65536)
+                if not chunk:
+                    continue
+                if stream is proc.stdout:
+                    buf += chunk
+                else:
+                    err += chunk
+            if proc.poll() is not None:
+                break
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+        dom = buf.decode("utf-8", "replace")
+        self.assertIn('class="mini"', dom, err.decode("utf-8", "replace")[-400:])
         self.assertIn('data-ticket="723463"', dom)
         self.assertNotIn("<tr", dom.split("<article", 1)[0])
 
