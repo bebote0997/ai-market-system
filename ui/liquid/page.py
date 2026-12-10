@@ -37,7 +37,8 @@ def _system(now):
     return snapshot, errors
 
 
-def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None):
+def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None,
+         snapshot=None):
     """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo."""
     import os
     from execution.chart_cache import FLAG as CHART_FLAG
@@ -54,8 +55,10 @@ def load(env=None, now=None, book=None, account_reader=None, curve=None, live_re
         except Exception:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
             marks = None
     flags = _flags(env)
+    # ``snapshot={}`` is an explicit empty book. None still reads the cycle database.
+    snap = latest(env) if snapshot is None else snapshot
     view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
-                           health=health, errors=errors, curve=curve, snapshot=latest(env), marks=marks)
+                           health=health, errors=errors, curve=curve, snapshot=snap, marks=marks)
     return apply_chart_feed(view, flags.get(CHART_FLAG))
 
 
@@ -109,6 +112,12 @@ def _choice(st, name, fallback, allowed):
 
 def render(st, section):
     """Shell once. Every 20 s only the live numbers are replaced, not the chart or the tab."""
+    import os
+    from execution.account_env import account2_enabled
+    if account2_enabled(os.environ):
+        from ui.liquid.accounts_panel import render_enabled
+        render_enabled(st, section)
+        return
     from execution.chart_cache import TIMEFRAMES, chart_symbols
     from ui.liquid.live import panel_marks
     from ui.liquid.render import fragment, live_island

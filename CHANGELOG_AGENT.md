@@ -1,5 +1,46 @@
 # Agent Changelog
 
+## 2026-12-10 — con la parada y sin aplanar, la cuenta 2 sigue cerrando
+
+- Si `cuenta2_stop.request` está y `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0`, el bucle no se sale: sigue en salidas (cierre manual, 11:00 ET, 30 min) y no abre. Tras un reinicio el supervisor vuelve a lanzar ese proceso, solo en salidas, y lo relanza si se cae. Con el aplanado permitido el supervisor no lo lanza.
+- Para volver a operar: borrar `cuenta2_stop.request` y reiniciar el servicio en Render.
+- `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío. El hijo usa `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. No se documenta un número de producción.
+- Con `AI_FLOOR_ACCOUNT_2_MODE=exits`, `main()` no abre aunque la señal de la Cuenta 1 esté fresca.
+
+
+## 2026-12-09 — la parada de la cuenta 2 no se relanza
+
+- `cuenta2_stop.request` se queda después de aplanar. El supervisor no vuelve a arrancar mientras el archivo exista, y un arranque con el archivo presente no opera ni aplana. Un SIGTERM de deploy no aplana y no crea el archivo. El archivo no es un enlace, y se crea con modo 0600.
+- `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío. El hijo hereda `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. No se escribe un número de producción.
+- Sin deploy y sin botón nuevo de parada.
+
+
+## 2026-12-09 — la cuenta 2 abre la señal compartida y se para con un archivo
+
+- `main()` dimensiona la señal de la cuenta 1 con el mismo 1 % sobre el equity de la cuenta 2 y la manda como pata del combo, con SL/TP. La salida de Londres es a las 11:00 ET y la del Fix a los 30 min.
+- El modo `exits` sigue en bucle: cierra a mano y por tiempo, y no abre entradas.
+- La parada explícita es el archivo `cuenta2_stop.request` junto a la base de la cuenta 2. El bucle aplana, borra el archivo y se detiene. Un arranque normal y un SIGTERM no aplanan. El panel no gana un botón.
+- Comparar usa la base y la curva que devuelve `load()`. Sin ruta `_2`, `?cuenta=cuenta2` no sirve el gráfico de la cuenta 1.
+- Sin deploy y sin encender la bandera.
+
+
+## 2026-12-09 — la cuenta 2 usa la señal de la cuenta 1
+
+- La cuenta 2 no calcula su combo. Consume la señal que publica la cuenta 1, descarta la vieja (más de 5 min) y no repite un `signal_id`. El sondeo de 5 s queda en las ventanas de Londres y del Fix; fuera, 30 s. El gráfico de `?cuenta=cuenta2` se refresca en ese bucle.
+- «Cerrar ahora» lee la respuesta y el estado, pinta precio y P/L o el error, y vuelve a habilitar el botón si el cierre no salió. Sin recarga.
+- Un arranque normal borra una marca vieja y no aplana. La parada del operador es el cambio de `AI_FLOOR_ACCOUNT_2_ENABLED` a `exits` o a apagada mientras el proceso ya corre: aplana, avisa con `cuenta=cuenta2` y borra la marca. Un SIGTERM no aplana. El freno y el límite diario siguen en el fichero de la cuenta 2.
+- Comparar muestra dos columnas, el % sobre la base de cada una y las dos curvas. Sin fichero `_2`, la vista de la cuenta 2 queda cerrada, sin botones y sin leer la base de la cuenta 1.
+- `tests/` entra en `unittest discover` mediante `tests/__init__.py`. Sin deploy y sin encender la bandera.
+
+
+## 2026-12-08 — cuenta 2 detrás de la bandera, sin tocar la cuenta 1
+
+- `AI_FLOOR_ACCOUNT_2_ENABLED` apagada por defecto. Solo `1` o `exits` construyen el proceso. Las claves van en `EXN_API_KEY_2`, `EXN_PRIVATE_KEY_2`, `EXN_ACCOUNT_ID_2` y el resto de nombres `_2`, leídos del entorno. El proceso hijo no hereda las cuatro `EXN_*` de la cuenta 1.
+- Con la bandera apagada no se publica señal, no hay selector ni botón, y el POST de cierre responde 404. La ruta de la cuenta 1 responde 403 sin abrir su base.
+- La cuenta 2 pinta Balance, Equity, P/L de hoy, Día del ciclo y Operaciones, y además MODO Manual. «Cerrar ahora» queda desactivado en vuelo y luego muestra precio y P/L, o el error del bróker. El historial añade Motivo (`sl`, `tp`, `time`, `manual`). La comparación cuenta los cierres `manual` y su P/L frente al que sale de escalar ese P/L al precio del cierre del programa, si ese precio existe.
+- Al parar la cuenta 2, la posición abierta se aplana solo si el operador marcó `cuenta2_operator_stop`. Un SIGTERM de deploy no aplana. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` lo impide igual. El hijo usa su propia sesión y su propio fichero. No hay deploy y no se enciende antes del 16 dic 2026.
+
+
 ## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
 
 - Si el broker ya muestra la posición, `_commit` la deja `filled` con `position_id` y `exit_at` (fix: apertura + 30 min). No vuelve a `armed` ni borra la salida. Un fallo al anotar el fill no deshace eso. Cada `False` deja `COMMIT_ABORTED` con el motivo.
