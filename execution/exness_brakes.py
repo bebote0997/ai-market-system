@@ -41,6 +41,7 @@ DEAL_IDS_FLAG = "exness_brake_seen_deals"
 DAY_UNRECONCILED_FLAG = "exness_brake_day_unreconciled"
 START_UNRECONCILED_FLAG = "exness_brake_unreconciled"
 ANOMALY_FLAG = "exness_brake_anomaly"
+NOTICE_FLAG = "exness_brake_notice"
 DETECT_ENV = "AI_FLOOR_TRANSFER_DETECT"
 TRANSFER_MIN = Decimal("50")
 CASH_TOLERANCE = Decimal("1")
@@ -348,17 +349,14 @@ class ExnessBrakes:
                 self._store.set_flag(DAY_UNRECONCILED_FLAG, "0")
             day_open = equity
             day_transfers = Decimal(0)
-            day_open_extra = Decimal(0)
         else:
             day_open = _money(self._store.get_flag(DAY_EQUITY_FLAG))
             day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG) if detect else Decimal(0)
-            day_open_extra = self._net_transfers(DAY_UNRECONCILED_FLAG) if detect else Decimal(0)
         start = _money(self._store.get_flag(START_FLAG))
         if start is None:
             start = self._configured_start if self._configured_start is not None else equity
             self._store.set_flag(START_FLAG, format(start, "f"))
         cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG) if detect else Decimal(0)
-        cycle_extra = self._net_transfers(START_UNRECONCILED_FLAG) if detect else Decimal(0)
         if day_open is None or start is None or day_open <= 0 or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
         # An unreadable transfer flag is zero. The brake still evaluates and still flattens.
@@ -366,12 +364,9 @@ class ExnessBrakes:
             day_transfers = Decimal(0)
         if cycle_transfers is None:
             cycle_transfers = Decimal(0)
-        if day_open_extra is None:
-            day_open_extra = Decimal(0)
-        if cycle_extra is None:
-            cycle_extra = Decimal(0)
-        day_pnl = trading_pnl(equity, day_open, day_transfers + day_open_extra)
-        cycle_pnl = trading_pnl(equity, start, cycle_transfers + cycle_extra)
+        # A jump with no cash deal stays in P/L. It is a notice, not an offset.
+        day_pnl = trading_pnl(equity, day_open, day_transfers)
+        cycle_pnl = trading_pnl(equity, start, cycle_transfers)
         if day_pnl is None or cycle_pnl is None:
             return BrakeStatus(False, False, "equity_unavailable")
         if day_pnl <= -daily_limit:
@@ -472,8 +467,8 @@ class ExnessBrakes:
         """Balance change versus live deals. Off, or a stale source, writes nothing new.
 
         Only an explicit cash deal (deposit, withdrawal, balance) is a transfer, and only
-        for that deal's amount. Whatever is left over stays P/L. A drop with no cash deal
-        is a loss, even if the same drop is still there a minute later.
+        for that deal's amount when the balance moved the same way. A jump with no cash
+        deal stays P/L and raises a notice. A drop with no cash deal is a loss.
         """
         if not transfer_detect_enabled():
             return None
@@ -514,22 +509,14 @@ class ExnessBrakes:
             self._close_window(balance, now, ids)
             return cash
         if moved >= TRANSFER_MIN:
-            self._add_unreconciled(moved, now)
+            self._store.set_flag(NOTICE_FLAG, json.dumps(
+                {"amount": format(moved, "f"), "at": now.astimezone(timezone.utc).isoformat()},
+                separators=(",", ":")))
             LOG.info("component=exness event=TRANSFER_UNRECONCILED amount=%s", format(moved, "f"))
             self._close_window(balance, now, ids)
             return None
         self._close_window(balance, now, ids)
         return None
-
-    def _add_unreconciled(self, amount, now):
-        """Park an unexplained deposit so it is not trading P/L and not a brake loss."""
-        key = day_key(now.astimezone(timezone.utc))
-        if self._store.get_flag(DAY_FLAG) == key and _money(self._store.get_flag(DAY_EQUITY_FLAG)) is not None:
-            current = self._net_transfers(DAY_UNRECONCILED_FLAG) or Decimal(0)
-            self._store.set_flag(DAY_UNRECONCILED_FLAG, format(current + amount, "f"))
-        if _money(self._store.get_flag(START_FLAG)) is not None:
-            current = self._net_transfers(START_UNRECONCILED_FLAG) or Decimal(0)
-            self._store.set_flag(START_UNRECONCILED_FLAG, format(current + amount, "f"))
 
 
 def _stored(store, key):

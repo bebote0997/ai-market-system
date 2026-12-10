@@ -1050,7 +1050,7 @@ def apply_panel_state(view, raw, now=None):
     view["fresh_badge"] = info.get("badge") or ""
     view["fresh_tone"] = info.get("tone") or ""
     state = snap.get("state") if isinstance(snap, dict) else None
-    if isinstance(state, dict) and state.get("reconcile") in ("sin conciliar", "anomalia"):
+    if isinstance(state, dict) and state.get("reconcile") in ("sin conciliar", "anomalia", "aviso"):
         view["reconcile"] = state["reconcile"]
     view["panel_json"] = json.dumps(panel_payload(snap, now), ensure_ascii=True, separators=(",", ":"))
     view["age_chip"] = age_chip(snap, now)
@@ -1076,12 +1076,14 @@ def _mark_divergence(view, overlay):
     """A card is marked only when its numbers are not the global snapshot."""
     mark = None if overlay else "stale"
     kpis = view.get("kpis") if isinstance(view.get("kpis"), dict) else {}
-    for item in kpis.values():
-        if isinstance(item, dict):
-            if mark:
-                item["mark"] = mark
-            else:
-                item.pop("mark", None)
+    for key, item in kpis.items():
+        if not isinstance(item, dict):
+            continue
+        # Día del ciclo and Operaciones are not market figures.
+        if key in ("cycle", "trades") or not mark:
+            item.pop("mark", None)
+        else:
+            item["mark"] = mark
     for row in (view.get("positions") or {}).get("rows") or []:
         if isinstance(row, dict):
             row["stale_mark"] = not overlay
@@ -1300,8 +1302,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     clock = session_clock(env, now=now, flags=flags)
     currency = account.get("currency") or "USC"
     known = account.get("equity") if account.get("kind") in ("snapshot", "reader", "last") else None
-    day_moves = _transfer_amount(brakes.get("day_transfers")) + _transfer_amount(brakes.get("day_unreconciled"))
-    cycle_moves = _transfer_amount(brakes.get("cycle_transfers")) + _transfer_amount(brakes.get("cycle_unreconciled"))
+    day_moves = _transfer_amount(brakes.get("day_transfers"))
+    cycle_moves = _transfer_amount(brakes.get("cycle_transfers"))
     today_amount = None if known is None else (None if _money(brakes.get("day_base")) is None else known - _money(brakes["day_base"]) - day_moves)
     total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]) - cycle_moves)
     today_text, today_tone = _signed(today_amount, currency)

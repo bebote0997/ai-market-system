@@ -676,7 +676,7 @@ def _cycle_stats(view):
             f'{_stat("Tasa de acierto", stats.get("win_pct"))}'
             f'{_stat("Profit factor", stats.get("profit_factor"))}'
             f'{_stat("Expectativa", stats.get("expectancy_r"))}'
-            f'{_stat("n", count)}</div>{warn}')
+            f'{_stat("n", count)}{warn}</div>')
 
 
 def _history_page(view):
@@ -819,6 +819,8 @@ def _header_when(view):
         note = ""
         if view.get("reconcile") == "sin conciliar":
             note = '<span class="badge wait">sin conciliar</span>'
+        elif view.get("reconcile") == "aviso":
+            note = '<span class="badge wait">aviso de saldo</span>'
         elif view.get("reconcile") == "anomalia":
             note = '<span class="badge bad">anomalia de caja</span>'
         return (f'<p class="when">{_e(view["clock"])} {chip}{note}'

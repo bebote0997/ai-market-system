@@ -818,9 +818,20 @@ if (aifAgeLabel(aged).age !== 20) process.exit(6);
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
     def test_mobile_blank_row_is_an_article_in_the_browser(self):
+        import shutil
         import subprocess
-        chrome = "/usr/local/bin/google-chrome"
-        if not Path(chrome).is_file():
+        chrome = None
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+            chrome = shutil.which(name)
+            if chrome:
+                break
+        if chrome is None:
+            for path in ("/usr/bin/google-chrome", "/usr/local/bin/google-chrome",
+                         "/usr/bin/chromium", "/usr/bin/chromium-browser"):
+                if Path(path).is_file():
+                    chrome = path
+                    break
+        if not chrome:
             self.skipTest("headless Chrome is not on this runner")
         page = Path("/tmp/mini-row.html")
         live = (ROOT / "ui/static/liquid/live.js").resolve().as_uri()

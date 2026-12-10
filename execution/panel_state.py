@@ -10,8 +10,8 @@ import os
 
 from execution.daily_loss_limit import trading_pnl
 from execution.exness_brakes import (
-    ANOMALY_FLAG, DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, DAY_UNRECONCILED_FLAG,
-    START_FLAG, START_TRANSFERS_FLAG, START_UNRECONCILED_FLAG,
+    ANOMALY_FLAG, DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, NOTICE_FLAG,
+    START_FLAG, START_TRANSFERS_FLAG,
     USC_DAILY, USC_DRAWDOWN, _money)
 from execution.exness_sizing import InstrumentSpec, floating_pnl
 
@@ -211,7 +211,7 @@ def build_panel_state(*, at, seq, balance, equity_book, currency, day_base, brak
             "market_closed": market_closed,
             "halt": halt is True,
             "halt_reason": halt_reason if isinstance(halt_reason, str) and halt_reason else "none",
-            "reconcile": reconcile if reconcile in ("sin conciliar", "anomalia") else "none",
+            "reconcile": reconcile if reconcile in ("sin conciliar", "anomalia", "aviso") else "none",
         },
         "account": {
             "currency": code,
@@ -353,17 +353,21 @@ def snapshot_from_book(book, *, at, seq, store, cycle_at=None, market_closed=Fal
     brake_start = _stored_money(store, START_FLAG)
     day_transfers = _stored_money(store, DAY_TRANSFERS_FLAG) or Decimal(0)
     cycle_transfers = _stored_money(store, START_TRANSFERS_FLAG) or Decimal(0)
-    day_unreconciled = _stored_money(store, DAY_UNRECONCILED_FLAG) or Decimal(0)
-    cycle_unreconciled = _stored_money(store, START_UNRECONCILED_FLAG) or Decimal(0)
     anomaly = None
+    notice = None
     try:
         anomaly = store.get_flag(ANOMALY_FLAG) if store is not None else None
+        notice = store.get_flag(NOTICE_FLAG) if store is not None else None
     except Exception:  # noqa: BLE001
         anomaly = None
-    reconcile = "sin conciliar" if (day_unreconciled or cycle_unreconciled) else (
-        "anomalia" if isinstance(anomaly, str) and anomaly.startswith("{") else "none")
-    day_transfers = day_transfers + day_unreconciled
-    cycle_transfers = cycle_transfers + cycle_unreconciled
+        notice = None
+    # A jump with no cash deal is a notice. It stays inside P/L.
+    if isinstance(anomaly, str) and anomaly.startswith("{"):
+        reconcile = "anomalia"
+    elif isinstance(notice, str) and notice.startswith("{"):
+        reconcile = "aviso"
+    else:
+        reconcile = "none"
     daily = daily_limit if isinstance(daily_limit, Decimal) else (USC_DAILY if code == "USC" else Decimal("10"))
     drawdown = drawdown_limit if isinstance(drawdown_limit, Decimal) else (
         USC_DRAWDOWN if code == "USC" else Decimal("50"))

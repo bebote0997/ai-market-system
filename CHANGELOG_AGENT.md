@@ -10,7 +10,7 @@
 
 ## 2026-12-10 — transferencias reales, panel idéntico con el flag apagado, cuenta 2
 
-- La detección de transferencias solo corre con `AI_FLOOR_TRANSFER_DETECT=1`. Apagada, no se llama y no escribe. Encendida, un deal de caja cuenta solo si el balance se movió en el mismo sentido; si no, es una anomalía y no mueve el P/L. Un salto de balance sin deal de caja queda «sin conciliar» (fuera del P/L y de los frenos). Un −700 sin deal, aunque se repita a los 65 s, sigue aplanando. La frescura es solo la hora de la respuesta.
+- La detección de transferencias solo corre con `AI_FLOOR_TRANSFER_DETECT=1`. Apagada, no se llama y no escribe. Encendida, un deal de caja cuenta solo si el balance se movió en el mismo sentido; si no, es una anomalía y no mueve el P/L. Un salto de balance sin deal de caja se queda en el P/L y solo deja un aviso. Un −700 sin deal, aunque se repita a los 65 s, sigue aplanando. La frescura es solo la hora de la respuesta.
 - Si la bandera de transferencias no se puede leer, el freno usa 0 y evalúa igual que antes, incluido el cierre. No sale `equity_unavailable` sin aplanar.
 - Con `AI_FLOOR_PANEL_STATE` apagado, `apply_chart_feed` vuelve a ser el de main: casa por símbolo y reescribe solo el P/L, también si falta el ticket o la marca está vieja. El casamiento por ticket y el rechazo de marcas viejas corren solo con el flag en `1`.
 - `GET /panel/snapshot.json?cuenta=cuenta2` lee el libro de esa cuenta. `snapshot={}` no cae en la base de la cuenta 1. El bucle de 20 s no arranca mientras la instantánea sondea.

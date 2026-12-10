@@ -240,6 +240,18 @@ td .badge{display:block;width:max-content;margin:3px 0 0}
 button:disabled,[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
 .tip{position:fixed;z-index:6;background:#14324a;color:#fff;border-radius:8px;padding:6px 8px;font-size:12px;pointer-events:none}
 .hint.sample{font-weight:700}
+.kpi .label{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}
+.kpi .label .badge{margin-left:0;max-width:100%;font-size:9px;letter-spacing:.02em;line-height:1.35;padding:1px 5px}
+.mini .kv-row{align-items:flex-start}
+.mini .kv-row > span{white-space:nowrap;flex:none}
+.mini .kv-row b{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px;min-width:0}
+.mini .kv-row .badge{margin-left:0}
+.cycle-stats .hint.sample{grid-column:1 / -1;margin:4px 0 0}
+@media (min-width:901px){
+.cycle-stats{grid-template-columns:repeat(4,minmax(0,1fr));align-items:start}
+.card > .table-wrap{overflow-x:visible}
+.table-wrap th:last-child,.table-wrap td:last-child{white-space:normal;min-width:7.2rem;overflow-wrap:break-word}
+}
 @media (max-width:900px){
 .mob-when{display:flex;padding:0 2px 8px}
 }
