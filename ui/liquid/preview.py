@@ -78,7 +78,7 @@ def example_view(now=None):
         env={"AI_FLOOR_BROKER": "exness", "AI_FLOOR_EXNESS_STATE_DB_PATH": "/nonexistent/exness.db",
              "AI_FLOOR_EXNESS_RISK_CAP": "300", "AI_FLOOR_EXNESS_DAILY_LOSS_USD": "600",
              "AI_FLOOR_EXNESS_MAX_DRAWDOWN_USD": "3000",
-             "RENDER_INSTANCE_ID": "fase3demo01",
+             "RENDER_GIT_COMMIT": "c4e8d21a9b0c4f6e",
              "AI_FLOOR_EXNESS_REAL_EXECUTION": "1", "AI_FLOOR_EXNESS_REAL_CONFIRM": "EXNESS_REAL_AUTHORIZED"},
         now=now, flags=flags, snapshot=snapshot,
         health={"runtime_heartbeat": stamp, "scheduler": "RUNNING", "status": "ONLINE",
@@ -122,7 +122,7 @@ def shot_view(*, stale=False):
             "symbol": "USDJPY", "side": "Compra", "side_tone": "buy", "lots": "1.08",
             "entry": "161.175", "current": format_price(book_bid, "USDJPY"),
             "sl": "160.800", "tp": "162.300", "floating": text, "floating_tone": tone,
-            "ticket": "723463", "close": "sin datos",
+            "ticket": "723463", "close": "cierre 11:00 ET",
         }],
     }
     view["active"] = "1"
@@ -149,6 +149,25 @@ def shot_view(*, stale=False):
             "bid": format(quote_bid, "f"), "ask": format(quote_bid + Decimal("0.012"), "f")}},
     }
     view = apply_panel_state(view, json.dumps(snap), now)
+    pairs = (view.get("strategy") or {}).get("pairs") or []
+    if pairs:
+        pairs[0]["state"] = "En curso"
+        pairs[0]["tone"] = "run"
+        for item in pairs[1:]:
+            item["state"] = "sin señal hoy"
+            item["tone"] = "na"
+    from ui.i18n_es import datetime_et
+    from zoneinfo import ZoneInfo
+    local = now.astimezone(ZoneInfo("America/New_York"))
+    point = {
+        "at": datetime_et(now), "equity": format(equity, "f"), "text": money_line(equity, "USC"),
+        "epoch": str(int(now.timestamp())), "axis": f"{local.day:02d}/{local.month:02d}",
+        "y": f"{equity:,.2f}",
+    }
+    curve = view.get("curve") or {}
+    for block in [curve, *((curve.get("ranges") or {}).values())]:
+        if isinstance(block, dict) and block.get("state") == "ok" and isinstance(block.get("points"), list):
+            block["points"].append(dict(point))
     view["banner"] = BANNER
     view["shot_balance"] = format(balance, "f")
     view["shot_equity"] = format(equity, "f")

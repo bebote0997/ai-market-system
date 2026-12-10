@@ -454,8 +454,8 @@ def _observe_transfers(session, at):
 def _live_deal_source(session, at):
     """One live history read. A missing client is not a fresh source."""
     from datetime import timedelta
-    from execution.exness_brakes import DealSource
     from execution.combo_history import fetch_transfer_deals
+    from execution.exness_brakes import anchor_deal_source
     broker = getattr(session, "broker", None)
     transport = getattr(broker, "_transport", None) if broker is not None else None
     client = getattr(transport, "_client", None) if transport is not None else None
@@ -465,4 +465,6 @@ def _live_deal_source(session, at):
         rows, complete = fetch_transfer_deals(client, at - timedelta(days=2), at)
     except Exception:  # noqa: BLE001 - a failed read is a stale source
         return None
-    return DealSource(rows, at, live=True, complete=complete)
+    # The poll clock is not the response clock. Age is measured from this instant,
+    # or from the latest deal when that deal is older than the response.
+    return anchor_deal_source(rows, datetime.now(timezone.utc), complete=complete)

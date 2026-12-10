@@ -153,19 +153,20 @@ class TransferDetectTests(unittest.TestCase):
         self.assertTrue(calm.entry_allowed)
         self.assertFalse(calm.flatten)
 
-    def test_same_negative_residual_twice_sixty_seconds_apart(self):
+    def test_same_loss_twice_sixty_five_seconds_apart_still_trips_the_brake(self):
         brakes = _brakes()
         brakes.note_balance(BASE, _src([], T0), T0)
-        first = brakes.note_balance(Decimal("30750"), _src([], T0 + timedelta(seconds=5)),
+        first = brakes.note_balance(Decimal("30300"), _src([], T0 + timedelta(seconds=5)),
                                     T0 + timedelta(seconds=5))
         self.assertIsNone(first)
-        second = brakes.note_balance(Decimal("30750"), _src([], T0 + timedelta(seconds=70)),
+        second = brakes.note_balance(Decimal("30300"), _src([], T0 + timedelta(seconds=70)),
                                      T0 + timedelta(seconds=70))
-        self.assertEqual(second, Decimal("-250"))
-        again = brakes.note_balance(Decimal("30750"), _src([], T0 + timedelta(seconds=80)),
-                                    T0 + timedelta(seconds=80))
-        self.assertIsNone(again)
-        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("-250"))
+        self.assertIsNone(second)
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+        halted = brakes.evaluate(Decimal("30300"), "USC", T0 + timedelta(seconds=71))
+        self.assertFalse(halted.entry_allowed)
+        self.assertTrue(halted.flatten)
+        self.assertEqual(halted.reason, "daily_loss")
 
     def test_restart_and_backward_clock_do_not_invent_a_withdrawal(self):
         brakes = _brakes()
@@ -193,17 +194,29 @@ class TransferDetectTests(unittest.TestCase):
         found = brakes.note_balance(
             Decimal("35810"), _src([_deal(T0 + timedelta(seconds=2), "-190")], T0 + timedelta(seconds=5)),
             T0 + timedelta(seconds=5))
-        self.assertEqual(found, Decimal("5000"))
-        status = brakes.evaluate(Decimal("35810"), "USC", T0 + timedelta(seconds=6))
-        self.assertTrue(status.entry_allowed)
-        self.assertFalse(status.flatten)
+        self.assertIsNone(found)
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
 
-    def test_hidden_loss_inside_a_deposit_still_leaves_the_positive_residual(self):
+    def test_deposit_without_a_cash_deal_is_not_a_transfer(self):
         brakes = _brakes()
         brakes.note_balance(BASE, _src([], T0), T0)
         found = brakes.note_balance(Decimal("35810"), _src([], T0 + timedelta(seconds=5)),
                                     T0 + timedelta(seconds=5))
-        self.assertEqual(found, Decimal("4810"))
+        self.assertIsNone(found)
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+
+    def test_cash_deposit_leaves_the_hidden_loss(self):
+        from execution.daily_loss_limit import trading_pnl
+        brakes = _brakes()
+        brakes.note_balance(BASE, _src([], T0), T0)
+        cash = _deal(T0 + timedelta(seconds=2), "5000", typ="deposit", position_id=None)
+        found = brakes.note_balance(Decimal("35810"), _src([cash], T0 + timedelta(seconds=5)),
+                                    T0 + timedelta(seconds=5))
+        self.assertEqual(found, Decimal("5000"))
+        self.assertEqual(trading_pnl(Decimal("35810"), BASE, Decimal("5000")), Decimal("-190"))
+        status = brakes.evaluate(Decimal("35810"), "USC", T0 + timedelta(seconds=6))
+        self.assertTrue(status.entry_allowed)
+        self.assertFalse(status.flatten)
 
     def test_deal_without_position_id_still_explains_the_loss(self):
         brakes = _brakes()
@@ -248,6 +261,35 @@ class TransferDetectTests(unittest.TestCase):
         self.assertIsNone(found)
         self.assertTrue(any("TRANSFER_SOURCE_STALE" in line for line in logs.output))
         self.assertTrue(brakes.evaluate(Decimal("30300"), "USC", T0 + timedelta(seconds=6)).flatten)
+
+    def test_live_read_uses_the_response_clock_not_the_poll(self):
+        from execution.panel_state import _live_deal_source
+        old = datetime.now(timezone.utc) - timedelta(minutes=10)
+
+        class Client:
+            account_id = "acct"
+
+            def get_json(self, path):
+                return {"items": [{"id": "old", "type": "close", "profit": "-10",
+                                   "event_time": old.isoformat()}], "has_more": False}
+
+        class Session:
+            broker = type("B", (), {"_transport": type("T", (), {"_client": Client()})()})()
+
+        poll = datetime.now(timezone.utc)
+        source = _live_deal_source(Session(), poll)
+        self.assertIsNotNone(source)
+        self.assertLess(abs((source.fetched_at - old).total_seconds()), 1)
+        self.assertGreater((poll - source.fetched_at).total_seconds(), 60)
+        brakes = _brakes()
+        opened = poll - timedelta(minutes=30)
+        brakes.note_balance(BASE, _src([], opened), opened)
+        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
+            found = brakes.note_balance(Decimal("30300"), source, poll)
+        self.assertIsNone(found)
+        self.assertTrue(any("TRANSFER_SOURCE_STALE" in line for line in logs.output))
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+        self.assertTrue(brakes.evaluate(Decimal("30300"), "USC", T0 + timedelta(hours=2)).flatten)
 
 
 if __name__ == "__main__":

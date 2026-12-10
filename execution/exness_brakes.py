@@ -37,12 +37,10 @@ DAY_TRANSFERS_FLAG = "exness_brake_day_transfers"
 START_TRANSFERS_FLAG = "exness_brake_transfers"
 TRANSFER_IDS_FLAG = "exness_brake_transfer_ids"
 BALANCE_MARK_FLAG = "exness_brake_balance_mark"
-PENDING_FLAG = "exness_brake_transfer_pending"
 DEAL_IDS_FLAG = "exness_brake_seen_deals"
 DETECT_ENV = "AI_FLOOR_TRANSFER_DETECT"
 TRANSFER_MIN = Decimal("50")
 SOURCE_FRESH_SECONDS = 60
-STABLE_SECONDS = 60
 CASH_TYPES = frozenset({"balance", "withdrawal", "deposit", "credit", "transfer", "inout"})
 STATE_FLAG = "exness_brake_state"
 LINK_FLAG = "exness_link"
@@ -207,7 +205,24 @@ def _source_fresh(source, now):
     if not isinstance(fetched, datetime) or fetched.tzinfo is None or fetched.utcoffset() is None:
         return False
     age = (now - fetched.astimezone(timezone.utc)).total_seconds()
-    return 0 <= age <= SOURCE_FRESH_SECONDS
+    # A response a few seconds after the poll clock is still this reading.
+    return -5 <= age <= SOURCE_FRESH_SECONDS
+
+
+def anchor_deal_source(rows, received, *, complete):
+    """Freshness uses the API response clock, or the latest deal if that is older.
+
+    It does not reuse the poll's ``at``, which would make every read look new.
+    """
+    latest = None
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        stamp = _stamp(row.get("event_time") or row.get("create_time"))
+        if stamp is not None and (latest is None or stamp > latest):
+            latest = stamp
+    anchor = latest if latest is not None and latest < received else received
+    return DealSource(rows, anchor, live=True, complete=complete)
 
 
 def _is_cash(deal):
@@ -448,52 +463,16 @@ class ExnessBrakes:
                 seen.append(ident)
         self._store.set_flag(DEAL_IDS_FLAG, json.dumps(seen[-200:]))
 
-    def _pending(self):
-        try:
-            raw = self._store.get_flag(PENDING_FLAG)
-        except Exception:  # noqa: BLE001
-            return None
-        if not isinstance(raw, str) or not raw.startswith("{"):
-            return None
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            return None
-        if not isinstance(parsed, dict):
-            return None
-        amount = _money(parsed.get("amount"))
-        first = _stamp(parsed.get("first"))
-        count = parsed.get("n")
-        if amount is None or first is None or not isinstance(count, int):
-            return None
-        return {"amount": amount, "first": first, "n": count}
-
-    def _same_pending(self, residual, now):
-        """True when this negative residual has already been seen at least 60 s ago."""
-        pending = self._pending()
-        if pending is None or pending["amount"] != residual:
-            self._store.set_flag(PENDING_FLAG, json.dumps(
-                {"amount": format(residual, "f"), "first": now.astimezone(timezone.utc).isoformat(), "n": 1},
-                separators=(",", ":")))
-            return False
-        count = pending["n"] + 1
-        self._store.set_flag(PENDING_FLAG, json.dumps(
-            {"amount": format(residual, "f"), "first": pending["first"].astimezone(timezone.utc).isoformat(),
-             "n": count},
-            separators=(",", ":")))
-        return count >= 2 and (now - pending["first"]).total_seconds() >= STABLE_SECONDS
-
     def _close_window(self, balance, now, ids):
         self._remember_deals(ids)
-        self._store.set_flag(PENDING_FLAG, None)
         _write_mark(self._store, balance, now)
 
     def note_balance(self, balance, source, now):
-        """Balance change minus live trading P/L. Off, or a stale source, writes nothing.
+        """Balance change versus live deals. Off, or a stale source, writes nothing new.
 
-        A deposit (positive residual) of at least 50 USC may be recorded. A withdrawal is
-        recorded only when a cash deal confirms it, or the same residual is seen twice at
-        least 60 s apart. Anything else stays inside the loss, so the brake still sees it.
+        Only an explicit cash deal (deposit, withdrawal, balance) is a transfer, and only
+        for that deal's amount. Whatever is left over stays P/L. A drop with no cash deal
+        is a loss, even if the same drop is still there a minute later.
         """
         if not transfer_detect_enabled():
             return None
@@ -514,24 +493,20 @@ class ExnessBrakes:
             return None
         trading, cash, ids = _window_sums(source.deals, start, now, set(self._seen_deals()))
         change = balance - previous_balance
-        residual = change - trading
-        if residual > 0 and trading < 0 and change < TRANSFER_MIN:
+        # The book has not caught up with a trading loss yet. Keep the window open.
+        if trading < 0 and change > trading and change < TRANSFER_MIN:
             return None
-        if abs(residual) < TRANSFER_MIN:
+        if abs(cash) < TRANSFER_MIN:
             self._close_window(balance, now, ids)
             return None
-        if residual < 0:
-            confirmed = cash < 0 and abs(cash - residual) < TRANSFER_MIN
-            if not confirmed and not self._same_pending(residual, now):
-                return None
-        ident = transfer_identity(start, previous_balance, balance, residual)
+        ident = transfer_identity(start, previous_balance, balance, cash)
         if ident in self._seen_transfer_ids():
             self._close_window(balance, now, ids)
             return None
-        self.record_transfer(residual, now, transfer_id=ident)
-        LOG.info("component=exness event=TRANSFER_DETECTED amount=%s id=%s", format(residual, "f"), ident)
+        self.record_transfer(cash, now, transfer_id=ident)
+        LOG.info("component=exness event=TRANSFER_DETECTED amount=%s id=%s", format(cash, "f"), ident)
         self._close_window(balance, now, ids)
-        return residual
+        return cash
 
 
 def _stored(store, key):

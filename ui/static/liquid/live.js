@@ -92,7 +92,13 @@ function aifPositionFields(snap, ticket) {
   return {};
 }
 
-function aifBlankRow(ticket, snap) {
+function aifFieldText(info, show, name) {
+  if (name === "mark") return String(show.mark || info.mark || "");
+  if (name === "floating") return String(show.floating || info.floating || "");
+  return String(info[name] || "");
+}
+
+function aifBlankTableRow(ticket, snap) {
   var info = aifPositionFields(snap, ticket);
   var show = (snap && snap.display && snap.display.positions && snap.display.positions[ticket]) || {};
   var fields = ["symbol", "side", "lots", "entry", "mark", "sl", "tp", "floating"];
@@ -101,23 +107,58 @@ function aifBlankRow(ticket, snap) {
   fields.forEach(function (name) {
     var td = document.createElement("td");
     if (name !== "symbol" && name !== "side") td.className = "num";
-    var text = "";
-    if (name === "mark") text = show.mark || info.mark || "";
-    else if (name === "floating") text = show.floating || info.floating || "";
-    else text = info[name] || "";
+    var text = aifFieldText(info, show, name);
     if (name === "mark" || name === "floating") {
       var span = document.createElement("span");
       span.setAttribute("data-bind", "pos." + ticket + "." + name);
       span.setAttribute("data-ticket", ticket);
-      span.textContent = String(text);
+      span.textContent = text;
       if (name === "floating") span.className = "pl-pill " + aifTone(text);
       td.appendChild(span);
     } else {
-      td.textContent = String(text);
+      td.textContent = text;
     }
     tr.appendChild(td);
   });
   return tr;
+}
+
+function aifBlankCard(ticket, snap) {
+  var info = aifPositionFields(snap, ticket);
+  var show = (snap && snap.display && snap.display.positions && snap.display.positions[ticket]) || {};
+  var article = document.createElement("article");
+  article.className = "mini";
+  article.setAttribute("data-ticket", ticket);
+  var header = document.createElement("header");
+  header.textContent = [info.symbol, info.side].filter(Boolean).join(" ");
+  article.appendChild(header);
+  ["lots", "entry", "mark", "sl", "tp", "floating"].forEach(function (name) {
+    var line = document.createElement("div");
+    line.className = "kv-row";
+    var label = document.createElement("span");
+    label.textContent = { lots: "Lotes", entry: "Entrada", mark: "Precio actual", sl: "SL", tp: "TP", floating: "P/L flotante" }[name];
+    var value = document.createElement("b");
+    var text = aifFieldText(info, show, name);
+    if (name === "mark" || name === "floating") {
+      var span = document.createElement("span");
+      span.setAttribute("data-bind", "pos." + ticket + "." + name);
+      span.setAttribute("data-ticket", ticket);
+      span.textContent = text;
+      if (name === "floating") span.className = "pl-pill " + aifTone(text);
+      value.appendChild(span);
+    } else {
+      value.textContent = text;
+    }
+    line.appendChild(label);
+    line.appendChild(value);
+    article.appendChild(line);
+  });
+  return article;
+}
+
+function aifBlankRow(ticket, snap, parent) {
+  var table = parent && parent.tagName === "TBODY";
+  return table ? aifBlankTableRow(ticket, snap) : aifBlankCard(ticket, snap);
 }
 
 function aifAgedSnapshot(snap, nowMs, receivedAt) {
@@ -209,6 +250,16 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
     }
   }
 
+  function aifPlaceRow(parent, ticket, snap, displayRow) {
+    var sample = parent.querySelector("[data-ticket]");
+    if (sample) {
+      var node = sample.cloneNode(true);
+      fillClone(node, ticket, displayRow);
+      return node;
+    }
+    return aifBlankRow(ticket, snap, parent);
+  }
+
   function syncSlot(slot, snap) {
     var rows = (snap.display && snap.display.positions) || {};
     var want = Object.keys(rows).map(safeTicket).filter(Boolean);
@@ -222,16 +273,11 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
       });
     });
     plan.add.forEach(function (ticket) {
-      var sample = holders(slot)[0];
-      var parent = slot.querySelector("tbody") || slot.querySelector(".row-cards") || slot;
-      var node;
-      if (sample) {
-        node = sample.cloneNode(true);
-        fillClone(node, ticket, rows[ticket]);
-      } else {
-        node = aifBlankRow(ticket, snap);
-      }
-      parent.appendChild(node);
+      var tbody = slot.querySelector("tbody");
+      var cards = slot.querySelector(".row-cards");
+      if (tbody) tbody.appendChild(aifPlaceRow(tbody, ticket, snap, rows[ticket]));
+      if (cards) cards.appendChild(aifPlaceRow(cards, ticket, snap, rows[ticket]));
+      if (!tbody && !cards) slot.appendChild(aifBlankCard(ticket, snap));
     });
     slot.setAttribute("data-tickets", want.join("|"));
   }

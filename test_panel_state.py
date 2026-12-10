@@ -502,7 +502,8 @@ class PolishTests(unittest.TestCase):
             Decimal(stale["shot_balance"]) + Decimal(stale["shot_floating"]))
         stale_html = fragment(stale)
         self.assertIn("desincronizado", stale_html)
-        self.assertIn(">stale<", stale_html)
+        self.assertIn(">Desactualizado<", stale_html)
+        self.assertNotIn(">stale<", stale_html)
         self.assertIn('data-state="stale"', stale_html)
         self.assertIn("diciembre", stale["clock"])
         equity = _usc(view["kpis"]["equity"])
@@ -665,16 +666,25 @@ class ReviewFixesTests(unittest.TestCase):
                 "event_time": (start - timedelta(minutes=1)).isoformat(),
                 "profit": "999",
             }]
+            unexplained = brakes.note_balance(
+                BASE + Decimal("598.10"), DealSource(deals, NOW, live=True), NOW)
+            self.assertIsNone(unexplained)
+            self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+            cash = ExnessBrakes.from_env(MemoryFlags(), {})
+            cash.evaluate(BASE, "USC", NOW)
+            cash.note_balance(BASE, DealSource([], start, live=True), start)
+            deposit = {"type": "deposit", "profit": "500", "position_id": None,
+                       "event_time": (start + timedelta(minutes=1)).isoformat()}
             with self.assertLogs("ai_floor.exness", level="INFO") as logs:
-                residual = brakes.note_balance(
-                    BASE + Decimal("598.10"), DealSource(deals, NOW, live=True), NOW)
+                residual = cash.note_balance(
+                    BASE + Decimal("598.10"), DealSource([deposit, deals[0]], NOW, live=True), NOW)
             self.assertEqual(residual, Decimal("500"))
             self.assertTrue(any("TRANSFER_DETECTED" in line for line in logs.output))
-            self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
-            again = brakes.note_balance(
-                BASE + Decimal("598.10"), DealSource(deals, NOW, live=True), NOW)
+            self.assertEqual(cash._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
+            again = cash.note_balance(
+                BASE + Decimal("598.10"), DealSource([deposit, deals[0]], NOW, live=True), NOW)
             self.assertIsNone(again)
-            self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
+            self.assertEqual(cash._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
             dust = ExnessBrakes.from_env(MemoryFlags(), {})
             dust.evaluate(BASE, "USC", NOW)
             dust.note_balance(BASE, DealSource([], start, live=True), start)

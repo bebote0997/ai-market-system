@@ -14,7 +14,7 @@ import re
 
 from execution.exness_brakes import LIVE_FLAG, USC_DAILY, USC_DRAWDOWN, _money
 from execution.session_combo import FIX_SYMBOLS, LONDON, LONDON_SYMBOL, NY, fix_key, london_key
-from ui.exness_present import LABEL, OFF_SAFETY, broker_is_exness, brake_view, clock_line, live_badge, money_line, read_account, session_clock
+from ui.exness_present import LABEL, OFF_SAFETY, broker_is_exness, brake_view, live_badge, money_line, read_account, session_clock
 from ui.i18n_es import datetime_et, long_date_et
 
 MISSING = "sin datos"
@@ -524,7 +524,7 @@ def _strategy(legs, now):
     close_state, close_tone = _close_pill(london_leg, now)
     limit_state, limit_tone = _limit_pill(london_leg)
     fix_state, fix_tone = _pill(fix_leg)
-    usdjpy_state, usdjpy_tone = _pill(london_leg)
+    usdjpy_state, usdjpy_tone = ("sin señal hoy", "na") if london_leg is None else _pill(london_leg)
     return {
         "now": long_date_et(now), "london": london, "fix": fix,
         "steps": [
@@ -731,7 +731,7 @@ def _close_pill(leg, now):
 
 def _pair(fix, symbol):
     if not isinstance(fix, dict):
-        return {"symbol": symbol, "state": MISSING, "tone": "na"}
+        return {"symbol": symbol, "state": "sin señal hoy", "tone": "na"}
     own = fix.get("symbol")
     status = fix.get("status")
     if status == "skipped" and not own:
@@ -1427,7 +1427,7 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
             "today": _kpi(today_text, "Respecto a la base del día" if today_amount is not None else MISSING, today_tone),
             "total": _kpi(total_text, "Desde el inicio del ciclo" if total_amount is not None else MISSING, total_tone,
                           note=prior_history_note(flags, currency)),
-            "cycle": _kpi(f"Día {shown_day} de 30", clock_line(clock), ""),
+            "cycle": _kpi(f"Día {shown_day} de 30", "Ciclo de 30 días", ""),
             "trades": _kpi(trades, "Operaciones del ciclo"),
         },
         "cycle_pct": cycle_pct, "active": "0" if positions["state"] == "closed" else (MISSING if positions["state"] == "sin datos" else str(len(positions["rows"]))),

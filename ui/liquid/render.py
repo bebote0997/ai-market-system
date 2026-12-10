@@ -5,6 +5,10 @@ import json
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from html import escape
+
+from ui.i18n_es import STATUS as _STATUS
+
+_DIVERGED = _STATUS["STALE"]
 from pathlib import Path
 
 from execution.chart_cache import DEFAULT_TIMEFRAME, TIMEFRAMES, chart_symbols
@@ -249,7 +253,7 @@ def _kpi(label, item, key=""):
     note = f'<div class="hint">{_e(item["note"])}</div>' if item.get("note") else ""
     marker = f' data-kpi="{_e(key)}"' if key else ""
     bind = f' data-bind="kpi.{_e(key)}"' if key else ""
-    mark = '<span class="badge wait">stale</span>' if item.get("mark") == "stale" else ""
+    mark = f'<span class="badge wait">{_e(_DIVERGED)}</span>' if item.get("mark") == "stale" else ""
     return (f'<article class="card kpi"{marker}><div class="label">{_e(label)}{mark}</div>'
             f'<div class="value {tone}"{bind}>{_value(item.get("main") or item["text"])}</div>{minor}'
             f'<div class="hint">{_e(item["sub"])}</div>{note}</article>')
@@ -279,7 +283,7 @@ def _mark_cell(row):
     price = _history_price(row.get("current"), row.get("symbol"))
     badge = '<span class="badge bad">desincronizado</span>' if row.get("desync") else ""
     if row.get("stale_mark"):
-        badge += '<span class="badge wait">stale</span>'
+        badge += f'<span class="badge wait">{_e(_DIVERGED)}</span>'
     return (f'<span data-live-field="current" data-ticket="{_e(row["ticket"])}" '
             f'data-bind="pos.{_e(row["ticket"])}.mark">{_e(price)}</span>{badge}')
 
@@ -637,7 +641,7 @@ def _positions_body(view):
                     value = _history_price(value, row.get("symbol"))
                     badge = '<span class="badge bad">desincronizado</span>' if row.get("desync") else ""
                     if row.get("stale_mark"):
-                        badge += '<span class="badge wait">stale</span>'
+                        badge += f'<span class="badge wait">{_e(_DIVERGED)}</span>'
                     lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>{badge}')
                     continue
                 elif label in ("Entrada", "SL", "TP"):
