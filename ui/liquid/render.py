@@ -279,13 +279,19 @@ def _td(value, desk=False, num=False):
     return f"<td{klass}>{value}</td>"
 
 
+def _price_badge(row):
+    """One badge. A desynced price already says the mark is not the live one."""
+    if row.get("desync"):
+        return '<span class="badge bad">desincronizado</span>'
+    if row.get("stale_mark"):
+        return f'<span class="badge wait">{_e(_DIVERGED)}</span>'
+    return ""
+
+
 def _mark_cell(row):
     price = _history_price(row.get("current"), row.get("symbol"))
-    badge = '<span class="badge bad">desincronizado</span>' if row.get("desync") else ""
-    if row.get("stale_mark"):
-        badge += f'<span class="badge wait">{_e(_DIVERGED)}</span>'
     return (f'<span data-live-field="current" data-ticket="{_e(row["ticket"])}" '
-            f'data-bind="pos.{_e(row["ticket"])}.mark">{_e(price)}</span>{badge}')
+            f'data-bind="pos.{_e(row["ticket"])}.mark">{_e(price)}</span>{_price_badge(row)}')
 
 
 def _pl_html(row):
@@ -639,10 +645,7 @@ def _positions_body(view):
                     extra = (f' data-live-field="current" data-ticket="{_e(row["ticket"])}" '
                              f'data-bind="pos.{_e(row["ticket"])}.mark"')
                     value = _history_price(value, row.get("symbol"))
-                    badge = '<span class="badge bad">desincronizado</span>' if row.get("desync") else ""
-                    if row.get("stale_mark"):
-                        badge += f'<span class="badge wait">{_e(_DIVERGED)}</span>'
-                    lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>{badge}')
+                    lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>{_price_badge(row)}')
                     continue
                 elif label in ("Entrada", "SL", "TP"):
                     value = _history_price(value, row.get("symbol"))

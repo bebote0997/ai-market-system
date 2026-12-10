@@ -365,8 +365,14 @@ class ExnessBrakes:
         if cycle_transfers is None:
             cycle_transfers = Decimal(0)
         # A jump with no cash deal stays in P/L. It is a notice, not an offset.
+        # A later naked loss is not hidden by an open deposit-sized credit.
         day_pnl = trading_pnl(equity, day_open, day_transfers)
         cycle_pnl = trading_pnl(equity, start, cycle_transfers)
+        if detect:
+            credit, naked = self._notice_parts()
+            if credit > 0 and naked > 0:
+                day_pnl = trading_pnl(equity, day_open, day_transfers + credit)
+                cycle_pnl = trading_pnl(equity, start, cycle_transfers + credit)
         if day_pnl is None or cycle_pnl is None:
             return BrakeStatus(False, False, "equity_unavailable")
         if day_pnl <= -daily_limit:
@@ -466,9 +472,9 @@ class ExnessBrakes:
     def note_balance(self, balance, source, now):
         """Balance change versus live deals. Off, or a stale source, writes nothing new.
 
-        Only an explicit cash deal (deposit, withdrawal, balance) is a transfer, and only
-        for that deal's amount when the balance moved the same way. A jump with no cash
-        deal stays P/L and raises a notice. A drop with no cash deal is a loss.
+        Only an explicit cash deal is a transfer. A jump with no cash deal stays in P/L,
+        raises a notice and blocks new entries. It does not close a position or move SL/TP.
+        A later cash deal for that amount reconciles it. A drop with no cash deal is a loss.
         """
         if not transfer_detect_enabled():
             return None
@@ -494,6 +500,9 @@ class ExnessBrakes:
             return None
         moved = change - trading
         if abs(cash) >= TRANSFER_MIN:
+            if abs(moved) <= CASH_TOLERANCE and self._cash_explains_notice(cash):
+                self._reconcile_cash(cash, now, start, previous_balance, balance, ids)
+                return cash
             if abs(moved) <= CASH_TOLERANCE or (moved > 0) != (cash > 0) or abs(moved) < TRANSFER_MIN:
                 self._store.set_flag(ANOMALY_FLAG, json.dumps(
                     {"amount": format(cash, "f"), "at": now.astimezone(timezone.utc).isoformat()},
@@ -506,17 +515,103 @@ class ExnessBrakes:
             if ident not in self._seen_transfer_ids():
                 self.record_transfer(cash, now, transfer_id=ident)
                 LOG.info("component=exness event=TRANSFER_DETECTED amount=%s id=%s", format(cash, "f"), ident)
+            self._clear_matched_notice(cash, now)
             self._close_window(balance, now, ids)
             return cash
-        if moved >= TRANSFER_MIN:
-            self._store.set_flag(NOTICE_FLAG, json.dumps(
-                {"amount": format(moved, "f"), "at": now.astimezone(timezone.utc).isoformat()},
-                separators=(",", ":")))
+        if abs(moved) >= TRANSFER_MIN:
+            self._note_jump(moved, now)
             LOG.info("component=exness event=TRANSFER_UNRECONCILED amount=%s", format(moved, "f"))
             self._close_window(balance, now, ids)
             return None
         self._close_window(balance, now, ids)
         return None
+
+    def entry_block_reason(self):
+        """Why a new entry is refused. None when the flag is off or the book is reconciled.
+
+        This does not flatten and does not touch an open position, its stop or its target.
+        """
+        if not transfer_detect_enabled():
+            return None
+        credit, naked = self._notice_parts()
+        if credit == 0 and naked == 0:
+            return None
+        return "balance_unreconciled"
+
+    def refuse_new_entry(self):
+        """Log and return the entry block. Does not close, and does not move SL or TP."""
+        reason = self.entry_block_reason()
+        if reason:
+            LOG.warning("component=exness event=ORDER_REFUSED reason=%s", reason)
+        return reason
+
+    def clear_unreconciled(self):
+        """Operator clear when the cash deal never arrives. Also write LIBRO_AJUSTES, outside the DB."""
+        self._store.set_flag(NOTICE_FLAG, None)
+        LOG.info("component=exness event=BALANCE_UNRECONCILED_CLEARED actor=operator")
+
+    def _notice_parts(self):
+        try:
+            raw = self._store.get_flag(NOTICE_FLAG)
+        except Exception:  # noqa: BLE001
+            return Decimal(0), Decimal(0)
+        if not isinstance(raw, str) or not raw.startswith("{"):
+            return Decimal(0), Decimal(0)
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return Decimal(0), Decimal(0)
+        if not isinstance(parsed, dict):
+            return Decimal(0), Decimal(0)
+        credit = _money(parsed.get("credit"))
+        naked = _money(parsed.get("naked_loss")) or Decimal(0)
+        if credit is None and parsed.get("amount") is not None:
+            amount = _money(parsed.get("amount")) or Decimal(0)
+            credit = amount if amount > 0 else Decimal(0)
+        if credit is None:
+            credit = Decimal(0)
+        return credit, naked
+
+    def _write_notice(self, credit, naked, now):
+        if credit == 0 and naked == 0:
+            self._store.set_flag(NOTICE_FLAG, None)
+            return
+        self._store.set_flag(NOTICE_FLAG, json.dumps(
+            {"credit": format(credit, "f"), "naked_loss": format(naked, "f"),
+             "at": now.astimezone(timezone.utc).isoformat()},
+            separators=(",", ":")))
+
+    def _note_jump(self, moved, now):
+        credit, naked = self._notice_parts()
+        if moved > 0:
+            credit += moved
+        else:
+            naked += abs(moved)
+        self._write_notice(credit, naked, now)
+
+    def _cash_explains_notice(self, cash):
+        credit, naked = self._notice_parts()
+        if cash > 0 and credit > 0 and abs(credit - cash) <= CASH_TOLERANCE:
+            return True
+        return cash < 0 and naked > 0 and credit == 0 and abs(naked - abs(cash)) <= CASH_TOLERANCE
+
+    def _clear_matched_notice(self, cash, now):
+        credit, naked = self._notice_parts()
+        if cash > 0 and credit > 0 and abs(credit - cash) <= CASH_TOLERANCE:
+            credit = Decimal(0)
+        elif cash < 0 and naked > 0 and abs(naked - abs(cash)) <= CASH_TOLERANCE:
+            naked = Decimal(0)
+        else:
+            return
+        self._write_notice(credit, naked, now)
+
+    def _reconcile_cash(self, cash, now, start, previous_balance, balance, ids):
+        ident = transfer_identity(start, previous_balance, balance, cash)
+        if ident not in self._seen_transfer_ids():
+            self.record_transfer(cash, now, transfer_id=ident)
+        self._clear_matched_notice(cash, now)
+        self._close_window(balance, now, ids)
+        LOG.info("component=exness event=TRANSFER_RECONCILED amount=%s", format(cash, "f"))
 
 
 def _stored(store, key):

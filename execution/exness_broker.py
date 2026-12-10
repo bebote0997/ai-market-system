@@ -362,6 +362,9 @@ class ExnessBroker:
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return "friday_close_window"
+        blocked = self._brakes.entry_block_reason()
+        if blocked:
+            return blocked
         brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
                                       again.balance.currency if again.balance else None, now)
         if not brake.entry_allowed:
@@ -477,6 +480,9 @@ class ExnessBroker:
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return self._refuse(client_id, "friday_close_window")
+        blocked = self._brakes.refuse_new_entry()
+        if blocked:
+            return SubmitResult(REJECTED, client_id, reason=blocked)
         brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
                                       again.balance.currency if again.balance else None, now)
         if not brake.entry_allowed:

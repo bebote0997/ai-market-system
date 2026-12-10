@@ -354,6 +354,57 @@ class TransferDetectTests(unittest.TestCase):
         self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
         self.assertTrue(brakes.evaluate(Decimal("30300"), "USC", T0 + timedelta(hours=2)).flatten)
 
+    def test_deposit_without_a_deal_then_a_real_loss_still_flattens(self):
+        """Case R: +5000 with no cash deal, then −700 with no deal. The loss still flattens."""
+        from execution.exness_brakes import HALT_FLAG, NOTICE_FLAG
+        brakes = _brakes()
+        brakes.note_balance(BASE, _src([], T0), T0)
+        brakes.note_balance(Decimal("36000"), _src([], T0 + timedelta(seconds=5)), T0 + timedelta(seconds=5))
+        self.assertEqual(brakes.entry_block_reason(), "balance_unreconciled")
+        self.assertIsNone(brakes._store.get_flag(HALT_FLAG))
+        with self.assertLogs("ai_floor.exness", level="WARNING") as logs:
+            self.assertEqual(brakes.refuse_new_entry(), "balance_unreconciled")
+        self.assertTrue(any("ORDER_REFUSED reason=balance_unreconciled" in line for line in logs.output))
+        self.assertIsNone(brakes._store.get_flag(HALT_FLAG))
+        brakes.note_balance(Decimal("35300"), _src([], T0 + timedelta(seconds=15)), T0 + timedelta(seconds=15))
+        self.assertIn("5000", brakes._store.get_flag(NOTICE_FLAG) or "")
+        halted = brakes.evaluate(Decimal("35300"), "USC", T0 + timedelta(seconds=16))
+        self.assertTrue(halted.flatten)
+        self.assertEqual(halted.reason, "daily_loss")
+        self.assertEqual(brakes.entry_block_reason(), "balance_unreconciled")
+
+    def test_late_cash_deal_reconciles_and_unblocks_entries(self):
+        from execution.daily_loss_limit import trading_pnl
+        brakes = _brakes()
+        brakes.note_balance(BASE, _src([], T0), T0)
+        brakes.note_balance(Decimal("36000"), _src([], T0 + timedelta(seconds=5)), T0 + timedelta(seconds=5))
+        self.assertEqual(brakes.entry_block_reason(), "balance_unreconciled")
+        cash = _deal(T0 + timedelta(seconds=12), "5000", typ="deposit", position_id=None)
+        cash["deal_id"] = "cash5000"
+        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
+            found = brakes.note_balance(
+                Decimal("36000"), _src([cash], T0 + timedelta(seconds=15)), T0 + timedelta(seconds=15))
+        self.assertEqual(found, Decimal("5000"))
+        self.assertTrue(any("TRANSFER_RECONCILED" in line for line in logs.output))
+        self.assertIsNone(brakes.entry_block_reason())
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("5000"))
+        self.assertEqual(trading_pnl(Decimal("36000"), BASE, Decimal("5000")), Decimal(0))
+        status = brakes.evaluate(Decimal("36000"), "USC", T0 + timedelta(seconds=16))
+        self.assertTrue(status.entry_allowed)
+        self.assertFalse(status.flatten)
+
+    def test_operator_clear_unblocks_without_a_cash_deal(self):
+        brakes = _brakes()
+        brakes.note_balance(BASE, _src([], T0), T0)
+        brakes.note_balance(Decimal("36000"), _src([], T0 + timedelta(seconds=5)), T0 + timedelta(seconds=5))
+        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
+            brakes.clear_unreconciled()
+        self.assertTrue(any("BALANCE_UNRECONCILED_CLEARED" in line for line in logs.output))
+        self.assertIsNone(brakes.entry_block_reason())
+        status = brakes.evaluate(Decimal("36000"), "USC", T0 + timedelta(seconds=6))
+        self.assertTrue(status.entry_allowed)
+        self.assertFalse(status.flatten)
+
 
 if __name__ == "__main__":
     unittest.main()
