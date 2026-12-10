@@ -11,7 +11,7 @@ import signal
 import time
 
 from execution.account2_run import execute_signal
-from execution.account_env import MODE, child_environ, signal_path
+from execution.account_env import MODE, child_environ, flatten_disabled, signal_path
 from execution.combo_signal import load, signal_fresh
 from execution.manual_close import (clear_operator_stop, drain_one, flatten_open, mark_operator_stop,
                                     quote_from_broker, should_flatten, stop_requested)
@@ -190,10 +190,14 @@ def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
         pass
     session = open_session(env, transport=transport, clock=clock)
     prepare_boot(env)
-    if stop_requested(env):
+    # A marker with flatten still armed means stay down (no second flatten).
+    # Flatten disabled keeps the loop, but only for exits.
+    if stop_requested(env) and not flatten_disabled(env):
         if session is not None:
             on_deploy_stop(env, session.broker, alert=getattr(session, "on_alert", None))
         return session
+    if stop_requested(env):
+        env[MODE] = "exits"
     sleeper = time.sleep if sleep is None else sleep
 
     def now():
@@ -204,7 +208,7 @@ def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
 
     done = 0
     while not stop:
-        if stop_requested(env) and session is not None:
+        if stop_requested(env) and session is not None and not flatten_disabled(env):
             mark_operator_stop(env)
             alert = getattr(session, "on_alert", None)
             closed = stop_and_flatten(env, session.broker, alert=alert, now=now())
@@ -212,6 +216,8 @@ def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
                 clear_operator_stop(env)
                 break
         elif session is not None:
+            if stop_requested(env):
+                env[MODE] = "exits"
             run_once(env, session, now=now())
         done += 1
         if stop or (cycles is not None and done >= cycles):

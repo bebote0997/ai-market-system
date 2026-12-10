@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-10 — con la parada y sin aplanar, la cuenta 2 sigue cerrando
+
+- Si `cuenta2_stop.request` está y `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0`, el bucle no se sale: sigue en salidas (cierre manual, 11:00 ET, 30 min) y no abre. El supervisor no arranca otro proceso ni aplana.
+- Para volver a operar: borrar `cuenta2_stop.request` y reiniciar el servicio en Render.
+- `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío. El hijo usa `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. No se documenta un número de producción.
+
+
 ## 2026-12-09 — la parada de la cuenta 2 no se relanza
 
 - `cuenta2_stop.request` se queda después de aplanar. El supervisor no vuelve a arrancar mientras el archivo exista, y un arranque con el archivo presente no opera ni aplana. Un SIGTERM de deploy no aplana y no crea el archivo. El archivo no es un enlace, y se crea con modo 0600.

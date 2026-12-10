@@ -132,7 +132,7 @@ def child_environ(base):
     # account2_state_path refuse every close, flatten and signal mark.
     out.pop("AI_FLOOR_EXNESS_STATE_DB_PATH_2", None)
     out.pop("AI_FLOOR_DB_PATH", None)
-    # Empty ``_2`` keeps cuenta 1's cap. Both empty use the code default (100 USC).
+    # Empty ``_2`` keeps cuenta 1's cap. Both empty use the currency default in code.
     if not _text(out, "AI_FLOOR_EXNESS_RISK_CAP"):
         parent_cap = _text(base, "AI_FLOOR_EXNESS_RISK_CAP")
         if parent_cap:

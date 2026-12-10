@@ -893,6 +893,110 @@ class RealBrokerReviewTests(unittest.TestCase):
             self.assertEqual(len([item for item in fake.commands if item.kind == "CLOSE"]), before)
             self.assertTrue(marker.is_file())
 
+    def test_n17_marker_without_flatten_keeps_time_and_manual_exits(self):
+        import signal as signal_mod
+        from execution.exness_brakes import SqliteFlags
+        from execution.exness_transport import Position
+        from execution.manual_close import stop_request_path, write_stop_request
+        from runtime.cuenta2_runner import main
+        from runtime.cuenta2_supervisor import Account2Slot
+        when = WHEN
+        london_exit = datetime(2026, 12, 16, 16, 1, tzinfo=timezone.utc)
+
+        class Clock:
+            def __init__(self):
+                self.at = when
+
+            def __call__(self):
+                return self.at
+
+        with tempfile.TemporaryDirectory() as folder:
+            child, parent = self._child(folder, AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP="0")
+            self.assertEqual(child["AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP"], "0")
+            clock = Clock()
+            fake = self._book(clock)
+            self._ticks(fake, when)
+            fake.positions.append(Position(
+                "41", "EURUSD", "SHORT", Decimal("0.01"), Decimal("1.10000"), Decimal("1.10300"),
+                Decimal("1.09400"), "combo-fix-2026-12-16-EURUSD", when, -2.0))
+            fake.positions.append(Position(
+                "42", "USDJPY", "SHORT", Decimal("0.01"), Decimal("157.150"), Decimal("157.250"),
+                Decimal("156.950"), "combo-lon-2026-12-16-SHORT", when, -3.0))
+            store = SqliteFlags(child["AI_FLOOR_EXNESS_STATE_DB_PATH"])
+            store.set_flag("combo_fix_2026-12-16", json.dumps({
+                "status": "filled", "exited": False, "position_id": "41", "symbol": "EURUSD",
+                "side": "SHORT", "client_id": "combo-fix-2026-12-16-EURUSD",
+                "exit_at": "2026-12-16T20:00:00+00:00", "opened_at": when.isoformat(),
+                "stop": "1.10300", "target": "1.09400", "entry": "1.10000"}))
+            store.set_flag("combo_lon_2026-12-16", json.dumps({
+                "status": "filled", "exited": False, "position_id": "42", "symbol": "USDJPY",
+                "side": "SHORT", "client_id": "combo-lon-2026-12-16-SHORT",
+                "exit_at": "2026-12-16T16:00:00+00:00", "opened_at": when.isoformat(),
+                "stop": "157.250", "target": "156.950", "entry": "157.150"}))
+            self.assertEqual(enqueue(child, ticket="41", request_id="d" * 32, now=when)["status"], "queued")
+            self.assertTrue(write_stop_request(parent))
+            publish(signal_path(child), {
+                "signal_id": "london-must-not-open", "action": "enter", "kind": "london",
+                "symbol": "USDJPY", "side": "SHORT", "trigger_at": when.isoformat(),
+                "high": "157.250", "low": "157.200"})
+
+            def sleep(_seconds):
+                clock.at = london_exit
+                self._ticks(fake, clock.at)
+                publish(signal_path(child), {
+                    "signal_id": "london-still-must-not-open", "action": "enter", "kind": "london",
+                    "symbol": "USDJPY", "side": "SHORT", "trigger_at": london_exit.isoformat(),
+                    "high": "157.250", "low": "157.200"})
+
+            try:
+                main(child, transport=fake, clock=clock, sleep=sleep, cycles=2)
+            finally:
+                signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
+                signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
+            markets = [item for item in fake.commands if item.kind == "MARKET"]
+            closes = [item for item in fake.commands if item.kind == "CLOSE"]
+            self.assertEqual(markets, [])
+            self.assertEqual({item.position_ref for item in closes}, {"41", "42"})
+            self.assertFalse(any("shutdown" in item.idempotency_key for item in closes))
+            self.assertEqual(fake.positions, [])
+            self.assertTrue(any(row["ticket"] == "41" and row["reason"] == "manual" and row["status"] == "closed"
+                                for row in list_closes(child)))
+            import sqlite3
+            con = sqlite3.connect(child["AI_FLOOR_EXNESS_STATE_DB_PATH"])
+            raw = con.execute("SELECT value FROM flags WHERE key = 'combo_lon_2026-12-16'").fetchone()[0]
+            con.close()
+            self.assertEqual(json.loads(raw)["exit_reason"], "london_1100")
+            self.assertTrue(stop_request_path(parent).is_file())
+            starts = []
+            slot = Account2Slot(parent, popen=lambda *_a, **_k: starts.append(1))
+            self.assertIsNone(slot.start())
+            slot.child = type("Dead", (), {"poll": lambda self: 0})()
+            slot.tend()
+            self.assertEqual(starts, [])
+
+    def test_risk_cap_2_unset_inherits_account1_cap(self):
+        from execution.exness_sizing import account_risk_cap, spec_from_conditions
+        from execution.session_combo import size_for_cap
+        with tempfile.TemporaryDirectory() as folder:
+            parent = _env(folder, AI_FLOOR_EXNESS_RISK_CAP="250")
+            parent.pop("AI_FLOOR_EXNESS_RISK_CAP_2", None)
+            child = child_environ(parent)
+            self.assertNotIn("AI_FLOOR_EXNESS_RISK_CAP_2", child)
+            self.assertEqual(child["AI_FLOOR_EXNESS_RISK_CAP"], "250")
+            spec, reason = spec_from_conditions(
+                {"volume_min": "0.01", "volume_step": "0.01", "volume_max": "200", "point_digits": 3,
+                 "contract_size": "100000", "quote_currency": "JPY"},
+                "USC", Decimal("157.20"))
+            self.assertIsNone(reason)
+            equity = balance = Decimal("31000")
+            entry, stop = Decimal("157.150"), Decimal("157.250")
+            one, why = size_for_cap(equity, balance, entry, stop, spec, "USC", env=parent)
+            two, why2 = size_for_cap(equity, balance, entry, stop, spec, "USC", env=child)
+            self.assertEqual((why, why2, one), (None, None, two))
+            self.assertEqual(account_risk_cap("USC", parent), account_risk_cap("USC", child))
+            bare, _ = size_for_cap(equity, balance, entry, stop, spec, "USC", env={})
+            self.assertNotEqual(one, bare)
+
     def test_n15_default_risk_matches_account1(self):
         from execution.exness_sizing import USC_RISK_CAP, account_risk_cap, spec_from_conditions
         from execution.session_combo import size_for_cap

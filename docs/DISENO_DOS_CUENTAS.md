@@ -7,7 +7,7 @@ _Fase 1, diseño, 2026-12-08. La implementación quedó en la misma rama, detrá
 1. La cuenta 2 muestra las mismas tarjetas que la cuenta 1 (balance, equity, P/L de hoy, día del ciclo, operaciones) y, además, el indicador MODO Manual.
 2. «Cerrar ahora» se desactiva mientras el cierre va en vuelo. Después muestra el precio y el P/L, o el error del bróker.
 3. El historial de la cuenta 2 tiene la columna Motivo con `sl`, `tp`, `time` o `manual`. La comparación cuenta los cierres manuales y su P/L frente al P/L que habría dado el cierre del programa (se escala el P/L real con los dos precios; si falta el precio del programa, queda sin precio).
-4. Un reinicio de Render (SIGTERM de deploy) no aplana la Cuenta 2: el SL/TP se queda en el bróker. Un arranque sin el archivo `cuenta2_stop.request` no aplana. Si ese archivo aparece con el proceso ya en marcha, aplana una vez y se detiene, y el archivo se queda: no se borra solo. El supervisor no relanza mientras el archivo exista. Solo una persona lo quita. El panel no tiene un botón de parada; «Cerrar ahora» sigue siendo por posición. El modo `exits` sigue en bucle, sin entradas nuevas, hasta que no queden posiciones o llegue ese archivo. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` impide el aplanado incluso con el archivo. El tope de riesgo de la Cuenta 2, si se fija a mano, es `AI_FLOOR_EXNESS_RISK_CAP_2=100` (el mismo `USC_RISK_CAP` de la Cuenta 1).
+4. Un reinicio de Render (SIGTERM de deploy) no aplana la Cuenta 2: el SL/TP se queda en el bróker. Un arranque sin el archivo `cuenta2_stop.request` no aplana. Si ese archivo aparece con el proceso ya en marcha y el aplanado sigue permitido, aplana una vez y se detiene, y el archivo se queda: no se borra solo. El supervisor no relanza mientras el archivo exista. Para volver a operar la Cuenta 2 hay que borrar `cuenta2_stop.request` y reiniciar el servicio en Render. El panel no tiene un botón de parada; «Cerrar ahora» sigue siendo por posición. Si `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0`, el archivo no aplana: el bucle sigue solo con salidas (cierre manual, 11:00 ET, 30 min) y no abre entradas. `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío para heredar `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. No se fija un número distinto.
 
 Este documento describe cómo pasar de una cuenta Exness Standard Cent (USC) a dos, con un solo panel y un selector, sin cambiar el comportamiento de la cuenta que ya opera. La salida a producción queda para después del 16 de diciembre de 2026, y solo con un GO explícito del owner.
 
@@ -151,11 +151,11 @@ Tampoco se copia al hijo `AI_FLOOR_LAUNCH_RESET_TOKEN` ni `AI_FLOOR_EXNESS_RESUM
 | `AI_FLOOR_EXNESS_REAL_CONFIRM_2` | Sí. El mismo texto de confirmación que ya documenta `docs/exness_api.md` para la cuenta 1. | Igual: sin órdenes. |
 | `AI_FLOOR_EXNESS_STATE_DB_PATH_2` | Sí. Fichero nuevo, en el disco durable, distinto del de la cuenta 1. | No arranca. No cae al fichero de la cuenta 1. |
 
-Opcionales. Si no están, valen las constantes de código (USC 200 / 1000, tope 100 USC, hueco 100 ms), no el valor que la cuenta 1 tenga puesto en el servicio. Si la cuenta 1 usa un override, el owner crea la gemela; el código no la copia.
+Opcionales, salvo el tope de riesgo. Si no están, los frenos y el resto usan las constantes de código, no el valor de la Cuenta 1. `AI_FLOOR_EXNESS_RISK_CAP_2` vacío no usa un número propio: el hijo copia `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. Si ese también está vacío, las dos usan el tope de la divisa que ya está en el código. No se escribe aquí un valor de producción.
 
 - `AI_FLOOR_EXNESS_DAILY_LOSS_USD_2`
 - `AI_FLOOR_EXNESS_MAX_DRAWDOWN_USD_2`
-- `AI_FLOOR_EXNESS_RISK_CAP_2`
+- `AI_FLOOR_EXNESS_RISK_CAP_2` (vacío = el mismo `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1; no se elige otro número)
 - `AI_FLOOR_EXNESS_START_BALANCE_2` (vacío = el primer equity que lea la cuenta 2)
 - `AI_FLOOR_EXNESS_COMMISSION_PER_LOT_SIDE_2`
 - `AI_FLOOR_EXNESS_MIN_INTERVAL_MS_2`
@@ -538,7 +538,7 @@ Lo más delicado es el supervisor (8 h), el cierre con el precio real (8 h) y la
 Nada de esto se escribe en el repositorio, en el PR ni en un chat.
 
 1. Abrir una segunda cuenta Exness Standard Cent, en USC, distinta de la cuenta 1. Completar el KYC que Exness pida para poder crear la clave.
-2. Fondear la cuenta 2 con el mismo capital que la cuenta 1. La previsión del owner es del orden de 31,000 USC en cada una. El tamaño de la orden sigue siendo el menor entre el 1 % del equity, el 1 % del balance y el tope de 100 USC (o el tope de `AI_FLOOR_EXNESS_RISK_CAP_2` si lo define). Si el lote mínimo arriesga más que ese tope, esa entrada no se envía: el depósito tiene que bastar para el lote mínimo de USDJPY, GBPUSD y EURUSD con ese tope. La comparación usará la base que lea cada cuenta al arrancar; si las dos quedan en la misma cifra, el % y las curvas salen del mismo punto.
+2. Fondear la cuenta 2 con el mismo capital que la cuenta 1. La previsión del owner es del orden de 31,000 USC en cada una. El tamaño de la orden es el mismo cálculo que la Cuenta 1: el menor entre el 1 % del equity, el 1 % del balance y el tope efectivo de esa cuenta. `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío para heredar `AI_FLOOR_EXNESS_RISK_CAP`. Si el lote mínimo arriesga más que ese tope, esa entrada no se envía. La comparación usará la base que lea cada cuenta al arrancar; si las dos quedan en la misma cifra, el % y las curvas salen del mismo punto.
 3. Crear una clave de API nueva, solo de esa cuenta, con permiso de operar. No sirve la clave de la cuenta 1 ni una clave de solo lectura. Si el formulario pide direcciones de salida, autorizar las mismas que ya usa la cuenta 1. La privada se muestra una vez: va al entorno del servicio y a ningún otro sitio.
 4. Crear en el mismo servicio, sin commitear los valores, estas variables:
    - `EXN_API_KEY_2`
@@ -550,10 +550,9 @@ Nada de esto se escribe en el repositorio, en el PR ni en un chat.
    - `AI_FLOOR_EXNESS_REAL_CONFIRM_2` = el texto de confirmación que ya está en `docs/exness_api.md` para la cuenta 1
    - `AI_FLOOR_EXNESS_STATE_DB_PATH_2` = un fichero nuevo dentro del disco durable, con otro nombre que el de la cuenta 1
    - `AI_FLOOR_ACCOUNT_2_ENABLED` sin definir hasta el GO posterior al 16 de diciembre de 2026; entonces, el valor exacto `1`
-5. Solo si la cuenta 1 no usa los frenos y el tope de serie, crear las gemelas con la misma política. No se copian solas:
+5. `AI_FLOOR_EXNESS_RISK_CAP_2` se deja sin definir. Vacío, la Cuenta 2 usa el mismo `AI_FLOOR_EXNESS_RISK_CAP` que la Cuenta 1. Solo se escribe si el valor es exactamente el de la Cuenta 1. No se elige otro número. El resto, solo si la Cuenta 1 no usa los frenos de serie:
    - `AI_FLOOR_EXNESS_DAILY_LOSS_USD_2`
    - `AI_FLOOR_EXNESS_MAX_DRAWDOWN_USD_2`
-   - `AI_FLOOR_EXNESS_RISK_CAP_2`
    - `AI_FLOOR_EXNESS_START_BALANCE_2` (vacío deja el primer equity de la cuenta 2)
    - `AI_FLOOR_EXNESS_COMMISSION_PER_LOT_SIDE_2`
    - `AI_FLOOR_EXNESS_MIN_INTERVAL_MS_2`
