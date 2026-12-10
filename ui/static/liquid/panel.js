@@ -311,6 +311,27 @@
     link.download = "historial.csv";
     link.click();
   });
+  root.querySelectorAll(".equity-wrap").forEach(function (wrap) {
+    var img = wrap.querySelector("img.equity");
+    var tip = wrap.querySelector(".tip");
+    if (!img || !tip) return;
+    img.addEventListener("pointermove", function (event) {
+      tip.hidden = false;
+      tip.textContent = img.getAttribute("data-tip") || img.getAttribute("title") || "";
+      tip.style.left = (event.clientX + 12) + "px";
+      tip.style.top = (event.clientY + 12) + "px";
+    });
+    img.addEventListener("pointerleave", function () { tip.hidden = true; });
+  });
+  root.querySelectorAll("[data-danger]").forEach(function (button) {
+    button.addEventListener("click", function (event) {
+      if (button.getAttribute("data-armed") === "1") return;
+      event.preventDefault();
+      event.stopPropagation();
+      button.setAttribute("data-armed", "1");
+      button.textContent = "Confirmar cierre";
+    });
+  });
   ["data-from", "data-to"].forEach(function (name) {
     var field = root.querySelector("[" + name + "]");
     if (!field) return;

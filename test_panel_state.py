@@ -403,6 +403,90 @@ class BrakeAndSizingTests(unittest.TestCase):
         self.assertNotEqual(format(unchanged, "f"), format(unified, "f"))
 
 
+class PolishTests(unittest.TestCase):
+    def test_sign_decimals_and_real_minus(self):
+        from ui.liquid.model import _signed, format_price
+        negative, tone = _signed(Decimal("-139.89"), "USC")
+        self.assertEqual(tone, "neg")
+        self.assertIn("\u2212", negative)
+        self.assertNotIn("-", negative.replace("\u2212", ""))
+        self.assertIn("139.89", negative)
+        positive, tone = _signed(Decimal("272.70"), "USC")
+        self.assertTrue(positive.startswith("+"))
+        self.assertIn("272.70", positive)
+        zero, tone = _signed(Decimal("0"), "USC")
+        self.assertEqual(tone, "flat")
+        self.assertIn("0.00", zero)
+        self.assertEqual(format_price(Decimal("161.2"), "USDJPY"), "161.200")
+        self.assertEqual(format_price(Decimal("161.1754"), "USDJPY"), "161.175")
+        self.assertEqual(format_price(Decimal("1.301934"), "EURUSD"), "1.30193")
+        self.assertIn("30,948.81", _signed(Decimal("30948.81"), "USC")[0])
+
+    def test_pl_colors_meet_aa_and_bright_green_is_not_text(self):
+        css = (ROOT / "ui/static/liquid/glass.css").read_text(encoding="utf-8")
+        self.assertIn("--lg-pos:#0b7a43", css)
+        self.assertIn("--lg-neg:#b4172e", css)
+        self.assertNotIn("--lg-pos:#16A34A", css)
+        self.assertIn("#16A34A", css)
+        self.assertGreaterEqual(_contrast("0b7a43"), 4.5)
+        self.assertGreaterEqual(_contrast("b4172e"), 4.5)
+
+    def test_freshness_chip_states_and_desync_over_one_pip(self):
+        from ui.liquid.model import age_chip, prices_desynced
+        fresh = age_chip({"at": NOW.isoformat()}, NOW)
+        aging = age_chip({"at": (NOW - timedelta(seconds=20)).isoformat()}, NOW)
+        stale = age_chip({"at": (NOW - timedelta(seconds=90)).isoformat()}, NOW)
+        self.assertEqual(fresh["state"], "fresh")
+        self.assertEqual(aging["state"], "aging")
+        self.assertEqual(stale["state"], "stale")
+        self.assertIn("hace 90 s", stale["text"])
+        self.assertRegex(fresh["text"], r"\d{2}:\d{2}:\d{2} ET · hace \d+ s")
+        self.assertFalse(prices_desynced("161.175", "161.185", "USDJPY"))
+        self.assertTrue(prices_desynced("161.370", "161.585", "USDJPY"))
+        self.assertFalse(prices_desynced("1.10000", "1.10010", "EURUSD"))
+        self.assertTrue(prices_desynced("1.10000", "1.10011", "EURUSD"))
+        view = _rows()
+        old = (NOW - timedelta(seconds=90)).isoformat()
+        raw = json.dumps({"v": 1, "seq": 2, "at": old, "state": {"stale": True, "stale_reason": "quotes"},
+                          "account": {}, "positions": [],
+                          "quotes": {"USDJPY": {"bid": "161.585", "ask": "161.597"}}})
+        painted = apply_panel_state(view, raw, NOW)
+        self.assertEqual(painted["age_chip"]["state"], "stale")
+        self.assertTrue(painted["positions"]["rows"][0]["desync"])
+        html = fragment(painted)
+        self.assertIn('data-state="stale"', html)
+        self.assertIn("desincronizado", html)
+
+    def test_brake_bars_show_percent_and_a_status_chip(self):
+        html = fragment(_rows())
+        self.assertIn("Freno:", html)
+        self.assertIn('class="bar"', html)
+        self.assertIn("%", html)
+        self.assertNotIn("BRAKE_STATE:", html)
+
+    def test_cycle_stats_warn_when_the_sample_is_under_30(self):
+        from ui.liquid.preview import example_view
+        view = example_view()
+        stats = view["history"]["stats"]
+        self.assertEqual(stats["sample_warning"], "muestra pequeña")
+        self.assertTrue(stats["expectancy_r"].endswith(" R"))
+        self.assertIn("%", stats["win_pct"])
+        self.assertNotEqual(stats["profit_factor"], "sin datos")
+        html = fragment(view, section="Historial")
+        self.assertIn("muestra pequeña", html)
+        self.assertIn("Expectativa", html)
+        self.assertIn('data-n="', html)
+
+    def test_mobile_buttons_are_at_least_44_px_and_danger_confirms(self):
+        css = (ROOT / "ui/static/liquid/glass.css").read_text(encoding="utf-8")
+        tail = css.split("@media (max-width:414px)")[-1]
+        self.assertIn("min-height:44px", tail)
+        script = (ROOT / "ui/static/liquid/panel.js").read_text(encoding="utf-8")
+        self.assertIn('data-armed', script)
+        self.assertIn("Confirmar cierre", script)
+        self.assertNotIn("Cerrar ahora", fragment(_rows()))
+
+
 class NavIconTests(unittest.TestCase):
     def test_nav_renders_five_inline_svg_icons_and_no_emoji(self):
         html = fragment(_rows())
@@ -418,6 +502,22 @@ class NavIconTests(unittest.TestCase):
         emoji = __import__("re").compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
         self.assertIsNone(emoji.search(side + tabs))
         self.assertIn("Lucide", (ROOT / "ui/liquid/render.py").read_text(encoding="utf-8"))
+
+
+def _contrast(hex_color, background="ffffff"):
+    def channel(value):
+        value = value / 255
+        if value <= 0.04045:
+            return value / 12.92
+        return ((value + 0.055) / 1.055) ** 2.4
+
+    def luminance(text):
+        red, green, blue = int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)
+        return 0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+
+    light, dark = luminance(hex_color), luminance(background)
+    lighter, darker = max(light, dark), min(light, dark)
+    return (lighter + 0.05) / (darker + 0.05)
 
 
 def inspect_source(fn):

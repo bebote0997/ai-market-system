@@ -272,7 +272,10 @@ class BrakeStateTests(unittest.TestCase):
         self.assertIn("24,800.25", view["brakes"]["state_line"])
         self.assertIn("200.00", view["brakes"]["state_line"])
         self.assertIn("freno activo", view["brakes"]["state_line"])
-        self.assertIn("BRAKE_STATE:", fragment(view))
+        painted = fragment(view)
+        self.assertIn("Freno:", painted)
+        self.assertIn("%", painted)
+        self.assertNotIn("BRAKE_STATE:", painted)
         again = MemoryFlags()
         with self.assertNoLogs("ai_floor.exness_brakes", level="INFO"):
             publish_runtime_state(again, equity=Decimal("1"), currency="USC", fresh=False, at=at,

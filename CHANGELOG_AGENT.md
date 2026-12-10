@@ -1,5 +1,14 @@
 # Agent Changelog
 
+## 2026-12-10 — pulido visual del panel (tipografía, frescura, curva, frenos)
+
+- Inter autoalojada (OFL), cifras tabulares, signo explícito y decimales fijos (JPY 3, FX 5, dinero 2). El verde `#16A34A` solo pinta el punto de frescura; el texto de P/L es más oscuro y lleva ▲/▼.
+- Cada tarjeta, con la instantánea encendida, muestra `hh:mm:ss ET · hace N s` (ámbar a los 15 s, gris a los 60 s) y «desincronizado» si el precio de la tarjeta y el del gráfico se separan más de 1 pip.
+- La curva tiene rejilla, base del ciclo, zona de drawdown y rótulos que siguen legibles en 414 px. El gráfico en vivo rotula Entrada, SL y TP a la derecha.
+- Las barras de freno muestran el % y el estado en una insignia. El historial muestra tasa de acierto, profit factor, expectativa en R y «muestra pequeña» si n < 30. Solo presentación.
+- Sin cambio de estrategia, de la lógica de frenos, de PAPER, de autenticación ni de env.
+
+
 ## 2026-12-10 — instantánea del panel, ticket, frenos sin transferencias, iconos
 
 - `panel_state` es un objeto con un solo `at`. Se publica en el sondeo que ya existe (sin un GET nuevo al broker) solo si `AI_FLOOR_PANEL_STATE` es exactamente `1`. Apagado, no se escribe y el panel de 20 s sigue igual. Encendido, el primer HTML y el bucle de 5 s leen esa foto; se ve la edad y una insignia si va atrasada.

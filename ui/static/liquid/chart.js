@@ -181,7 +181,8 @@
       layout: {
         background: { type: "solid", color: "transparent" },
         textColor: colors.ink,
-        fontFamily: "Segoe UI Variable, Segoe UI, Helvetica Neue, system-ui, sans-serif"
+        fontFamily: "Inter, Segoe UI, system-ui, sans-serif",
+        fontSize: 12
       },
       grid: { vertLines: { color: colors.stroke }, horzLines: { color: colors.stroke } },
       rightPriceScale: { borderColor: colors.stroke },
@@ -275,9 +276,9 @@
       var stop = toNum(position.stop);
       var target = toNum(position.target);
       var specs = [];
-      if (entry != null) specs.push({ price: entry, color: colors.accent, lineStyle: 0, title: "Entrada " + entry });
-      if (stop != null) specs.push({ price: stop, color: colors.neg, lineStyle: 2, title: "SL " + stop });
-      if (target != null) specs.push({ price: target, color: colors.pos, lineStyle: 2, title: "TP " + target });
+      if (entry != null) specs.push({ price: entry, color: colors.accent, lineStyle: 0, title: "Entrada" });
+      if (stop != null) specs.push({ price: stop, color: colors.neg, lineStyle: 2, title: "SL" });
+      if (target != null) specs.push({ price: target, color: colors.pos, lineStyle: 2, title: "TP" });
       var ext = specs.map(function (spec) { return spec.price; });
       var margins = scaleMargins();
       series.applyOptions({

@@ -107,7 +107,7 @@ class LiveEightRowsTests(unittest.TestCase):
         points = view["curve"]["ranges"]["30"]["points"]
         self.assertGreaterEqual(len(points), 2)
         html = fragment(view, section="Historial")
-        self.assertIn('height="220"', html)
+        self.assertIn('height="260"', html)
         self.assertIn("data:image/svg+xml;base64,", html)
         self.assertIn('class="equity on-light"', html)
         self.assertIn('class="equity on-dark"', html)
@@ -372,4 +372,4 @@ class ChartSanitizerTests(unittest.TestCase):
         self.assertIn("data:image/svg+xml;base64,", survived)
         self.assertIn('class="equity on-light"', survived)
         self.assertIn('class="equity on-dark"', survived)
-        self.assertIn('height="220"', survived)
+        self.assertIn('height="260"', survived)

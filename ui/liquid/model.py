@@ -109,6 +109,53 @@ def _plain(amount):
     return text or "0"
 
 
+def format_price(amount, symbol):
+    """Fixed decimals for a displayed price. JPY 3, other FX 5. Not money."""
+    from decimal import ROUND_HALF_UP
+    if isinstance(amount, str):
+        text = amount.strip()
+        if not text or text == MISSING:
+            return MISSING
+        try:
+            amount = Decimal(text)
+        except (ArithmeticError, ValueError):
+            return text
+    if not isinstance(amount, Decimal) or not amount.is_finite():
+        return MISSING
+    quantum = Decimal("0.001") if "JPY" in str(symbol or "").upper() else Decimal("0.00001")
+    return format(amount.quantize(quantum, rounding=ROUND_HALF_UP), "f")
+
+
+def prices_desynced(card, chart, symbol):
+    """True when the card price and the chart price differ by more than one pip."""
+    left, right = _money(card), _money(chart)
+    if left is None or right is None:
+        return False
+    pip = Decimal("0.01") if "JPY" in str(symbol or "").upper() else Decimal("0.0001")
+    return abs(left - right) > pip
+
+
+def age_chip(snap, now):
+    """``hh:mm:ss ET · hace N s`` and fresh / aging / stale from the snapshot age."""
+    if not isinstance(snap, dict):
+        return None
+    at = _aware(snap.get("at"))
+    now = _aware(now)
+    if at is None or now is None:
+        return None
+    age = (now - at).total_seconds()
+    if age < 0:
+        age = 0
+    if age <= 15:
+        state = "fresh"
+    elif age <= 60:
+        state = "aging"
+    else:
+        state = "stale"
+    local = at.astimezone(NY)
+    return {"text": f"{local:%H:%M:%S} ET · hace {int(age)} s", "state": state, "age_s": age}
+
+
 def _signed(amount, currency):
     if amount is None:
         return MISSING, ""
@@ -419,7 +466,8 @@ def _stats(legs, currency):
     count = len(known)
     blank = {"count": str(count), "winners": MISSING, "win_pct": MISSING, "losers": MISSING, "loss_pct": MISSING,
              "gross_win": MISSING, "gross_loss": MISSING, "net": MISSING, "net_tone": "",
-             "profit_factor": MISSING, "drawdown": MISSING, "avg_win": MISSING, "avg_loss": MISSING}
+             "profit_factor": MISSING, "drawdown": MISSING, "avg_win": MISSING, "avg_loss": MISSING,
+             "expectancy_r": MISSING, "sample_warning": ""}
     if count == 0:
         return blank
     winners = [item for item in known if item > 0]
@@ -434,6 +482,15 @@ def _stats(legs, currency):
         peak = max(peak, equity)
         worst = max(worst, peak - equity)
     factor = MISSING if not losers else f"{(gross_win / gross_loss):.2f}"
+    expectancy_r = MISSING
+    if losers:
+        avg_win = (gross_win / Decimal(len(winners))) if winners else Decimal(0)
+        avg_loss = gross_loss / Decimal(len(losers))
+        if avg_loss > 0:
+            win_rate = Decimal(len(winners)) / Decimal(count)
+            loss_rate = Decimal(len(losers)) / Decimal(count)
+            expectancy = (win_rate * avg_win - loss_rate * avg_loss) / avg_loss
+            expectancy_r = f"{expectancy:.2f} R"
     return {"count": str(count), "winners": str(len(winners)),
             "win_pct": f"{(Decimal(len(winners)) / Decimal(count) * 100):.1f} %",
             "losers": str(len(losers)), "loss_pct": f"{(Decimal(len(losers)) / Decimal(count) * 100):.1f} %",
@@ -441,7 +498,9 @@ def _stats(legs, currency):
             "net": net, "net_tone": net_tone, "profit_factor": factor,
             "drawdown": money_line(worst, currency),
             "avg_win": money_line(gross_win / len(winners), currency) if winners else MISSING,
-            "avg_loss": money_line(gross_loss / len(losers), currency) if losers else MISSING}
+            "avg_loss": money_line(gross_loss / len(losers), currency) if losers else MISSING,
+            "expectancy_r": expectancy_r,
+            "sample_warning": "muestra pequeña" if 0 < count < 30 else ""}
 
 
 def _strategy(legs, now):
@@ -917,7 +976,7 @@ def panel_payload(snap, now):
         floating = _money(item.get("floating"))
         if not ticket or mark is None or floating is None:
             continue
-        shown[ticket] = {"mark": _plain(mark), "floating": _signed(floating, currency)[0]}
+        shown[ticket] = {"mark": format_price(mark, item.get("symbol")), "floating": _signed(floating, currency)[0]}
     display["positions"] = shown
     body["display"] = display
     return body
@@ -944,6 +1003,8 @@ def apply_panel_state(view, raw, now=None):
     if info.get("text") and isinstance(view.get("kpis"), dict) and isinstance(view["kpis"].get("equity"), dict):
         view["kpis"]["equity"]["sub"] = info["text"]
     view["panel_json"] = json.dumps(panel_payload(snap, now), ensure_ascii=True, separators=(",", ":"))
+    view["age_chip"] = age_chip(snap, now)
+    _mark_desync(view, snap)
     if not info.get("overlay") or snap is None:
         return view
     account = snap.get("account") if isinstance(snap.get("account"), dict) else {}
@@ -953,7 +1014,25 @@ def apply_panel_state(view, raw, now=None):
     _overlay_money(view, "today", _money(account.get("today_pl")), currency, signed=True)
     _overlay_money(view, "total", _money(account.get("cycle_pl")), currency, signed=True)
     _overlay_positions(view, snap, currency)
+    _mark_desync(view, snap)
     return view
+
+
+def _mark_desync(view, snap):
+    quotes = snap.get("quotes") if isinstance(snap, dict) else None
+    if not isinstance(quotes, dict):
+        return
+    rows = (view.get("positions") or {}).get("rows") or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        symbol = str(row.get("symbol") or "")
+        quote = quotes.get(symbol)
+        if not isinstance(quote, dict):
+            row["desync"] = False
+            continue
+        chart = quote.get("ask") if row.get("side") in ("Venta", "SHORT") else quote.get("bid")
+        row["desync"] = prices_desynced(row.get("current"), chart, symbol)
 
 
 def _overlay_money(view, key, amount, currency, *, signed):
@@ -1218,6 +1297,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     system["connection"] = _connection(flags, health, now)
     system["deploy"] = _deploy_label(env)
     curve_view = _curve(curve, now, currency)
+    if curve_view.get("points"):
+        curve_view["base"] = curve_view["points"][0]["equity"]
     equity_text = money_line(account.get("equity"), currency)
     if account.get("equity") is None:
         equity_text = _gap(now)
