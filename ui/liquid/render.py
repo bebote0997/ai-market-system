@@ -254,10 +254,14 @@ def _kpi(label, item, key=""):
             f'<div class="hint">{_e(item["sub"])}</div>{note}</article>')
 
 
-def _table(headers, rows):
+def _table(headers, rows, tickets=None):
     head = "".join(f"<th{(' class=\"desk-col\"' if desk else '')}>{_e(name)}</th>" for name, desk in headers)
-    body = "".join("<tr>" + "".join(cell for cell in row) + "</tr>" for row in rows)
-    return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+    body = []
+    for index, row in enumerate(rows):
+        ticket = tickets[index] if tickets and index < len(tickets) else ""
+        attr = f' data-ticket="{_e(ticket)}"' if ticket else ""
+        body.append(f"<tr{attr}>" + "".join(cell for cell in row) + "</tr>")
+    return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
 
 
 def _td(value, desk=False, num=False):
@@ -277,9 +281,10 @@ def _mark_cell(row):
             f'data-bind="pos.{_e(row["ticket"])}.mark">{_e(price)}</span>{badge}')
 
 
-def _mini(title, pairs):
+def _mini(title, pairs, ticket=""):
     lines = "".join(f'<div class="kv-row"><span>{_e(label)}</span><b>{value}</b></div>' for label, value in pairs)
-    return f'<article class="mini"><header>{title}</header>{lines}</article>'
+    attr = f' data-ticket="{_e(ticket)}"' if ticket else ""
+    return f'<article class="mini"{attr}><header>{title}</header>{lines}</article>'
 
 
 def _position_cards(rows):
@@ -292,7 +297,7 @@ def _position_cards(rows):
             ("SL", _e(_history_price(row["sl"], row["symbol"]))), ("TP", _e(_history_price(row["tp"], row["symbol"]))),
             ("P/L flotante", f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.floating">{_e(row["floating"])}</span>'),
             ("Ticket", _e(row["ticket"])), ("Cierre programado", _e(row["close"])),
-        )))
+        ), ticket=row.get("ticket") or ""))
     return f'<div class="row-cards">{"".join(cards)}</div>'
 
 
@@ -330,7 +335,8 @@ def _positions_table(rows, trades=False):
         if not trades:
             cells += [_td(_e(row["ticket"]), True), _td(_e(row["close"]), True)]
         built.append(cells)
-    return _table(headers, built) + _position_cards(rows)
+    tickets = [row.get("ticket") or "" for row in rows]
+    return _table(headers, built, tickets) + _position_cards(rows)
 
 
 def _history_value(row, key):
@@ -544,6 +550,16 @@ def _chart_default_symbol(view):
     return symbols[0] if symbols else ""
 
 
+def _chart_ticket(view, symbol):
+    """The open ticket when this pair has exactly one. Two tickets are not guessed."""
+    rows = []
+    for row in (view.get("positions") or {}).get("rows") or []:
+        name = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
+        if name == symbol and row.get("ticket"):
+            rows.append(str(row["ticket"]))
+    return rows[0] if len(rows) == 1 else ""
+
+
 def _live_chart_card(view, symbol=None, timeframe=None):
     symbols = chart_symbols()
     chosen = symbol if symbol in symbols else _chart_default_symbol(view)
@@ -556,13 +572,15 @@ def _live_chart_card(view, symbol=None, timeframe=None):
         f'<button type="button" data-chart-tf="{name}"'
         f'{" aria-current=\"page\"" if name == frame else ""}>{name}</button>'
         for name in TIMEFRAMES)
+    ticket = _chart_ticket(view, chosen)
+    ticket_attr = f' data-ticket="{_e(ticket)}"' if ticket else ""
     return (
         '<article class="card live-chart-card"><h2>Gráfico en vivo</h2>'
         f'<div class="chart-toolbar"><div class="filters">{buttons}</div>'
         f'<div class="filters">{frames}</div>'
         '<p class="hint chart-status" data-chart-status data-bind="chart.status"></p></div>'
         '<p class="hint chart-position" data-chart-position data-bind="chart.position">Sin posición · 0.00 USC</p>'
-        f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{_e(frame)}" '
+        f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{_e(frame)}"{ticket_attr} '
         f'role="img" aria-label="Gráfico {_e(frame)}"></div>'
         '<p class="chart-note">Powered by <a href="https://www.tradingview.com" '
         'target="_blank" rel="noopener noreferrer">TradingView</a></p></article>'
@@ -608,7 +626,7 @@ def _positions_body(view):
                 elif label in ("Entrada", "SL", "TP"):
                     value = _history_price(value, row.get("symbol"))
                 lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>')
-            cards.append(f'<article class="card"><h2>{_e(row["symbol"])}</h2><div class="kv">{"".join(lines)}</div></article>')
+            cards.append(f'<article class="card" data-ticket="{_e(row["ticket"])}"><h2>{_e(row["symbol"])}</h2><div class="kv">{"".join(lines)}</div></article>')
         body = "".join(cards)
     return body
 

@@ -17,7 +17,7 @@ from execution.exness_sizing import InstrumentSpec, floating_pnl
 
 PANEL_STATE_ENV = "AI_FLOOR_PANEL_STATE"
 FLAG = "panel_state"
-QUOTE_FRESH_SECONDS = 5
+QUOTE_FRESH_SECONDS = 12
 BOOK_FRESH_SECONDS = 60
 AMBER_SECONDS = 15
 RED_SECONDS = 60
@@ -106,7 +106,7 @@ def _row_live(item, now, connected):
 def build_panel_state(*, at, seq, balance, equity_book, currency, day_base, brake_start,
                       day_transfers, cycle_transfers, daily_limit, drawdown_limit,
                       positions, book_at, cycle_at, connected, market_closed,
-                      halt=False, halt_reason="none"):
+                      halt=False, halt_reason="none", market_quotes=()):
     """One ``at`` for every figure. Positions are keyed by ticket. Deterministic."""
     if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("at must be a timezone-aware datetime")
@@ -170,7 +170,8 @@ def build_panel_state(*, at, seq, balance, equity_book, currency, day_base, brak
         reason, stale = None, False
     equity_live = equity_book if isinstance(equity_book, Decimal) else None
     basis = "book"
-    if (isinstance(equity_book, Decimal) and built and len(float_now) == len(built)
+    book_fresh = book_stamp is not None and book_age is not None and 0 <= book_age <= BOOK_FRESH_SECONDS
+    if (book_fresh and isinstance(equity_book, Decimal) and built and len(float_now) == len(built)
             and len(float_book) == len(built) and not quote_problem and connected):
         equity_live = equity_book + (sum(float_now, Decimal(0)) - sum(float_book, Decimal(0)))
         basis = "book+delta"
@@ -228,22 +229,29 @@ def build_panel_state(*, at, seq, balance, equity_book, currency, day_base, brak
         },
         "positions": public,
         "floating_total": _text(floating_total) if floating_total is not None else None,
-        "quotes": _quotes(rows_in),
+        "quotes": _quotes(rows_in, market_quotes),
     }
 
 
-def _quotes(rows):
+def _put_quote(found, item):
+    if not isinstance(item, dict):
+        return
+    symbol = item.get("symbol") if isinstance(item.get("symbol"), str) else ""
+    if len(symbol) != 6 or not symbol.isalpha() or symbol in found:
+        return
+    bid, ask = item.get("bid"), item.get("ask")
+    if not isinstance(bid, Decimal) or not isinstance(ask, Decimal):
+        return
+    found[symbol] = {"bid": format(bid, "f"), "ask": format(ask, "f"), "tick_at": _iso(item.get("tick_at"))}
+
+
+def _quotes(rows, market_quotes=()):
+    """Position quotes first, then every other symbol already in the quote book."""
     found = {}
     for item in rows if isinstance(rows, (list, tuple)) else ():
-        if not isinstance(item, dict):
-            continue
-        symbol = item.get("symbol") if isinstance(item.get("symbol"), str) else ""
-        if len(symbol) != 6 or not symbol.isalpha() or symbol in found:
-            continue
-        bid, ask = item.get("bid"), item.get("ask")
-        if not isinstance(bid, Decimal) or not isinstance(ask, Decimal):
-            continue
-        found[symbol] = {"bid": format(bid, "f"), "ask": format(ask, "f"), "tick_at": _iso(item.get("tick_at"))}
+        _put_quote(found, item)
+    for item in market_quotes or ():
+        _put_quote(found, item)
     return found
 
 
@@ -303,6 +311,32 @@ def _stored_money(store, key):
     return _money(raw)
 
 
+def _book_quotes(book, quotes):
+    """Bid/ask for every chart symbol, including pairs with no open position."""
+    names = []
+    try:
+        from execution.chart_cache import chart_symbols
+        names.extend(chart_symbols())
+    except Exception:  # noqa: BLE001 - a missing roster still keeps the open symbols
+        names = []
+    for item in getattr(book, "positions", ()) or ():
+        symbol = str(getattr(item, "symbol", "") or "")
+        if symbol and symbol not in names:
+            names.append(symbol)
+    out = []
+    for symbol in names:
+        slot = quotes.quote(symbol) if quotes is not None and hasattr(quotes, "quote") else None
+        if slot is None:
+            continue
+        out.append({
+            "symbol": symbol,
+            "bid": _money(getattr(slot, "bid", None)),
+            "ask": _money(getattr(slot, "ask", None)),
+            "tick_at": getattr(slot, "tick_at", None),
+        })
+    return out
+
+
 def snapshot_from_book(book, *, at, seq, store, cycle_at=None, market_closed=False, book_at=None,
                         daily_limit=None, drawdown_limit=None):
     """Build from the book the session already holds. Does not call the broker."""
@@ -347,15 +381,20 @@ def snapshot_from_book(book, *, at, seq, store, cycle_at=None, market_closed=Fal
         at=at, seq=seq, balance=balance, equity_book=equity, currency=code,
         day_base=day_base, brake_start=brake_start, day_transfers=day_transfers,
         cycle_transfers=cycle_transfers, daily_limit=daily, drawdown_limit=drawdown,
-        positions=rows, book_at=book_at if book_at is not None else at, cycle_at=cycle_at,
-        connected=connected, market_closed=market_closed)
+        positions=rows, book_at=book_at, cycle_at=cycle_at,
+        connected=connected, market_closed=market_closed,
+        market_quotes=_book_quotes(book, quotes))
 
 
 def publish_panel_state(session, at):
-    """Write ``panel_state`` when the flag is on. No broker call. Off → no write."""
-    if not enabled(getattr(session, "_env", None)):
-        return False
+    """Write ``panel_state`` when the flag is on. No broker call. Off → no write.
+
+    Balance observation for transfers runs either way: the brakes do not wait for the panel flag.
+    """
     if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
+        return False
+    _observe_transfers(session, at)
+    if not enabled(getattr(session, "_env", None)):
         return False
     broker = getattr(session, "broker", None)
     brakes = getattr(broker, "_brakes", None) if broker is not None else None
@@ -387,3 +426,33 @@ def publish_panel_state(session, at):
             market_closed=closed, book_at=book_at, daily_limit=daily, drawdown_limit=drawdown)
     store.set_flag(FLAG, json.dumps(snap, separators=(",", ":"), ensure_ascii=True))
     return True
+
+
+def _observe_transfers(session, at):
+    """Closed-deal P/L versus the balance change. No new broker request."""
+    broker = getattr(session, "broker", None)
+    brakes = getattr(broker, "_brakes", None) if broker is not None else None
+    book = getattr(session, "_chart_book", None)
+    money = getattr(book, "balance", None) if book is not None else None
+    balance = _money(getattr(money, "balance", None)) if money is not None else None
+    if brakes is None or not hasattr(brakes, "note_balance") or balance is None:
+        return
+    store = getattr(brakes, "_store", None)
+    deals = []
+    if store is not None and hasattr(store, "get_flag"):
+        try:
+            from execution.combo_history import CLOSED_DEALS_FLAG
+            raw = store.get_flag(CLOSED_DEALS_FLAG)
+        except Exception:  # noqa: BLE001 - an unreadable deal cache is an empty window
+            raw = None
+        if isinstance(raw, str) and raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = []
+            if isinstance(parsed, list):
+                deals = parsed
+    try:
+        brakes.note_balance(balance, deals, at)
+    except Exception:  # noqa: BLE001 - a transfer note must not stop the poll
+        return

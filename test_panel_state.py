@@ -134,7 +134,9 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(Decimal(drifted["account"]["equity_check_delta"]), Decimal("1.25"))
 
     def test_snapshot_stale_rules(self):
-        old_tick = _snap(positions=[_position(tick_at=NOW - timedelta(seconds=6))])
+        young = _snap(positions=[_position(tick_at=NOW - timedelta(seconds=6))])
+        self.assertIsNone(young["state"]["stale_reason"])
+        old_tick = _snap(positions=[_position(tick_at=NOW - timedelta(seconds=13))])
         self.assertEqual(old_tick["state"]["stale_reason"], "quotes")
         down = _snap(connected=False)
         self.assertEqual(down["state"]["stale_reason"], "quotes")
@@ -193,13 +195,13 @@ class FeedAndPageTests(unittest.TestCase):
         stale = json.dumps({"symbols": {"USDJPY": {
             "stale": True, "last_update": NOW.isoformat(), "bid": BID_TEXT, "ask": "161.597",
             "position": {"ticket": "723463", "side": "LONG", "floating": "272.70", "mark": "161.583"}}}})
-        apply_chart_feed(view, stale, now=NOW)
+        apply_chart_feed(view, stale, now=NOW, strict=True)
         self.assertEqual(view["positions"]["rows"][0]["current"], "161.37")
         self.assertIn("130.51", view["positions"]["rows"][0]["floating"])
         fresh = json.dumps({"symbols": {"USDJPY": {
             "stale": False, "last_update": NOW.isoformat(), "bid": "161.583", "ask": "161.597",
             "position": {"ticket": "723463", "side": "LONG", "floating": "272.70", "mark": "161.583"}}}})
-        apply_chart_feed(view, fresh, now=NOW)
+        apply_chart_feed(view, fresh, now=NOW, strict=True)
         self.assertEqual(view["positions"]["rows"][0]["current"], "161.583")
         self.assertIn("272.70", view["positions"]["rows"][0]["floating"])
 
@@ -212,7 +214,7 @@ class FeedAndPageTests(unittest.TestCase):
                 {"ticket": "723463", "side": "LONG", "floating": "272.70", "mark": "161.583"},
                 {"ticket": "723464", "side": "LONG", "floating": "40.00", "mark": "161.200"},
             ]}}})
-        apply_chart_feed(view, raw, now=NOW)
+        apply_chart_feed(view, raw, now=NOW, strict=True)
         by_ticket = {row["ticket"]: row for row in view["positions"]["rows"]}
         self.assertEqual(by_ticket["723463"]["current"], "161.583")
         self.assertIn("272.70", by_ticket["723463"]["floating"])
@@ -523,6 +525,211 @@ def _contrast(hex_color, background="ffffff"):
 def inspect_source(fn):
     import inspect
     return inspect.getsource(fn)
+
+
+class ReviewFixesTests(unittest.TestCase):
+    def test_flag_off_chart_feed_matches_main(self):
+        """No ticket and a stale mark still rewrite the floating P/L. The cycle price stays."""
+        floating = "272.68"
+        for name, payload in {
+            "fresh-ticket": {"stale": False, "last_update": NOW.isoformat(), "ticket": "723463"},
+            "fresh-no-ticket": {"stale": False, "last_update": NOW.isoformat()},
+            "stale": {"stale": True, "last_update": NOW.isoformat(), "ticket": "723463"},
+            "old": {"stale": False, "last_update": (NOW - timedelta(minutes=14)).isoformat(), "ticket": "723463"},
+        }.items():
+            view = _rows()
+            position = {"side": "LONG", "floating": floating, "mark": "161.583"}
+            if "ticket" in payload:
+                position["ticket"] = payload.pop("ticket")
+            raw = json.dumps({"symbols": {"USDJPY": {**payload, "bid": "161.583", "position": position}}})
+            apply_chart_feed(view, raw, now=NOW)
+            row = view["positions"]["rows"][0]
+            self.assertEqual(row["current"], "161.37", name)
+            self.assertIn("272.68", row["floating"], name)
+            self.assertIn("272.68", view["positions"]["floating"], name)
+
+    def test_stale_book_does_not_apply_the_equity_delta(self):
+        fresh = _snap()
+        self.assertEqual(fresh["account"]["equity_basis"], "book+delta")
+        stale = _snap(book_at=NOW - timedelta(minutes=14))
+        self.assertEqual(stale["state"]["stale_reason"], "book")
+        self.assertEqual(stale["account"]["equity_basis"], "book")
+        self.assertEqual(stale["account"]["equity_live"], format(Decimal("31106.04"), "f"))
+        missing = _snap(book_at=None)
+        self.assertIsNone(missing["sources"]["book_at"])
+        self.assertEqual(missing["account"]["equity_basis"], "book")
+
+    def test_quotes_include_a_symbol_with_no_position(self):
+        snap = _snap(market_quotes=[{
+            "symbol": "EURUSD", "bid": Decimal("1.10000"), "ask": Decimal("1.10012"), "tick_at": NOW}])
+        self.assertIn("USDJPY", snap["quotes"])
+        self.assertEqual(snap["quotes"]["EURUSD"]["bid"], "1.10000")
+
+    def test_quote_fresh_window_is_longer_than_the_poll(self):
+        from execution.panel_state import QUOTE_FRESH_SECONDS
+        self.assertGreater(QUOTE_FRESH_SECONDS, 5)
+        self.assertEqual(QUOTE_FRESH_SECONDS, 12)
+
+    def test_unreadable_transfers_still_flatten(self):
+        brakes = ExnessBrakes.from_env(MemoryFlags(), {})
+        brakes.evaluate(BASE, "USC", NOW)
+        brakes._store.set_flag(DAY_TRANSFERS_FLAG, "???")
+        brakes._store.set_flag(START_TRANSFERS_FLAG, "???")
+        lost = brakes.evaluate(BASE - Decimal("250"), "USC", NOW)
+        self.assertEqual(lost.reason, "daily_loss")
+        self.assertTrue(lost.flatten)
+        self.assertFalse(lost.entry_allowed)
+
+        class Boom(MemoryFlags):
+            def get_flag(self, key):
+                if key in (DAY_TRANSFERS_FLAG, START_TRANSFERS_FLAG):
+                    raise OSError("unreadable")
+                return super().get_flag(key)
+
+        broken = ExnessBrakes.from_env(Boom(), {})
+        broken.evaluate(BASE, "USC", NOW)
+        lost = broken.evaluate(BASE - Decimal("250"), "USC", NOW)
+        self.assertEqual(lost.reason, "daily_loss")
+        self.assertTrue(lost.flatten)
+
+    def test_transfer_detected_from_balance_minus_closed_deals(self):
+        brakes = ExnessBrakes.from_env(MemoryFlags(), {})
+        brakes.evaluate(BASE, "USC", NOW)
+        start = NOW - timedelta(minutes=5)
+        self.assertIsNone(brakes.note_balance(BASE, [], start))
+        deals = [{
+            "event_time": (start + timedelta(minutes=1)).isoformat(),
+            "profit": "100", "swap": "-1.50", "commission": {"amount": "-0.40"},
+        }, {
+            "event_time": (start - timedelta(minutes=1)).isoformat(),
+            "profit": "999",
+        }]
+        with self.assertLogs("ai_floor.exness", level="INFO") as logs:
+            residual = brakes.note_balance(BASE + Decimal("598.10"), deals, NOW)
+        self.assertEqual(residual, Decimal("500"))
+        self.assertTrue(any("TRANSFER_DETECTED" in line for line in logs.output))
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
+        again = brakes.note_balance(BASE + Decimal("598.10"), deals, NOW)
+        self.assertIsNone(again)
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("500"))
+        dust = ExnessBrakes.from_env(MemoryFlags(), {})
+        dust.evaluate(BASE, "USC", NOW)
+        dust.note_balance(BASE, [], start)
+        self.assertIsNone(dust.note_balance(BASE + Decimal("0.99"), [], NOW))
+        self.assertEqual(dust._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+
+    def test_record_transfer_same_id_is_once(self):
+        brakes = ExnessBrakes.from_env(MemoryFlags(), {})
+        brakes.evaluate(BASE, "USC", NOW)
+        self.assertTrue(brakes.record_transfer(Decimal("-250"), NOW, transfer_id="abc"))
+        self.assertFalse(brakes.record_transfer(Decimal("-250"), NOW, transfer_id="abc"))
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("-250"))
+
+    def test_empty_snapshot_does_not_read_cuenta_1(self):
+        import ui.liquid.snapshot as snapmod
+        original = snapmod.latest
+
+        def boom(_env):
+            raise AssertionError("cuenta 2 must not read cuenta 1")
+
+        snapmod.latest = boom
+        try:
+            view = load(env={"AI_FLOOR_BROKER": "exness"}, now=NOW, snapshot={}, live_reader=None)
+            flagged = load(env={"AI_FLOOR_BROKER": "exness", "AI_FLOOR_PANEL_STATE": "1"},
+                           now=NOW, snapshot={}, live_reader=None)
+        finally:
+            snapmod.latest = original
+        self.assertIn(view["positions"]["state"], ("empty", "sin datos"))
+        self.assertIn(flagged["positions"]["state"], ("empty", "sin datos"))
+
+    def test_cuenta2_snapshot_does_not_return_cuenta_1(self):
+        snap = _snap()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.db"
+            SqliteFlags(path).set_flag(FLAG, json.dumps(snap))
+            env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "RENDER": "true",
+                   "AI_FLOOR_EXNESS_STATE_DB_PATH": str(path)}
+            headers = [("cookie", f"aif_remember={issue_remember_token(PASSWORD, NOW.timestamp())}")]
+            status, body, _headers = panel_answer(
+                "GET", "/panel/snapshot.json", headers, env, now=NOW.timestamp(), query="cuenta=cuenta2")
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(body)["error"], "cuenta2_sin_estado")
+
+    def test_twenty_second_loop_stays_off_when_the_snapshot_flag_is_on(self):
+        from ui.liquid.page import start_numbers_loop
+        page = (ROOT / "ui/liquid/accounts_panel.py").read_text(encoding="utf-8")
+        self.assertIn("start_numbers_loop", page)
+        self.assertNotIn('run_every="20s"', page)
+        import os
+        called = []
+
+        class St:
+            def fragment(self, **kwargs):
+                called.append(kwargs.get("run_every"))
+                return lambda fn: fn
+
+        os.environ["AI_FLOOR_PANEL_STATE"] = "1"
+        try:
+            self.assertFalse(start_numbers_loop(St(), lambda: called.append("tick")))
+        finally:
+            os.environ.pop("AI_FLOOR_PANEL_STATE", None)
+        self.assertEqual(called, [])
+
+    def test_chart_matches_position_by_ticket(self):
+        node = __import__("shutil").which("node") or "/exec-daemon/node"
+        import subprocess
+        script = r"""
+const { aifPositionForSymbol } = require("./ui/static/liquid/chart.js");
+const rows = [
+  { ticket: "1", symbol: "USDJPY", mark: "161.100" },
+  { ticket: "2", symbol: "USDJPY", mark: "161.900" },
+  { ticket: "3", symbol: "EURUSD", mark: "1.10000" }
+];
+const hit = aifPositionForSymbol(rows, "USDJPY", "2");
+if (!hit || hit.mark !== "161.900") process.exit(2);
+if (aifPositionForSymbol(rows, "USDJPY", "") !== null) process.exit(3);
+const only = aifPositionForSymbol(rows, "EURUSD", "");
+if (!only || only.ticket !== "3") process.exit(4);
+"""
+        result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_live_rows_tone_and_304_clock(self):
+        node = __import__("shutil").which("node") or "/exec-daemon/node"
+        import subprocess
+        source = (ROOT / "ui/static/liquid/live.js").read_text(encoding="utf-8")
+        handler = source.split("status === 304", 1)[1].split("penalty = 0", 1)[0]
+        self.assertIn("Date.now", handler)
+        self.assertIn("aifAgedSnapshot", handler)
+        script = r"""
+const { aifTone, aifSyncPlan, aifAgedSnapshot, aifAgeLabel } = require("./ui/static/liquid/live.js");
+if (aifTone("+1.00 USC") !== "pos") process.exit(2);
+if (aifTone("\u22121.00 USC") !== "neg") process.exit(3);
+if (aifTone("0.00 USC") !== "flat") process.exit(4);
+const plan = aifSyncPlan(["1", "2"], ["2", "3"]);
+if (plan.remove.join() !== "1" || plan.add.join() !== "3") process.exit(5);
+const at = "2026-12-10T14:44:35Z";
+const snap = { at: at, server_now: at, state: {} };
+const aged = aifAgedSnapshot(snap, Date.parse(at) + 20000, Date.parse(at));
+if (aifAgeLabel(aged).age !== 20) process.exit(6);
+"""
+        result = subprocess.run([node, "-e", script], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_detection_runs_with_the_panel_flag_off(self):
+        store = MemoryFlags()
+        session = _session(store, NOW)
+        session._env = {}
+        session._chart_book.balance = type("Money", (), {
+            "balance": Decimal("30948.81"), "equity": Decimal("30948.81"), "currency": "USC"})()
+        brakes = session.broker._brakes
+        brakes.evaluate(BASE, "USC", NOW)
+        publish_panel_state(session, NOW)
+        self.assertIsNone(store.get_flag(FLAG))
+        session._chart_book.balance.balance = BASE + Decimal("250")
+        publish_panel_state(session, NOW + timedelta(minutes=5))
+        self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal("250"))
+        self.assertIsNone(store.get_flag(FLAG))
 
 
 def _session(store, at):

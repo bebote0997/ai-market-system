@@ -37,11 +37,13 @@ def _system(now):
     return snapshot, errors
 
 
-def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None):
+def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None,
+         snapshot=None):
     """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo.
 
+    ``snapshot={}`` is an explicit empty book (Cuenta 2). None still reads the cycle database.
     ``AI_FLOOR_PANEL_STATE=1`` reads one snapshot and does not call the broker.
-    Unset keeps the cycle photo, the cached marks, and the chart feed.
+    Unset keeps the cycle photo, the cached marks, and the chart feed exactly as on main.
     """
     import os
     from execution.chart_cache import FLAG as CHART_FLAG
@@ -54,9 +56,11 @@ def load(env=None, now=None, book=None, account_reader=None, curve=None, live_re
     now = now or datetime.now(timezone.utc)
     health, errors = _system(now)
     flags = _flags(env)
+    # ``snapshot={}`` is an explicit empty book. None still reads the cycle database.
+    snap = latest(env) if snapshot is None else snapshot
     if panel_enabled(env):
         view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
-                               health=health, errors=errors, curve=curve, snapshot=latest(env), marks=None)
+                               health=health, errors=errors, curve=curve, snapshot=snap, marks=None)
         return apply_panel_state(view, flags.get(PANEL_FLAG), now)
     marks = None
     if live_reader is not None:
@@ -65,8 +69,8 @@ def load(env=None, now=None, book=None, account_reader=None, curve=None, live_re
         except Exception:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
             marks = None
     view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
-                           health=health, errors=errors, curve=curve, snapshot=latest(env), marks=marks)
-    return apply_chart_feed(view, flags.get(CHART_FLAG), now=now)
+                           health=health, errors=errors, curve=curve, snapshot=snap, marks=marks)
+    return apply_chart_feed(view, flags.get(CHART_FLAG))
 
 
 _CHROME = """<style>
@@ -119,6 +123,14 @@ def _choice(st, name, fallback, allowed):
 
 def render(st, section):
     """Shell once. Every 20 s only the live numbers are replaced, not the chart or the tab."""
+    try:
+        from execution.account_env import account2_enabled
+        from ui.liquid.accounts_panel import render_enabled
+    except ImportError:
+        account2_enabled = None
+        render_enabled = None
+    if account2_enabled is not None and render_enabled is not None and account2_enabled():
+        return render_enabled(st, section)
     from execution.chart_cache import TIMEFRAMES, chart_symbols
     from ui.liquid.live import panel_marks
     from ui.liquid.render import fragment, live_island
@@ -127,18 +139,31 @@ def render(st, section):
     tab = _choice(st, "tab", section if section in PAGES else "Inicio", PAGES)
     symbol = _choice(st, "chart", symbols[0] if symbols else "", symbols)
     timeframe = _choice(st, "tf", "M5", TIMEFRAMES)
-    from execution.panel_state import enabled as panel_enabled
     body = fragment(load(live_reader=panel_marks), section=tab, chart_symbol=symbol, chart_tf=timeframe)
     _draw(st, body)
-    if panel_enabled():
-        return
 
     def _tick():
         _draw(st, live_island(load(live_reader=panel_marks)))
 
     # The fragment replaces only the data island. The chart keeps its pair and timeframe.
+    from execution.panel_state import enabled as panel_enabled
+    if panel_enabled():
+        return
     paint = getattr(st, "fragment", None)
     if callable(paint):
         paint(run_every="20s")(_tick)()
     else:
         _tick()
+
+
+def start_numbers_loop(st, tick):
+    """The 20 s island. It does not start when the shared snapshot already polls every 5 s."""
+    from execution.panel_state import enabled as panel_enabled
+    if panel_enabled():
+        return False
+    paint = getattr(st, "fragment", None)
+    if callable(paint):
+        paint(run_every="20s")(tick)()
+    else:
+        tick()
+    return True

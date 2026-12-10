@@ -886,13 +886,62 @@ def _feed_mark(row_side_held, block, held):
     return _money(block.get("bid") if side == "LONG" else block.get("ask"))
 
 
-def apply_chart_feed(view, raw, now=None):
+def _apply_chart_feed_main(view, raw):
+    """The chart overlay as it behaves on main: match the symbol and rewrite the floating P/L only.
+
+    A missing ticket and a stale block still update the P/L. The current price stays the cycle price.
+    """
+    if not isinstance(view, dict):
+        return view
+    positions = view.get("positions")
+    if not isinstance(positions, dict) or positions.get("state") != "rows":
+        return view
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return view
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return view
+    symbols = payload.get("symbols") if isinstance(payload, dict) else None
+    if not isinstance(symbols, dict):
+        return view
+    currency = view.get("currency") or "USC"
+    profits = []
+    rows = positions.get("rows") or []
+    priced = 0
+    for row in rows:
+        symbol = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
+        block = symbols.get(symbol)
+        held = block.get("position") if isinstance(block, dict) else None
+        if not isinstance(held, dict):
+            continue
+        amount = _money(held.get("floating"))
+        if amount is None:
+            continue
+        text, tone = _signed(amount, currency)
+        row["floating"] = text
+        row["floating_tone"] = tone
+        profits.append(amount)
+        priced += 1
+    if rows and priced == len(rows):
+        text, tone = _signed(sum(profits, Decimal(0)), currency)
+        positions["floating"] = text
+        positions["floating_tone"] = tone
+    return view
+
+
+def apply_chart_feed(view, raw, now=None, *, strict=None):
     """Put the chart cache's price and floating P/L on the matching ticket. No broker read.
 
-    A stale block is ignored. The price written is the mark that produced the P/L, so the
-    card cannot show an older price than the one behind the floating figure. A later mark
-    that is older than the price already on the row is ignored too.
+    With ``AI_FLOOR_PANEL_STATE`` off (the default) this is the main overlay: symbol match,
+    floating P/L only, stale blocks included. The ticket match and the stale rejection run
+    only when that flag is exactly ``1`` or ``strict=True``.
     """
+    if strict is None:
+        from execution.panel_state import enabled
+        strict = enabled()
+    if not strict:
+        return _apply_chart_feed_main(view, raw)
     if not isinstance(view, dict):
         return view
     positions = view.get("positions")

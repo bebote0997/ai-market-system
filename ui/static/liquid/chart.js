@@ -1,5 +1,21 @@
+function aifPositionForSymbol(positions, symbol, ticket) {
+  var list = positions || [];
+  var wanted = ticket ? String(ticket) : "";
+  var pair = String(symbol || "").toUpperCase();
+  var matches = [];
+  var i;
+  for (i = 0; i < list.length; i += 1) {
+    var row = list[i];
+    if (!row || String(row.symbol || "").toUpperCase() !== pair) continue;
+    if (wanted && String(row.ticket || row.position_id || "") === wanted) return row;
+    matches.push(row);
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
 (function () {
   "use strict";
+  if (typeof document === "undefined") return;
   var POLL_MS = 5000;
 
   function themeColors() {
@@ -399,15 +415,7 @@
       if (!window.__aifUnified || !window.__aifSnap || !data) return data;
       var snap = window.__aifSnap;
       var quote = snap.quotes && snap.quotes[symbol];
-      var held = null;
-      var list = snap.positions || [];
-      var i;
-      for (i = 0; i < list.length; i += 1) {
-        if (list[i] && String(list[i].symbol || "").toUpperCase() === symbol) {
-          held = list[i];
-          break;
-        }
-      }
+      var held = aifPositionForSymbol(snap.positions, symbol, el.getAttribute("data-ticket"));
       var next = {};
       var key;
       for (key in data) {
@@ -466,3 +474,7 @@
   window.__aifChartWait = 0;
   start();
 })();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { aifPositionForSymbol: aifPositionForSymbol };
+}

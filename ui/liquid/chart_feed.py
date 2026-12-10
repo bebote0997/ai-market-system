@@ -212,19 +212,56 @@ def _header_value(headers, name):
     return None
 
 
-def panel_answer(method, path, headers, env, *, now=None):
+def _query_value(query, name):
+    if isinstance(query, (bytes, bytearray)):
+        query = query.decode("ascii", "ignore")
+    parsed = parse_qs(str(query or ""), keep_blank_values=False)
+    raw = (parsed.get(name) or [""])[0]
+    return str(raw).strip()
+
+
+def _panel_env(env, query):
+    """``?cuenta=cuenta2`` reads that account's flag file. Anything else stays on cuenta 1.
+
+    Without the cuenta 2 module, the query does not fall through to cuenta 1's database.
+    """
+    if _query_value(query, "cuenta") != "cuenta2":
+        return env
+    try:
+        from execution.account_env import account2_enabled, account2_state_path
+    except ImportError:
+        return None
+    if not account2_enabled(env):
+        return env
+    path = account2_state_path(env)
+    if not path:
+        return None
+    out = dict(env)
+    out["AI_FLOOR_EXNESS_STATE_DB_PATH"] = path
+    out.pop("AI_FLOOR_DB_PATH", None)
+    return out
+
+
+def panel_answer(method, path, headers, env, *, now=None, query=""):
     """``(status, body, extra_headers)`` for ``GET /panel/snapshot.json``, or None for other paths.
 
     Same password as the chart. GET only. ``If-None-Match`` returns 304. The body is not stored
-    and does not write a flag. No account id, host, or key.
+    and does not write a flag. No account id, host, or key. ``?cuenta=cuenta2`` selects that book.
     """
-    raw_path = str(path or "").split("?", 1)[0]
+    raw_path = str(path or "")
+    if "?" in raw_path and not query:
+        raw_path, query = raw_path.split("?", 1)
+    raw_path = raw_path.split("?", 1)[0]
     if raw_path != _PANEL_PATH:
         return None
     if str(method or "").upper() != "GET":
         return 405, _body({"error": "method_not_allowed"}), [(b"allow", b"GET")]
     if not authorized(headers, env, now):
         return 401, _body({"error": "unauthorized"}), []
+    chosen = _panel_env(env, query)
+    if chosen is None:
+        return 404, _body({"error": "cuenta2_sin_estado"}), []
+    env = chosen
     from execution.panel_state import FLAG, empty_state
     from ui.exness_present import _flags
     from ui.liquid.model import panel_payload
@@ -302,7 +339,9 @@ class ChartFeedMiddleware:
             await send({"type": "http.response.body", "body": body})
             return
         if path.split("?", 1)[0] == "/panel/snapshot.json":
-            status, body, extra = panel_answer(method, path, scope.get("headers") or (), os.environ)
+            status, body, extra = panel_answer(
+                method, path, scope.get("headers") or (), os.environ,
+                query=scope.get("query_string") or b"")
             headers = [
                 (b"content-type", b"application/json; charset=utf-8"),
                 (b"cache-control", b"no-store"),

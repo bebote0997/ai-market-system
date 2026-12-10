@@ -1,5 +1,15 @@
 # Agent Changelog
 
+## 2026-12-10 — transferencias reales, panel idéntico con el flag apagado, cuenta 2
+
+- Una transferencia es el cambio de balance menos el P/L, el swap y la comisión de los deals cerrados en esa ventana. Un residuo menor de 1 USC no cuenta. El id es un hash de la ventana y del importe, así que un reintento no suma dos veces. Cada detección deja `TRANSFER_DETECTED`.
+- Si la bandera de transferencias no se puede leer, el freno usa 0 y evalúa igual que antes, incluido el cierre. No sale `equity_unavailable` sin aplanar.
+- Con `AI_FLOOR_PANEL_STATE` apagado, `apply_chart_feed` vuelve a ser el de main: casa por símbolo y reescribe solo el P/L, también si falta el ticket o la marca está vieja. El casamiento por ticket y el rechazo de marcas viejas corren solo con el flag en `1`.
+- `GET /panel/snapshot.json?cuenta=cuenta2` lee el libro de esa cuenta. `snapshot={}` no cae en la base de la cuenta 1. El bucle de 20 s no arranca mientras la instantánea sondea.
+- Un libro de más de 60 s no entra en el delta de equity, y `book_at` vacío no se sustituye por `at`. El cliente añade y quita filas, cambia el tono del signo, y en un 304 mide la edad con el reloj local. La cotización fresca aguanta 12 s. Las cotizaciones incluyen pares sin posición.
+- Sin merge, sin deploy, sin cambio de env, de estrategia, de PAPER ni de secretos.
+
+
 ## 2026-12-10 — pulido visual del panel (tipografía, frescura, curva, frenos)
 
 - Inter autoalojada (OFL), cifras tabulares, signo explícito y decimales fijos (JPY 3, FX 5, dinero 2). El verde `#16A34A` solo pinta el punto de frescura; el texto de P/L es más oscuro y lleva ▲/▼.
@@ -12,7 +22,7 @@
 ## 2026-12-10 — instantánea del panel, ticket, frenos sin transferencias, iconos
 
 - `panel_state` es un objeto con un solo `at`. Se publica en el sondeo que ya existe (sin un GET nuevo al broker) solo si `AI_FLOOR_PANEL_STATE` es exactamente `1`. Apagado, no se escribe y el panel de 20 s sigue igual. Encendido, el primer HTML y el bucle de 5 s leen esa foto; se ve la edad y una insignia si va atrasada.
-- `apply_chart_feed` y el gráfico casan por ticket. Una marca `stale` o sin hora no pisa la fila. El precio que se pinta es el de ese P/L.
+- Con `AI_FLOOR_PANEL_STATE=1`, `apply_chart_feed` y el gráfico casan por ticket. Una marca `stale` o sin hora no pisa la fila, y el precio que se pinta es el de ese P/L. Apagado, el panel sigue el camino de main.
 - Los frenos de Exness y el P/L de hoy y del ciclo usan `trading_pnl` (`nav - base - transfers`). Un retiro de 250 USC y un depósito de 5,000 USC no mueven el freno ni el P/L. Los importes siguen 200/1000 USC y 10/50 USD.
 - Un solo camino de tamaño (`_one_path`) si `AI_FLOOR_UNIFIED_SIZING=1`. Apagado, `capped_lots(10000, 10000, 1.10000, 1.09700)` sigue `0.33`. Encendido, con `volume_max` 0.10 ese mismo caso da `0.10`.
 - Navegación con cinco SVG de línea (Lucide, ISC), iguales en el lateral y en la barra inferior. Tipografía y botones un poco más firmes; el número sigue `30,948.81`. Sin botón nuevo, sin tocar la contraseña, Exportar CSV ni el modo oscuro.

@@ -143,6 +143,12 @@ def _deal_node(item):
             value = item.get(name)
         if isinstance(value, str) and value.strip():
             row[name] = value.strip()
+    for name in ("swap", "commission"):
+        value = node.get(name)
+        if value in (None, "") and item is not node:
+            value = item.get(name)
+        if value not in (None, ""):
+            row[name] = value
     return row
 
 
@@ -985,6 +991,9 @@ def _json_deals(deals):
             "event_time": deal.get("event_time"),
             "open_time": deal.get("open_time"),
         })
+        for name in ("swap", "commission"):
+            if deal.get(name) not in (None, ""):
+                rows[-1][name] = deal.get(name)
     return rows
 
 

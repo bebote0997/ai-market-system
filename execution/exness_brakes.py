@@ -7,6 +7,7 @@ Both halt until ``clear_halt`` is called with ``RESUME_EXNESS``. Any other curre
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+import hashlib
 import json
 import logging
 import os
@@ -34,6 +35,9 @@ LAST_READ_FLAG = "exness_last_read_at"
 START_FLAG = "exness_brake_start"
 DAY_TRANSFERS_FLAG = "exness_brake_day_transfers"
 START_TRANSFERS_FLAG = "exness_brake_transfers"
+TRANSFER_IDS_FLAG = "exness_brake_transfer_ids"
+BALANCE_MARK_FLAG = "exness_brake_balance_mark"
+TRANSFER_MIN = Decimal("1")
 STATE_FLAG = "exness_brake_state"
 LINK_FLAG = "exness_link"
 LINK_AT_FLAG = "exness_link_at"
@@ -100,6 +104,76 @@ def _money(value):
     except (ArithmeticError, ValueError):
         return None
     return out if out.is_finite() else None
+
+
+def transfer_identity(start, end, amount):
+    """Stable id of one window and one amount. A retry hashes to the same id."""
+    raw = "|".join((
+        start.astimezone(timezone.utc).isoformat(),
+        end.astimezone(timezone.utc).isoformat(),
+        format(amount, "f"),
+    ))
+    return hashlib.sha256(raw.encode("ascii")).hexdigest()[:32]
+
+
+def _stamp(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None or stamp.utcoffset() is None:
+        return None
+    return stamp.astimezone(timezone.utc)
+
+
+def _balance_mark(store):
+    try:
+        raw = store.get_flag(BALANCE_MARK_FLAG)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    balance = _money(parsed.get("balance"))
+    stamp = _stamp(parsed.get("at"))
+    if balance is None or stamp is None:
+        return None
+    return stamp, balance
+
+
+def _leg(deal, key):
+    raw = deal.get(key) if isinstance(deal, dict) else None
+    if isinstance(raw, dict):
+        raw = raw.get("amount")
+    return _money(raw) or Decimal(0)
+
+
+def _deal_pnl_between(deals, start, end):
+    """Closed-deal profit + swap + commission with a time inside (start, end]."""
+    total = Decimal(0)
+    if not isinstance(deals, list):
+        return total
+    for deal in deals:
+        if not isinstance(deal, dict):
+            continue
+        stamp = _stamp(deal.get("event_time") or deal.get("create_time"))
+        if stamp is None or not (start < stamp <= end):
+            continue
+        total += _leg(deal, "profit") + _leg(deal, "swap") + _leg(deal, "commission")
+    return total
+
+
+def _write_mark(store, balance, now):
+    store.set_flag(BALANCE_MARK_FLAG, json.dumps(
+        {"balance": format(balance, "f"), "at": now.astimezone(timezone.utc).isoformat()},
+        separators=(",", ":")))
 
 
 def _env_amount(raw, default):
@@ -199,9 +273,11 @@ class ExnessBrakes:
         cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG)
         if day_open is None or start is None or day_open <= 0 or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
-        if day_transfers is None or cycle_transfers is None:
-            return BrakeStatus(False, False, "equity_unavailable")
-        # Deposits and withdrawals are not P/L. Amounts and percentages stay as configured.
+        # An unreadable transfer flag is zero. The brake still evaluates and still flattens.
+        if day_transfers is None:
+            day_transfers = Decimal(0)
+        if cycle_transfers is None:
+            cycle_transfers = Decimal(0)
         day_pnl = trading_pnl(equity, day_open, day_transfers)
         cycle_pnl = trading_pnl(equity, start, cycle_transfers)
         if day_pnl is None or cycle_pnl is None:
@@ -215,35 +291,96 @@ class ExnessBrakes:
         return BrakeStatus(True, False, None)
 
     def _net_transfers(self, key):
-        raw = self._store.get_flag(key)
+        try:
+            raw = self._store.get_flag(key)
+        except Exception:  # noqa: BLE001 - an unreadable flag is zero, and the brake still runs
+            return None
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             return Decimal(0)
         return _money(raw)
 
-    def record_transfer(self, amount, now):
+    def _seen_transfer_ids(self):
+        try:
+            raw = self._store.get_flag(TRANSFER_IDS_FLAG)
+        except Exception:  # noqa: BLE001
+            return []
+        if not isinstance(raw, str) or not raw.startswith("["):
+            return []
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [item for item in parsed if isinstance(item, str) and item]
+    def record_transfer(self, amount, now, transfer_id=None):
         """Remember a deposit (+) or withdrawal (−) so the brakes and the P/L ignore it.
 
-        The sign matches ``daily_loss_limit.record_transfer``. The day bucket moves only
-        after that day's base exists; the cycle bucket moves only after the start exists.
-        A cash movement before the base is set is already inside the next base.
+        The sign matches ``daily_loss_limit.record_transfer``. The same ``transfer_id`` is applied once.
+        The day bucket moves only after that day's base exists; the cycle bucket moves only after the start exists.
         """
         amount = _money(amount)
         if amount is None or amount == 0:
             raise ValueError("amount must be a non-zero number")
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be a timezone-aware datetime")
+        if transfer_id is not None and (not isinstance(transfer_id, str) or not transfer_id.strip()):
+            raise ValueError("transfer_id")
+        seen = self._seen_transfer_ids()
+        if transfer_id and transfer_id in seen:
+            return False
+        moved = False
         key = day_key(now.astimezone(timezone.utc))
         if self._store.get_flag(DAY_FLAG) == key and _money(self._store.get_flag(DAY_EQUITY_FLAG)) is not None:
             current = self._net_transfers(DAY_TRANSFERS_FLAG)
             if current is None:
-                raise ValueError("transfers unreadable")
+                current = Decimal(0)
             self._store.set_flag(DAY_TRANSFERS_FLAG, format(current + amount, "f"))
+            moved = True
         if _money(self._store.get_flag(START_FLAG)) is not None:
             current = self._net_transfers(START_TRANSFERS_FLAG)
             if current is None:
-                raise ValueError("transfers unreadable")
+                current = Decimal(0)
             self._store.set_flag(START_TRANSFERS_FLAG, format(current + amount, "f"))
-        LOG.info("component=exness event=TRANSFER_RECORDED amount=%s", format(amount, "f"))
+            moved = True
+        if transfer_id:
+            seen.append(transfer_id)
+            self._store.set_flag(TRANSFER_IDS_FLAG, json.dumps(seen[-80:]))
+        if moved:
+            LOG.info("component=exness event=TRANSFER_RECORDED amount=%s", format(amount, "f"))
+        return moved
+
+    def note_balance(self, balance, deals, now):
+        """A transfer is the balance change minus closed-deal P/L, swap and commission.
+
+        A residual under 1 USC is ignored. The id is a hash of the window and the amount,
+        so the same window is recorded once. Logs ``TRANSFER_DETECTED`` for each new one.
+        """
+        balance = _money(balance)
+        if balance is None:
+            return None
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            return None
+        previous = _balance_mark(self._store)
+        if previous is None:
+            _write_mark(self._store, balance, now)
+            return None
+        start, previous_balance = previous
+        if now <= start:
+            return None
+        explained = _deal_pnl_between(deals, start, now)
+        residual = (balance - previous_balance) - explained
+        if abs(residual) < TRANSFER_MIN:
+            _write_mark(self._store, balance, now)
+            return None
+        ident = transfer_identity(start, now, residual)
+        if ident in self._seen_transfer_ids():
+            _write_mark(self._store, balance, now)
+            return None
+        self.record_transfer(residual, now, transfer_id=ident)
+        LOG.info("component=exness event=TRANSFER_DETECTED amount=%s id=%s", format(residual, "f"), ident)
+        _write_mark(self._store, balance, now)
+        return residual
 
 
 def _stored(store, key):
