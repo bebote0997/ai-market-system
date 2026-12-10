@@ -819,6 +819,9 @@ if (aifAgeLabel(aged).age !== 20) process.exit(6);
 
     def test_mobile_blank_row_is_an_article_in_the_browser(self):
         import subprocess
+        chrome = "/usr/local/bin/google-chrome"
+        if not Path(chrome).is_file():
+            self.skipTest("headless Chrome is not on this runner")
         page = Path("/tmp/mini-row.html")
         live = (ROOT / "ui/static/liquid/live.js").resolve().as_uri()
         page.write_text(
@@ -834,7 +837,7 @@ if (aifAgeLabel(aged).age !== 20) process.exit(6);
             "</script></body></html>",
             encoding="utf-8")
         result = subprocess.run(
-            ["timeout", "8", "/usr/local/bin/google-chrome", "--headless=new", "--disable-gpu",
+            ["timeout", "8", chrome, "--headless=new", "--disable-gpu",
              "--no-sandbox", "--virtual-time-budget=1000", "--dump-dom", page.resolve().as_uri()],
             capture_output=True, text=True, timeout=15)
         dom = result.stdout
