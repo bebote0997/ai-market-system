@@ -739,6 +739,35 @@ class RealBrokerReviewTests(unittest.TestCase):
             self.assertTrue(any(row["ticket"] == "11" and row["reason"] == "manual" and row["status"] == "closed"
                                 for row in rows))
 
+    def test_exits_mode_main_opens_no_entries(self):
+        import signal as signal_mod
+        from runtime.cuenta2_runner import main
+
+        class Clock:
+            def __init__(self):
+                self.at = WHEN
+
+            def __call__(self):
+                return self.at
+
+        with tempfile.TemporaryDirectory() as folder:
+            child, _parent = self._child(folder)
+            child["AI_FLOOR_ACCOUNT_2_MODE"] = "exits"
+            clock = Clock()
+            fake = self._book(clock)
+            self._ticks(fake, WHEN)
+            publish(signal_path(child), {
+                "signal_id": "london-exits-no-entry", "action": "enter", "kind": "london",
+                "symbol": "USDJPY", "side": "SHORT", "trigger_at": WHEN.isoformat(),
+                "high": "157.250", "low": "157.200"})
+            try:
+                main(child, transport=fake, clock=clock, sleep=lambda _seconds: None, cycles=1)
+            finally:
+                signal_mod.signal(signal_mod.SIGTERM, signal_mod.SIG_DFL)
+                signal_mod.signal(signal_mod.SIGINT, signal_mod.SIG_DFL)
+            self.assertEqual([item for item in fake.commands if item.kind == "MARKET"], [])
+            self.assertEqual(fake.positions, [])
+
     def test_n3_stop_file_flattens_clears_and_stops(self):
         import os
         import signal as signal_mod

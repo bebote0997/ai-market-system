@@ -5,6 +5,7 @@
 - Si `cuenta2_stop.request` está y `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0`, el bucle no se sale: sigue en salidas (cierre manual, 11:00 ET, 30 min) y no abre. Tras un reinicio el supervisor vuelve a lanzar ese proceso, solo en salidas, y lo relanza si se cae. Con el aplanado permitido el supervisor no lo lanza.
 - Para volver a operar: borrar `cuenta2_stop.request` y reiniciar el servicio en Render.
 - `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío. El hijo usa `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. No se documenta un número de producción.
+- Con `AI_FLOOR_ACCOUNT_2_MODE=exits`, `main()` no abre aunque la señal de la Cuenta 1 esté fresca.
 
 
 ## 2026-12-09 — la parada de la cuenta 2 no se relanza
