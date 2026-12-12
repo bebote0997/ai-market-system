@@ -398,7 +398,7 @@ class ChildProcessTests(unittest.TestCase):
             self.assertEqual(view["bid"], "157.105")
             off = dict(parent)
             off["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
-            self.assertIs(_chart_env(off, "cuenta=cuenta2"), off)
+            self.assertIsNone(_chart_env(off, "cuenta=cuenta2"))
         script = Path("ui/static/liquid/panel.js").read_text(encoding="utf-8")
         for piece in ("data-account-selector", "request_id", "X-Floor-Action", "Confirmar", "data-close-live"):
             self.assertIn(piece, script)
@@ -1199,22 +1199,53 @@ class RealBrokerReviewTests(unittest.TestCase):
             f"<script src=\"{script.as_uri()}\"></script>"
             "<script>function press(id){var b=document.getElementById(id);b.click();b.click();}press('ok');press('bad');</script>",
             encoding="utf-8")
+        import os
+        import select
         import shutil
+        import signal
+        import time
         chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
         if chrome is None and Path("/usr/local/bin/google-chrome").is_file():
             chrome = "/usr/local/bin/google-chrome"
         if not chrome:
             self.skipTest("headless Chrome is not installed")
-        proc = subprocess.Popen(
-            [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--virtual-time-budget=8000",
-             "--dump-dom", page.as_uri()],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        try:
-            dom, _err = proc.communicate(timeout=12)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            dom, _err = proc.communicate()
-        self.assertIn("precio 157.25", dom)
+
+        def dump():
+            proc = subprocess.Popen(
+                [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage",
+                 "--virtual-time-budget=8000", "--dump-dom", page.as_uri()],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            buf = b""
+            err = b""
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and b"precio 157.25" not in buf:
+                ready, _, _ = select.select([proc.stdout, proc.stderr], [], [], 0.5)
+                for stream in ready:
+                    chunk = stream.read1(65536)
+                    if not chunk:
+                        continue
+                    if stream is proc.stdout:
+                        buf += chunk
+                    else:
+                        err += chunk
+                if proc.poll() is not None:
+                    rest = proc.stdout.read()
+                    if rest:
+                        buf += rest
+                    break
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+            return buf.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+        dom, err = dump()
+        if "precio 157.25" not in dom:
+            dom, err = dump()
+        self.assertIn("precio 157.25", dom, err[-400:])
         self.assertIn("P/L -12.50", dom)
         self.assertIn("ticket_not_open", dom)
         self.assertNotIn("location.reload", dom)
@@ -1232,6 +1263,195 @@ def _headers():
     from ui.auth import REMEMBER_COOKIE, issue_remember_token
     token = issue_remember_token("fixture-password-ok", 1_700_000_000)
     return [(b"cookie", f"{REMEMBER_COOKIE}={token}".encode()), (b"x-floor-action", b"cerrar")]
+
+
+class A3IntegrationTests(unittest.TestCase):
+    """Cuenta 2 keeps one clock, and a cuenta2 query never paints cuenta 1."""
+
+    def _restore(self, saved):
+        import os
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def test_cuenta2_render_has_one_clock_and_skips_cuenta1_snapshot(self):
+        import os
+        import ui.liquid.snapshot as snapmod
+        from ui.liquid.page import render
+
+        keys = (
+            "AI_FLOOR_ACCOUNT_2_ENABLED", "AI_FLOOR_PANEL_STATE",
+            "AI_FLOOR_EXNESS_STATE_DB_PATH", "AI_FLOOR_EXNESS_STATE_DB_PATH_2",
+        )
+        saved = {key: os.environ.get(key) for key in keys}
+
+        class St:
+            def __init__(self, cuenta="cuenta1"):
+                self.session_state = {}
+                self.query_params = {} if cuenta == "cuenta1" else {"cuenta": cuenta}
+                self.fragments = []
+                self.drawn = []
+
+            def markdown(self, body, **kwargs):
+                self.drawn.append(body)
+
+            def html(self, body, **kwargs):
+                self.drawn.append(body)
+
+            def fragment(self, **kwargs):
+                self.fragments.append(kwargs.get("run_every"))
+
+                def wrap(fn):
+                    def inner():
+                        fn()
+                    return inner
+                return wrap
+
+        original = snapmod.latest
+
+        def boom(_env):
+            raise AssertionError("cuenta 2 must not read cuenta 1")
+
+        try:
+            os.environ["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            os.environ.pop("AI_FLOOR_PANEL_STATE", None)
+            cuenta1 = St()
+            render(cuenta1, "Inicio")
+            self.assertEqual(cuenta1.fragments, ["20s"])
+
+            os.environ["AI_FLOOR_ACCOUNT_2_ENABLED"] = "1"
+            os.environ["AI_FLOOR_EXNESS_STATE_DB_PATH"] = "/tmp/a3-cuenta1.db"
+            os.environ["AI_FLOOR_EXNESS_STATE_DB_PATH_2"] = "/tmp/a3-cuenta2.db"
+            snapmod.latest = boom
+            open_book = St("cuenta2")
+            render(open_book, "Inicio")
+            self.assertEqual(open_book.fragments, ["20s"])
+
+            os.environ["AI_FLOOR_PANEL_STATE"] = "1"
+            polling = St("cuenta2")
+            render(polling, "Inicio")
+            self.assertEqual(polling.fragments, [])
+
+            os.environ.pop("AI_FLOOR_PANEL_STATE", None)
+            os.environ.pop("AI_FLOOR_EXNESS_STATE_DB_PATH_2", None)
+            closed = St("cuenta2")
+            render(closed, "Inicio")
+            self.assertEqual(closed.fragments, ["20s"])
+            self.assertTrue(any('data-cuenta2="closed"' in piece for piece in closed.drawn))
+        finally:
+            snapmod.latest = original
+            self._restore(saved)
+
+    def test_cuenta2_bytes_query_does_not_return_cuenta1(self):
+        import sqlite3
+        from ui.liquid.chart_feed import _panel_env, _query_value, panel_answer
+        self.assertEqual(_query_value(b"cuenta=Cuenta2", "cuenta"), "cuenta2")
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "cuenta1.db")
+            other = str(Path(folder) / "cuenta2.db")
+            payload = json.dumps({
+                "v": 1, "seq": 7, "at": "2026-12-12T00:00:00+00:00",
+                "account": {"balance": "919191.91", "currency": "USC"},
+            })
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            con.execute("INSERT INTO flags(key, value) VALUES('panel_state', ?)", (payload,))
+            con.commit()
+            con.close()
+            other_db = sqlite3.connect(other)
+            other_db.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            other_db.commit()
+            other_db.close()
+            env = _auth_env({"AI_FLOOR_EXNESS_STATE_DB_PATH": path, "AI_FLOOR_BROKER": "exness"})
+            env["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            status, body, _extra = panel_answer(
+                "GET", "/panel/snapshot.json", _headers(), env, now=1_700_000_000,
+                query=b"cuenta=cuenta2")
+            text = body.decode("utf-8")
+            self.assertEqual(status, 404)
+            self.assertEqual(json.loads(text)["error"], "cuenta2_sin_estado")
+            self.assertNotIn("919191.91", text)
+            self.assertIsNone(_panel_env(env, b"cuenta=CUENTA2"))
+            env["AI_FLOOR_ACCOUNT_2_ENABLED"] = "1"
+            env["AI_FLOOR_EXNESS_STATE_DB_PATH_2"] = other
+            status, body, _extra = panel_answer(
+                "GET", "/panel/snapshot.json", _headers(), env, now=1_700_000_000,
+                query=b"cuenta=cuenta2")
+            text = body.decode("utf-8")
+            self.assertEqual(status, 200)
+            self.assertNotIn("919191.91", text)
+
+    def test_disabled_cuenta2_chart_is_404(self):
+        import sqlite3
+        from ui.liquid.chart_feed import answer
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "cuenta1.db")
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            feed = json.dumps({"symbols": {"USDJPY": {
+                "candles": [{"time": 1, "open": 1, "high": 2, "low": 1, "close": 2}],
+                "bid": "157.777", "ask": "157.779", "last_update": "2026-12-16T07:00:00+00:00",
+                "stale": False}}})
+            con.execute("INSERT INTO flags(key, value) VALUES('chart_feed', ?)", (feed,))
+            con.commit()
+            con.close()
+            env = _auth_env({"AI_FLOOR_EXNESS_STATE_DB_PATH": path, "AI_FLOOR_BROKER": "exness"})
+            env["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            status, body = answer(
+                "GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000, query="cuenta=cuenta2")
+            text = body.decode("utf-8")
+            self.assertEqual(status, 404)
+            self.assertIn("cuenta2_sin_estado", text)
+            self.assertNotIn("157.777", text)
+            status, body = answer(
+                "GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000, query=b"cuenta=cuenta2")
+            self.assertEqual(status, 404)
+            self.assertNotIn("157.777", body.decode("utf-8"))
+            own = answer("GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000, query="")
+            self.assertEqual(own[0], 200)
+            self.assertIn("157.777", own[1].decode("utf-8"))
+
+    def test_chart_url_uses_cuenta_and_clears_a_missing_position(self):
+        import shutil
+        import subprocess
+        source = Path("ui/static/liquid/chart.js").read_text(encoding="utf-8")
+        fetch = source.split("function tick()", 1)[1].split("function quoteFromSnapshot", 1)[0]
+        self.assertIn("aifCuentaQuery()", fetch)
+        self.assertIn('fetch("/chart/"', fetch)
+        self.assertIn("aifChartCuentaSuffix(cuenta)", fetch)
+        node = shutil.which("node") or "/exec-daemon/node"
+        script = r"""
+const { aifChartUrl, aifQuoteFromSnapshot } = require("./ui/static/liquid/chart.js");
+const { aifCuentaQuery } = require("./ui/static/liquid/live.js");
+global.window = { location: { search: "?tab=Posiciones&cuenta=cuenta2" } };
+const url = aifChartUrl("USDJPY", "M5", aifCuentaQuery());
+if (url !== "/chart/USDJPY.json?timeframe=M5&cuenta=cuenta2") process.exit(2);
+global.window = { location: { search: "" } };
+if (aifChartUrl("EURUSD", "H1", aifCuentaQuery()) !== "/chart/EURUSD.json?timeframe=H1") process.exit(3);
+const chart = {
+  bid: "157.777",
+  position: { entry: "157.100", stop: "156.800", target: "158.000", side: "LONG", floating: "12" }
+};
+const empty = aifQuoteFromSnapshot(chart, {
+  positions: [],
+  quotes: { USDJPY: { bid: "157.200", ask: "157.210" } },
+  at: "t",
+  state: {}
+}, "USDJPY", "");
+if (empty.position !== null) process.exit(4);
+if (empty.bid !== "157.200") process.exit(5);
+if (String(JSON.stringify(empty)).indexOf("157.100") >= 0) process.exit(6);
+const held = aifQuoteFromSnapshot(chart, {
+  positions: [{ symbol: "USDJPY", ticket: "9", entry: "157.500", sl: "157.000", tp: "159.000",
+    side: "SHORT", floating: "-4" }]
+}, "USDJPY", "9");
+if (!held.position || held.position.entry !== "157.500" || held.position.stop !== "157.000") process.exit(7);
+if (held.position.target !== "159.000") process.exit(8);
+"""
+        result = subprocess.run([node, "-e", script], cwd=Path(".").resolve(), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":

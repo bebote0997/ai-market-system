@@ -14,7 +14,7 @@ import re
 
 from execution.exness_brakes import LIVE_FLAG, USC_DAILY, USC_DRAWDOWN, _money
 from execution.session_combo import FIX_SYMBOLS, LONDON, LONDON_SYMBOL, NY, fix_key, london_key
-from ui.exness_present import LABEL, OFF_SAFETY, broker_is_exness, brake_view, clock_line, live_badge, money_line, read_account, session_clock
+from ui.exness_present import LABEL, OFF_SAFETY, broker_is_exness, brake_view, live_badge, money_line, read_account, session_clock
 from ui.i18n_es import datetime_et, long_date_et
 
 MISSING = "sin datos"
@@ -107,6 +107,53 @@ def _plain(amount):
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text or "0"
+
+
+def format_price(amount, symbol):
+    """Fixed decimals for a displayed price. JPY 3, other FX 5. Not money."""
+    from decimal import ROUND_HALF_UP
+    if isinstance(amount, str):
+        text = amount.strip()
+        if not text or text == MISSING:
+            return MISSING
+        try:
+            amount = Decimal(text)
+        except (ArithmeticError, ValueError):
+            return text
+    if not isinstance(amount, Decimal) or not amount.is_finite():
+        return MISSING
+    quantum = Decimal("0.001") if "JPY" in str(symbol or "").upper() else Decimal("0.00001")
+    return format(amount.quantize(quantum, rounding=ROUND_HALF_UP), "f")
+
+
+def prices_desynced(card, chart, symbol):
+    """True when the card price and the chart price differ by more than one pip."""
+    left, right = _money(card), _money(chart)
+    if left is None or right is None:
+        return False
+    pip = Decimal("0.01") if "JPY" in str(symbol or "").upper() else Decimal("0.0001")
+    return abs(left - right) > pip
+
+
+def age_chip(snap, now):
+    """``hh:mm:ss ET · hace N s`` and fresh / aging / stale from the snapshot age."""
+    if not isinstance(snap, dict):
+        return None
+    at = _aware(snap.get("at"))
+    now = _aware(now)
+    if at is None or now is None:
+        return None
+    age = (now - at).total_seconds()
+    if age < 0:
+        age = 0
+    if age <= 15:
+        state = "fresh"
+    elif age <= 60:
+        state = "aging"
+    else:
+        state = "stale"
+    local = at.astimezone(NY)
+    return {"text": f"Actualizado {local:%H:%M:%S} ET · hace {int(age)} s", "state": state, "age_s": age}
 
 
 def _signed(amount, currency):
@@ -426,7 +473,8 @@ def _stats(legs, currency):
     count = len(known)
     blank = {"count": str(count), "winners": MISSING, "win_pct": MISSING, "losers": MISSING, "loss_pct": MISSING,
              "gross_win": MISSING, "gross_loss": MISSING, "net": MISSING, "net_tone": "",
-             "profit_factor": MISSING, "drawdown": MISSING, "avg_win": MISSING, "avg_loss": MISSING}
+             "profit_factor": MISSING, "drawdown": MISSING, "avg_win": MISSING, "avg_loss": MISSING,
+             "expectancy_r": MISSING, "sample_warning": ""}
     if count == 0:
         return blank
     winners = [item for item in known if item > 0]
@@ -441,6 +489,15 @@ def _stats(legs, currency):
         peak = max(peak, equity)
         worst = max(worst, peak - equity)
     factor = MISSING if not losers else f"{(gross_win / gross_loss):.2f}"
+    expectancy_r = MISSING
+    if losers:
+        avg_win = (gross_win / Decimal(len(winners))) if winners else Decimal(0)
+        avg_loss = gross_loss / Decimal(len(losers))
+        if avg_loss > 0:
+            win_rate = Decimal(len(winners)) / Decimal(count)
+            loss_rate = Decimal(len(losers)) / Decimal(count)
+            expectancy = (win_rate * avg_win - loss_rate * avg_loss) / avg_loss
+            expectancy_r = f"{expectancy:.2f} R"
     return {"count": str(count), "winners": str(len(winners)),
             "win_pct": f"{(Decimal(len(winners)) / Decimal(count) * 100):.1f} %",
             "losers": str(len(losers)), "loss_pct": f"{(Decimal(len(losers)) / Decimal(count) * 100):.1f} %",
@@ -448,7 +505,9 @@ def _stats(legs, currency):
             "net": net, "net_tone": net_tone, "profit_factor": factor,
             "drawdown": money_line(worst, currency),
             "avg_win": money_line(gross_win / len(winners), currency) if winners else MISSING,
-            "avg_loss": money_line(gross_loss / len(losers), currency) if losers else MISSING}
+            "avg_loss": money_line(gross_loss / len(losers), currency) if losers else MISSING,
+            "expectancy_r": expectancy_r,
+            "sample_warning": "muestra pequeña" if 0 < count < 30 else ""}
 
 
 def _strategy(legs, now):
@@ -472,7 +531,7 @@ def _strategy(legs, now):
     close_state, close_tone = _close_pill(london_leg, now)
     limit_state, limit_tone = _limit_pill(london_leg)
     fix_state, fix_tone = _pill(fix_leg)
-    usdjpy_state, usdjpy_tone = _pill(london_leg)
+    usdjpy_state, usdjpy_tone = ("sin señal hoy", "na") if london_leg is None else _pill(london_leg)
     return {
         "now": long_date_et(now), "london": london, "fix": fix,
         "steps": [
@@ -555,11 +614,19 @@ def _curve(curve, now, currency):
     return full
 
 
-def _used(base_text, equity):
+def _transfer_amount(raw):
+    """Net deposits. ``none`` and a blank flag are zero, so a panel with no transfers is unchanged."""
+    if raw in (None, "", "none"):
+        return Decimal(0)
+    amount = _money(raw)
+    return Decimal(0) if amount is None else amount
+
+
+def _used(base_text, equity, transfers=0):
     base = _money(base_text)
     if base is None or equity is None:
         return None
-    loss = base - equity
+    loss = base - equity + _transfer_amount(transfers)
     return loss if loss > 0 else Decimal(0)
 
 
@@ -671,7 +738,7 @@ def _close_pill(leg, now):
 
 def _pair(fix, symbol):
     if not isinstance(fix, dict):
-        return {"symbol": symbol, "state": MISSING, "tone": "na"}
+        return {"symbol": symbol, "state": "sin señal hoy", "tone": "na"}
     own = fix.get("symbol")
     status = fix.get("status")
     if status == "skipped" and not own:
@@ -798,8 +865,55 @@ def _brake_state_line(flags, brakes, equity, currency):
     return f"equity {shown} · límite diario {money_line(brakes.get('daily'), 'USC')} · freno {halt}"
 
 
-def apply_chart_feed(view, raw):
-    """Put the chart cache's recomputed floating P/L on the panel rows. No broker read."""
+_FEED_FRESH_SECONDS = 60
+
+
+def _feed_rows(block):
+    """Positions in one symbol block, addressed by ticket. A symbol match is not a ticket match."""
+    if not isinstance(block, dict):
+        return {}
+    rows = block.get("positions") if isinstance(block.get("positions"), list) else []
+    single = block.get("position")
+    if isinstance(single, dict):
+        rows = list(rows) + [single]
+    found = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        ticket = _ident(item.get("ticket") if item.get("ticket") is not None else item.get("position_id"))
+        if ticket:
+            found.setdefault(ticket, item)
+    return found
+
+
+def _feed_fresh(block, now):
+    """Reject a stale or undated block. A missing clock is not a fresh mark."""
+    if not isinstance(block, dict) or block.get("stale") is True:
+        return False
+    stamp = _aware(block.get("last_update"))
+    if stamp is None:
+        return False
+    age = (now - stamp).total_seconds()
+    return 0 <= age <= _FEED_FRESH_SECONDS
+
+
+def _feed_mark(row_side_held, block, held):
+    mark = _money(held.get("mark"))
+    if mark is not None:
+        return mark
+    side = held.get("side") if held.get("side") in ("LONG", "SHORT") else None
+    if side is None:
+        side = "LONG" if row_side_held in ("Compra", "LONG") else "SHORT" if row_side_held in ("Venta", "SHORT") else None
+    if not isinstance(block, dict) or side is None:
+        return None
+    return _money(block.get("bid") if side == "LONG" else block.get("ask"))
+
+
+def _apply_chart_feed_main(view, raw):
+    """The chart overlay as it behaves on main: match the symbol and rewrite the floating P/L only.
+
+    A missing ticket and a stale block still update the P/L. The current price stays the cycle price.
+    """
     if not isinstance(view, dict):
         return view
     positions = view.get("positions")
@@ -837,6 +951,245 @@ def apply_chart_feed(view, raw):
         positions["floating"] = text
         positions["floating_tone"] = tone
     return view
+
+
+def apply_chart_feed(view, raw, now=None, *, strict=None):
+    """Put the chart cache's price and floating P/L on the matching ticket. No broker read.
+
+    With ``AI_FLOOR_PANEL_STATE`` off (the default) this is the main overlay: symbol match,
+    floating P/L only, stale blocks included. The ticket match and the stale rejection run
+    only when that flag is exactly ``1`` or ``strict=True``.
+    """
+    if strict is None:
+        from execution.panel_state import enabled
+        strict = enabled()
+    if not strict:
+        return _apply_chart_feed_main(view, raw)
+    if not isinstance(view, dict):
+        return view
+    positions = view.get("positions")
+    if not isinstance(positions, dict) or positions.get("state") != "rows":
+        return view
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return view
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return view
+    symbols = payload.get("symbols") if isinstance(payload, dict) else None
+    if not isinstance(symbols, dict):
+        return view
+    now = _now(now)
+    currency = view.get("currency") or "USC"
+    profits = []
+    rows = positions.get("rows") or []
+    priced = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        symbol = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
+        block = symbols.get(symbol)
+        if not _feed_fresh(block, now):
+            continue
+        held = _feed_rows(block).get(str(row.get("ticket") or ""))
+        if not isinstance(held, dict):
+            continue
+        stamp = _aware(block.get("last_update"))
+        already = _aware(row.get("mark_at"))
+        if already is not None and stamp is not None and stamp < already:
+            continue
+        mark = _feed_mark(row.get("side"), block, held)
+        amount = _money(held.get("floating"))
+        if mark is None or amount is None:
+            continue
+        text, tone = _signed(amount, currency)
+        row["current"] = _plain(mark)
+        row["floating"] = text
+        row["floating_tone"] = tone
+        row["mark_at"] = block.get("last_update")
+        profits.append(amount)
+        priced += 1
+    if rows and priced == len(rows):
+        text, tone = _signed(sum(profits, Decimal(0)), currency)
+        positions["floating"] = text
+        positions["floating_tone"] = tone
+    return view
+
+
+def panel_payload(snap, now):
+    """Snapshot plus ``server_now`` and the same display strings the cards use."""
+    now = _now(now)
+    body = dict(snap) if isinstance(snap, dict) else {}
+    body["server_now"] = now.astimezone(timezone.utc).isoformat()
+    account = body.get("account") if isinstance(body.get("account"), dict) else {}
+    currency = account.get("currency") if account.get("currency") in ("USC", "USD") else "USC"
+    display = {}
+    equity = _money(account.get("equity_live"))
+    balance = _money(account.get("balance"))
+    today = _money(account.get("today_pl"))
+    cycle = _money(account.get("cycle_pl"))
+    if equity is not None:
+        display["equity"] = money_line(equity, currency)
+    if balance is not None:
+        display["balance"] = money_line(balance, currency)
+    if today is not None:
+        display["today"] = _signed(today, currency)[0]
+    if cycle is not None:
+        display["total"] = _signed(cycle, currency)[0]
+    floating_total = _money(body.get("floating_total"))
+    if floating_total is not None:
+        display["floating_total"] = _signed(floating_total, currency)[0]
+    shown = {}
+    for item in body.get("positions") or []:
+        if not isinstance(item, dict):
+            continue
+        ticket = str(item.get("ticket") or "")
+        mark = _money(item.get("mark"))
+        floating = _money(item.get("floating"))
+        if not ticket or mark is None or floating is None:
+            continue
+        shown[ticket] = {"mark": format_price(mark, item.get("symbol")), "floating": _signed(floating, currency)[0]}
+    display["positions"] = shown
+    body["display"] = display
+    return body
+
+
+def apply_panel_state(view, raw, now=None):
+    """Paint every live number from one snapshot. A missing or old snapshot is not mixed in."""
+    from execution.panel_state import present
+    if not isinstance(view, dict):
+        return view
+    now = _now(now)
+    view["panel_on"] = True
+    snap = None
+    if isinstance(raw, str) and raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("v") == 1:
+            snap = parsed
+    info = present(snap, now)
+    view["fresh_badge"] = info.get("badge") or ""
+    view["fresh_tone"] = info.get("tone") or ""
+    state = snap.get("state") if isinstance(snap, dict) else None
+    if isinstance(state, dict) and state.get("reconcile") in ("sin conciliar", "anomalia", "aviso"):
+        view["reconcile"] = state["reconcile"]
+    view["panel_json"] = json.dumps(panel_payload(snap, now), ensure_ascii=True, separators=(",", ":"))
+    view["age_chip"] = age_chip(snap, now)
+    at = _aware(snap.get("at")) if isinstance(snap, dict) else None
+    if at is not None:
+        view["clock"] = long_date_et(at)
+    _mark_desync(view, snap)
+    _mark_divergence(view, bool(info.get("overlay")) and snap is not None)
+    if not info.get("overlay") or snap is None:
+        return view
+    account = snap.get("account") if isinstance(snap.get("account"), dict) else {}
+    currency = account.get("currency") if account.get("currency") in ("USC", "USD") else (view.get("currency") or "USC")
+    _overlay_money(view, "equity", _money(account.get("equity_live")), currency, signed=False)
+    _overlay_money(view, "balance", _money(account.get("balance")), currency, signed=False)
+    _overlay_money(view, "today", _money(account.get("today_pl")), currency, signed=True)
+    _overlay_money(view, "total", _money(account.get("cycle_pl")), currency, signed=True)
+    _overlay_positions(view, snap, currency)
+    _mark_desync(view, snap)
+    return view
+
+
+def _mark_divergence(view, overlay):
+    """A card is marked only when its numbers are not the global snapshot."""
+    mark = None if overlay else "stale"
+    kpis = view.get("kpis") if isinstance(view.get("kpis"), dict) else {}
+    for key, item in kpis.items():
+        if not isinstance(item, dict):
+            continue
+        # Día del ciclo and Operaciones are not market figures.
+        if key in ("cycle", "trades") or not mark:
+            item.pop("mark", None)
+        else:
+            item["mark"] = mark
+    for row in (view.get("positions") or {}).get("rows") or []:
+        if isinstance(row, dict):
+            row["stale_mark"] = not overlay
+
+
+def _mark_desync(view, snap):
+    quotes = snap.get("quotes") if isinstance(snap, dict) else None
+    if not isinstance(quotes, dict):
+        return
+    rows = (view.get("positions") or {}).get("rows") or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        symbol = str(row.get("symbol") or "")
+        quote = quotes.get(symbol)
+        if not isinstance(quote, dict):
+            row["desync"] = False
+            continue
+        chart = quote.get("ask") if row.get("side") in ("Venta", "SHORT") else quote.get("bid")
+        row["desync"] = prices_desynced(row.get("current"), chart, symbol)
+
+
+def _overlay_money(view, key, amount, currency, *, signed):
+    kpis = view.get("kpis")
+    if not isinstance(kpis, dict) or not isinstance(kpis.get(key), dict) or amount is None:
+        return
+    if signed:
+        text, tone = _signed(amount, currency)
+        kpis[key]["tone"] = tone
+    else:
+        text = money_line(amount, currency)
+    kpis[key]["text"] = text
+    kpis[key]["main"], kpis[key]["minor"] = _split(text)
+
+
+def _overlay_positions(view, snap, currency):
+    block = view.get("positions")
+    if not isinstance(block, dict):
+        return
+    incoming = [item for item in (snap.get("positions") or []) if isinstance(item, dict) and item.get("ticket")]
+    if not incoming and block.get("state") != "rows":
+        return
+    previous = {str(row.get("ticket")): row for row in (block.get("rows") or []) if isinstance(row, dict)}
+    rows = []
+    profits = []
+    for item in incoming:
+        ticket = str(item.get("ticket"))
+        mark = _money(item.get("mark"))
+        floating = _money(item.get("floating"))
+        if mark is None or floating is None:
+            prev = previous.get(ticket)
+            if prev is not None:
+                rows.append(prev)
+            continue
+        prev = previous.get(ticket) or {}
+        side = _side(item.get("side")) or (prev.get("side") or MISSING, prev.get("side_tone") or "")
+        text, tone = _signed(floating, currency)
+        rows.append({
+            "symbol": item.get("symbol") or prev.get("symbol") or MISSING,
+            "side": side[0], "side_tone": side[1],
+            "lots": _plain(_money(item.get("lots"))) if _money(item.get("lots")) is not None else prev.get("lots", MISSING),
+            "entry": _plain(_money(item.get("entry"))) if _money(item.get("entry")) is not None else prev.get("entry", MISSING),
+            "current": _plain(mark),
+            "sl": prev.get("sl") if prev.get("sl") not in (None, MISSING) else (
+                _plain(_money(item.get("sl"))) if _money(item.get("sl")) is not None else MISSING),
+            "tp": prev.get("tp") if prev.get("tp") not in (None, MISSING) else (
+                _plain(_money(item.get("tp"))) if _money(item.get("tp")) is not None else MISSING),
+            "floating": text, "floating_tone": tone, "ticket": ticket,
+            "close": prev.get("close", MISSING), "mark_at": snap.get("at"),
+        })
+        profits.append(floating)
+    if not rows and not incoming:
+        return
+    total, total_tone = _signed(sum(profits, Decimal(0)), currency) if profits and len(profits) == len(rows) else (MISSING, "")
+    note = block.get("note") or ""
+    view["positions"] = {
+        "state": "rows" if rows else "empty",
+        "rows": rows,
+        "note": note,
+        "floating": total if rows else (block.get("floating") or MISSING),
+        "floating_tone": total_tone if rows else "",
+    }
+    view["active"] = "0" if not rows else str(len(rows))
 
 
 def _apply_marks(positions, marks, currency):
@@ -972,8 +1325,10 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     clock = session_clock(env, now=now, flags=flags)
     currency = account.get("currency") or "USC"
     known = account.get("equity") if account.get("kind") in ("snapshot", "reader", "last") else None
-    today_amount = None if known is None else (None if _money(brakes.get("day_base")) is None else known - _money(brakes["day_base"]))
-    total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]))
+    day_moves = _transfer_amount(brakes.get("day_transfers"))
+    cycle_moves = _transfer_amount(brakes.get("cycle_transfers"))
+    today_amount = None if known is None else (None if _money(brakes.get("day_base")) is None else known - _money(brakes["day_base"]) - day_moves)
+    total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]) - cycle_moves)
     today_text, today_tone = _signed(today_amount, currency)
     total_text, total_tone = _signed(total_amount, currency)
     if today_amount is None:
@@ -1017,8 +1372,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     cycle_pct = 0 if day == 0 else 100 if day > 30 else float(Decimal(day) / Decimal(30) * 100)
     daily_cap = brakes.get("daily") if brakes.get("daily") is not None else USC_DAILY
     total_cap = brakes.get("drawdown") if brakes.get("drawdown") is not None else USC_DRAWDOWN
-    daily = _brake_line(daily_cap, None if known is None else _used(brakes.get("day_base"), known), "USC")
-    total_brake = _brake_line(total_cap, None if known is None else _used(brakes.get("brake_start"), known), "USC")
+    daily = _brake_line(daily_cap, None if known is None else _used(brakes.get("day_base"), known, day_moves), "USC")
+    total_brake = _brake_line(total_cap, None if known is None else _used(brakes.get("brake_start"), known, cycle_moves), "USC")
     if known is None:
         daily = {**daily, "used": _gap(now), "text": _gap(now)}
         total_brake = {**total_brake, "used": _gap(now), "text": _gap(now)}
@@ -1036,6 +1391,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     system["connection"] = _connection(flags, health, now)
     system["deploy"] = _deploy_label(env)
     curve_view = _curve(curve, now, currency)
+    if curve_view.get("points"):
+        curve_view["base"] = curve_view["points"][0]["equity"]
     equity_text = money_line(account.get("equity"), currency)
     if account.get("equity") is None:
         equity_text = _gap(now)
@@ -1098,7 +1455,7 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
             "today": _kpi(today_text, "Respecto a la base del día" if today_amount is not None else MISSING, today_tone),
             "total": _kpi(total_text, "Desde el inicio del ciclo" if total_amount is not None else MISSING, total_tone,
                           note=prior_history_note(flags, currency)),
-            "cycle": _kpi(f"Día {shown_day} de 30", clock_line(clock), ""),
+            "cycle": _kpi(f"Día {shown_day} de 30", "Ciclo de 30 días", ""),
             "trades": _kpi(trades, "Operaciones del ciclo"),
         },
         "cycle_pct": cycle_pct, "active": "0" if positions["state"] == "closed" else (MISSING if positions["state"] == "sin datos" else str(len(positions["rows"]))),
