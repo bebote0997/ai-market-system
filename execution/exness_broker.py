@@ -330,7 +330,8 @@ class ExnessBroker:
         fraction = _fraction(risk_fraction)
         if fraction is None or book.balance is None:
             return Decimal(0), "sizing_invalid", book.specs.get(symbol)
-        lots, reason = size_lots(book.balance.balance, fraction, entry, stop, book.specs[symbol])
+        lots, reason = size_lots(book.balance.balance, fraction, entry, stop, book.specs[symbol],
+                                 equity=book.balance.equity, currency=book.balance.currency, env=self._env)
         return lots, reason, book.specs[symbol]
 
     def evaluate_brakes(self, now=None):
@@ -406,7 +407,8 @@ class ExnessBroker:
         spec = book.specs.get(plan.symbol)
         if spec is None or book.balance is None or slot is None or slot.bid is None:
             return self._refuse(plan.client_id, "sizing_invalid")
-        lots, why = size_lots(book.balance.balance, fraction, plan.planned_entry, plan.stop, spec)
+        lots, why = size_lots(book.balance.balance, fraction, plan.planned_entry, plan.stop, spec,
+                              equity=book.balance.equity, currency=book.balance.currency, env=self._env)
         if why or plan.quantity > lots or not on_step(plan.quantity, spec):
             return self._refuse(plan.client_id, why or ("above_risk" if plan.quantity > lots else "volume_step"))
         try:
@@ -495,7 +497,8 @@ class ExnessBroker:
         cap = None if again.balance is None else account_risk_cap(again.balance.currency, self._env)
         if spec is None or again.balance is None or price is None or cap is None:
             return self._refuse(client_id, "sizing_invalid" if cap is not None else "currency_unsupported")
-        allowed, why = capped_lots(again.balance.equity, again.balance.balance, price, stop, spec, fraction, cap)
+        allowed, why = capped_lots(again.balance.equity, again.balance.balance, price, stop, spec, fraction, cap,
+                                   currency=again.balance.currency, env=self._env)
         if why:
             return self._refuse(client_id, why)
         if not on_step(quantity, spec):

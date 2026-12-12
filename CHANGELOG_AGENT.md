@@ -1,5 +1,19 @@
 # Agent Changelog
 
+## 2026-12-12 — el retiro del ciclo también cuenta con el ancla en porcentaje
+
+- `record_transfer` suma el bucket del ciclo si existe `exness_brake_start` o `exness_brake_pct_start`. Con los frenos en porcentaje y el disco limpio, un retiro de 3,200 USC sobre 31,000 ya no aplana por drawdown. Apagado, el bucket sigue pidiendo solo `exness_brake_start`.
+
+
+## 2026-12-12 — frenos en porcentaje y un solo tamaño de lote, sobre A-3
+
+- `AI_FLOOR_PCT_BRAKES` exacto `1` mete los topes en el mismo `evaluate` que resta transferencias. Un retiro de 700 USC no dispara la pérdida diaria ni aplana. La base del porcentaje es `AI_FLOOR_EXNESS_START_BALANCE` (obligatoria en el broker) o un depósito confirmado, y se guarda en `exness_brake_pct_start`. No reescribe `exness_brake_start`.
+- Sin esa base, las entradas quedan bloqueadas (`start_base_unconfirmed`), hay un aviso `BRAKE_BLOCK` y el panel dice bloqueado. No aplana.
+- El diario admite como mucho 20 % y el drawdown como mucho 50 %, y el diario no puede superar el drawdown. Fuera de eso `from_env` devuelve None. Defaults pendientes del CEO: 2 y 10. En 31,000 USC el estado publicado y el panel muestran 620 y 3,100.
+- `AI_FLOOR_UNIFIED_SIZING` exacto `1` hace que todos los caminos de lote usen el tope de riesgo y `volume_min` / `volume_max` / `volume_step`. Apagado, `size_lots` y `capped_lots` quedan como en A-3.
+- Sin merge, sin deploy, sin cambio de `render.yaml`.
+
+
 ## 2026-12-12 — la cuenta 2 y la instantánea comparten un solo reloj
 
 - Integración de la cuenta 2 con `panel_state`. `snapshot={}` no lee la base de la cuenta 1. `GET /panel/snapshot.json?cuenta=cuenta2` con la cuenta 2 apagada responde 404.

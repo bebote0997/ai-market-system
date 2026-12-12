@@ -33,6 +33,17 @@ LAST_EQUITY_FLAG = "exness_last_equity"
 LAST_CURRENCY_FLAG = "exness_last_currency"
 LAST_READ_FLAG = "exness_last_read_at"
 START_FLAG = "exness_brake_start"
+PCT_BRAKES_ENV = "AI_FLOOR_PCT_BRAKES"
+DAILY_PCT_ENV = "AI_FLOOR_DAILY_LOSS_PCT"
+DRAWDOWN_PCT_ENV = "AI_FLOOR_MAX_DRAWDOWN_PCT"
+# Percent points of the real start base. Pending the CEO. 2 and 10 match 200/1000 on 10,000 USC.
+DEFAULT_DAILY_LOSS_PCT = Decimal("2")
+DEFAULT_MAX_DRAWDOWN_PCT = Decimal("10")
+MAX_DAILY_LOSS_PCT = Decimal("20")
+MAX_DRAWDOWN_PCT = Decimal("50")
+# Percentage anchor. Never written into START_FLAG, so toggling the flag cannot move the fixed base.
+PCT_START_FLAG = "exness_brake_pct_start"
+BLOCK_FLAG = "exness_brake_block"
 DAY_TRANSFERS_FLAG = "exness_brake_day_transfers"
 START_TRANSFERS_FLAG = "exness_brake_transfers"
 TRANSFER_IDS_FLAG = "exness_brake_transfer_ids"
@@ -266,6 +277,35 @@ def _env_amount(raw, default):
     return parsed if parsed is not None and parsed > 0 else None
 
 
+def pct_brakes_enabled(env):
+    """Exact ``1`` only. ``env`` is a Mapping, including ``os.environ``."""
+    try:
+        return env.get(PCT_BRAKES_ENV) == "1"
+    except Exception:  # noqa: BLE001 - a broken mapping stays on the fixed brakes
+        return False
+
+
+def _pcts_ok(daily_pct, drawdown_pct):
+    """Daily loss in (0, 20], max drawdown in (0, 50], and daily does not exceed drawdown."""
+    if daily_pct is None or drawdown_pct is None:
+        return False
+    if daily_pct <= 0 or daily_pct > MAX_DAILY_LOSS_PCT:
+        return False
+    if drawdown_pct <= 0 or drawdown_pct > MAX_DRAWDOWN_PCT:
+        return False
+    return daily_pct <= drawdown_pct
+
+
+def _env_pct(raw, default, ceiling):
+    """Percent points. Empty keeps ``default``. ``2`` means 2 percent. Outside (0, ceiling] is invalid."""
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return default
+    parsed = _money(raw)
+    if parsed is None or parsed <= 0 or parsed > ceiling:
+        return None
+    return parsed
+
+
 @dataclass(frozen=True)
 class BrakeStatus:
     entry_allowed: bool
@@ -274,11 +314,15 @@ class BrakeStatus:
 
 
 class ExnessBrakes:
-    def __init__(self, store, *, daily_usd=DEFAULT_DAILY, drawdown_usd=DEFAULT_DRAWDOWN, start_balance=None):
+    def __init__(self, store, *, daily_usd=DEFAULT_DAILY, drawdown_usd=DEFAULT_DRAWDOWN, start_balance=None,
+                 pct_brakes=False, daily_pct=None, drawdown_pct=None):
         self._store = store
         self.daily_usd = daily_usd
         self.drawdown_usd = drawdown_usd
         self._configured_start = start_balance
+        self._pct_brakes = pct_brakes is True
+        self._daily_pct = daily_pct
+        self._drawdown_pct = drawdown_pct
 
     @classmethod
     def from_env(cls, store, env):
@@ -292,7 +336,58 @@ class ExnessBrakes:
             return None
         if raw not in (None, "") and (start is None or start <= 0):
             return None
-        return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start)
+        if not pct_brakes_enabled(env):
+            return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start)
+        daily_pct = _env_pct(env.get(DAILY_PCT_ENV), DEFAULT_DAILY_LOSS_PCT, MAX_DAILY_LOSS_PCT)
+        drawdown_pct = _env_pct(env.get(DRAWDOWN_PCT_ENV), DEFAULT_MAX_DRAWDOWN_PCT, MAX_DRAWDOWN_PCT)
+        explicit_daily_pct = env.get(DAILY_PCT_ENV) not in (None, "")
+        explicit_drawdown_pct = env.get(DRAWDOWN_PCT_ENV) not in (None, "")
+        if (explicit_daily_pct and daily_pct is None) or (explicit_drawdown_pct and drawdown_pct is None):
+            return None
+        if not _pcts_ok(daily_pct, drawdown_pct):
+            return None
+        return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start,
+                   pct_brakes=True, daily_pct=daily_pct, drawdown_pct=drawdown_pct)
+
+    def confirmed_start_base(self, confirmed_deposit=None):
+        """Real deposit for percentage brakes. The env start wins. Never ``START_FLAG`` and never live equity.
+
+        ``AI_FLOOR_EXNESS_START_BALANCE`` is required for the running broker: it does not pass
+        ``confirmed_deposit``. That argument is for a caller that already holds a confirmed deposit.
+        A deposit seen once is kept on ``PCT_START_FLAG`` only.
+        """
+        if self._configured_start is not None and self._configured_start > 0:
+            return self._configured_start
+        deposit = _money(confirmed_deposit)
+        if deposit is not None and deposit > 0:
+            return deposit
+        stored = _money(self._store.get_flag(PCT_START_FLAG))
+        if stored is not None and stored > 0:
+            return stored
+        return None
+
+    def percentage_limits(self, currency, start):
+        """``(daily, drawdown)`` in account currency, or None when the currency, base, or percents are unusable."""
+        code = currency.strip().upper() if isinstance(currency, str) else ""
+        if code not in ACCOUNT_CURRENCIES:
+            return None
+        base = _money(start)
+        if base is None or base <= 0:
+            return None
+        daily_pct = self._daily_pct if self._daily_pct is not None else DEFAULT_DAILY_LOSS_PCT
+        drawdown_pct = self._drawdown_pct if self._drawdown_pct is not None else DEFAULT_MAX_DRAWDOWN_PCT
+        if not _pcts_ok(daily_pct, drawdown_pct):
+            return None
+        return base * daily_pct / Decimal(100), base * drawdown_pct / Decimal(100)
+
+    def effective_limits(self, currency, confirmed_deposit=None):
+        """Limits ``evaluate`` will apply. Fixed amounts when percentage mode is off."""
+        if not self._pct_brakes:
+            return self._limits(currency)
+        base = self.confirmed_start_base(confirmed_deposit)
+        if base is None:
+            return None
+        return self.percentage_limits(currency, base)
 
     def _limits(self, currency):
         code = currency.strip().upper() if isinstance(currency, str) else ""
@@ -321,7 +416,7 @@ class ExnessBrakes:
         self._store.set_flag(HALT_FLAG, "1")
         self._store.set_flag(REASON_FLAG, reason)
 
-    def evaluate(self, equity, currency, now):
+    def evaluate(self, equity, currency, now, *, confirmed_deposit=None):
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return BrakeStatus(False, self.halted(), "invalid_time")
         if self.halted():
@@ -335,6 +430,19 @@ class ExnessBrakes:
             return BrakeStatus(False, True, "drawdown")
         if equity is None or equity <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
+        pct_base = None
+        if self._pct_brakes:
+            daily_pct = self._daily_pct if self._daily_pct is not None else DEFAULT_DAILY_LOSS_PCT
+            drawdown_pct = self._drawdown_pct if self._drawdown_pct is not None else DEFAULT_MAX_DRAWDOWN_PCT
+            if not _pcts_ok(daily_pct, drawdown_pct):
+                return BrakeStatus(False, False, "pct_config_invalid")
+            pct_base = self.confirmed_start_base(confirmed_deposit)
+            if pct_base is None:
+                return self._block_unconfirmed()
+            limits = self.percentage_limits(currency, pct_base)
+            if limits is None:
+                return BrakeStatus(False, False, "pct_config_invalid")
+            self._remember_pct_base(pct_base)
         daily_limit, drawdown_limit = limits
         try:
             key = day_key(now.astimezone(timezone.utc))
@@ -352,10 +460,14 @@ class ExnessBrakes:
         else:
             day_open = _money(self._store.get_flag(DAY_EQUITY_FLAG))
             day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG) if detect else Decimal(0)
-        start = _money(self._store.get_flag(START_FLAG))
-        if start is None:
-            start = self._configured_start if self._configured_start is not None else equity
-            self._store.set_flag(START_FLAG, format(start, "f"))
+        if self._pct_brakes:
+            # Drawdown hangs on the deposit. The fixed-mode anchor in START_FLAG stays as it was.
+            start = pct_base
+        else:
+            start = _money(self._store.get_flag(START_FLAG))
+            if start is None:
+                start = self._configured_start if self._configured_start is not None else equity
+                self._store.set_flag(START_FLAG, format(start, "f"))
         cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG) if detect else Decimal(0)
         if day_open is None or start is None or day_open <= 0 or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
@@ -382,6 +494,20 @@ class ExnessBrakes:
             self._halt("drawdown")
             return BrakeStatus(False, True, "drawdown")
         return BrakeStatus(True, False, None)
+
+    def _remember_pct_base(self, start):
+        stored = _money(self._store.get_flag(PCT_START_FLAG))
+        if stored != start:
+            self._store.set_flag(PCT_START_FLAG, format(start, "f"))
+        if self._store.get_flag(BLOCK_FLAG) is not None:
+            self._store.set_flag(BLOCK_FLAG, None)
+
+    def _block_unconfirmed(self):
+        """Entries stay closed. The fixed start flag is not written and nothing is flattened."""
+        if self._store.get_flag(BLOCK_FLAG) != "start_base_unconfirmed":
+            LOG.warning("component=exness event=BRAKE_BLOCK reason=start_base_unconfirmed")
+            self._store.set_flag(BLOCK_FLAG, "start_base_unconfirmed")
+        return BrakeStatus(False, False, "start_base_unconfirmed")
 
     def _net_transfers(self, key):
         try:
@@ -410,7 +536,8 @@ class ExnessBrakes:
         """Remember a deposit (+) or withdrawal (−) so the brakes and the P/L ignore it.
 
         The sign matches ``daily_loss_limit.record_transfer``. The same ``transfer_id`` is applied once.
-        The day bucket moves only after that day's base exists; the cycle bucket moves only after the start exists.
+        The day bucket moves only after that day's base exists. The cycle bucket moves once either the
+        fixed start or the percentage anchor exists. With percentage mode off, only the fixed start counts.
         """
         amount = _money(amount)
         if amount is None or amount == 0:
@@ -430,7 +557,8 @@ class ExnessBrakes:
                 current = Decimal(0)
             self._store.set_flag(DAY_TRANSFERS_FLAG, format(current + amount, "f"))
             moved = True
-        if _money(self._store.get_flag(START_FLAG)) is not None:
+        if (_money(self._store.get_flag(START_FLAG)) is not None
+                or _money(self._store.get_flag(PCT_START_FLAG)) is not None):
             current = self._net_transfers(START_TRANSFERS_FLAG)
             if current is None:
                 current = Decimal(0)
@@ -700,7 +828,7 @@ def _daily_text(currency, daily_limit):
     if currency in ACCOUNT_CURRENCIES:
         brakes = ExnessBrakes.from_env(MemoryFlags(), os.environ)
         if brakes is not None:
-            limits = brakes._limits(currency)
+            limits = brakes.effective_limits(currency) if brakes._pct_brakes else brakes._limits(currency)
             if limits is not None:
                 return format(limits[0], "f")
     return "none"
@@ -732,8 +860,13 @@ def touch_link(store, *, fresh, at):
         return
 
 
-def publish_runtime_state(store, *, equity, currency, fresh, at, marks, daily_limit, log=True):
-    """Deja BRAKE_STATE en el log y en la bandera, más el enlace y las marcas. No cambia el freno ni manda órdenes."""
+def publish_runtime_state(store, *, equity, currency, fresh, at, marks, daily_limit, log=True,
+                          drawdown_limit=None, block_reason=None):
+    """Deja BRAKE_STATE en el log y en la bandera, más el enlace y las marcas. No cambia el freno ni manda órdenes.
+
+    ``drawdown_limit`` and ``block_reason`` are written only when percentage mode passes them.
+    Omitting both leaves the stored JSON the same as the fixed brakes.
+    """
     if log:
         log_brake_state(store, lambda: (equity, currency), daily_limit=daily_limit)
     try:
@@ -743,11 +876,17 @@ def publish_runtime_state(store, *, equity, currency, fresh, at, marks, daily_li
         stamp = at.isoformat() if hasattr(at, "isoformat") else None
         amount = _money(equity)
         limit = _money(daily_limit)
-        store.set_flag(STATE_FLAG, json.dumps({
+        payload = {
             "equity": None if amount is None else format(amount, "f"),
             "currency": code, "daily": None if limit is None else format(limit, "f"),
             "halt": _stored(store, HALT_FLAG) == "1", "at": stamp,
-        }, separators=(",", ":")))
+        }
+        drawdown = _money(drawdown_limit)
+        if drawdown is not None:
+            payload["drawdown"] = format(drawdown, "f")
+        if block_reason:
+            payload["block_reason"] = block_reason
+        store.set_flag(STATE_FLAG, json.dumps(payload, separators=(",", ":")))
         store.set_flag(LINK_FLAG, "1" if fresh else "0")
         if stamp:
             store.set_flag(LINK_AT_FLAG, stamp)

@@ -857,9 +857,18 @@ def _brake_state_line(flags, brakes, equity, currency):
             parsed = None
     if isinstance(parsed, dict):
         code = parsed.get("currency") if parsed.get("currency") in ("USC", "USD") else currency
+        if parsed.get("block_reason") == "start_base_unconfirmed":
+            return (f"equity {money_line(_money(parsed.get('equity')), code)} · "
+                    "bloqueado · base de inicio sin confirmar")
         halt = "activo" if parsed.get("halt") is True else "no"
+        daily_shown = money_line(_money(parsed.get("daily")), code)
+        if parsed.get("drawdown") is not None:
+            daily_shown = f"{daily_shown} · drawdown {money_line(_money(parsed.get('drawdown')), code)}"
         return (f"equity {money_line(_money(parsed.get('equity')), code)} · "
-                f"límite diario {money_line(_money(parsed.get('daily')), code)} · freno {halt}")
+                f"límite diario {daily_shown} · freno {halt}")
+    if brakes.get("blocked_reason") == "start_base_unconfirmed":
+        shown = money_line(equity, currency) if equity is not None else MISSING
+        return f"equity {shown} · bloqueado · base de inicio sin confirmar"
     halt = "activo" if brakes.get("halt") else "no"
     shown = money_line(equity, currency) if equity is not None else MISSING
     return f"equity {shown} · límite diario {money_line(brakes.get('daily'), 'USC')} · freno {halt}"
@@ -1370,15 +1379,26 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         day = 0
     shown_day = 30 if day > 30 else day
     cycle_pct = 0 if day == 0 else 100 if day > 30 else float(Decimal(day) / Decimal(30) * 100)
-    daily_cap = brakes.get("daily") if brakes.get("daily") is not None else USC_DAILY
-    total_cap = brakes.get("drawdown") if brakes.get("drawdown") is not None else USC_DRAWDOWN
+    blocked = brakes.get("blocked_reason")
+    if blocked == "start_base_unconfirmed":
+        daily_cap = None
+        total_cap = None
+    else:
+        daily_cap = brakes.get("daily") if brakes.get("daily") is not None else USC_DAILY
+        total_cap = brakes.get("drawdown") if brakes.get("drawdown") is not None else USC_DRAWDOWN
     daily = _brake_line(daily_cap, None if known is None else _used(brakes.get("day_base"), known, day_moves), "USC")
     total_brake = _brake_line(total_cap, None if known is None else _used(brakes.get("brake_start"), known, cycle_moves), "USC")
-    if known is None:
+    if known is None and blocked != "start_base_unconfirmed":
         daily = {**daily, "used": _gap(now), "text": _gap(now)}
         total_brake = {**total_brake, "used": _gap(now), "text": _gap(now)}
+    if blocked == "start_base_unconfirmed":
+        blocked_line = {"cap": "bloqueado", "used": "bloqueado", "text": "base de inicio sin confirmar", "bar": None}
+        daily = blocked_line
+        total_brake = dict(blocked_line)
     reason = brakes.get("halt_reason")
-    reasons = {"daily_loss": "pérdida diaria", "drawdown": "caída máxima", "none": "ninguno"}
+    reasons = {"daily_loss": "pérdida diaria", "drawdown": "caída máxima", "none": "ninguno",
+               "start_base_unconfirmed": "base de inicio sin confirmar",
+               "pct_config_invalid": "porcentaje de freno inválido"}
     if not isinstance(reason, str) or reason.strip() in ("", "none"):
         reason_text = "ninguno"
     elif reason.strip() in reasons:
@@ -1462,8 +1482,10 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         "positions": positions, "curve": curve_view, "strategy": _strategy(legs, now),
         "brakes": {"daily": daily, "total": total_brake, "trade_cap": money_line(brakes.get("cap"), "USC"),
                    "trade": _trade_use(brakes.get("cap"), positions),
-                   "halt": "Activo" if brakes.get("halt") else "No",
-                   "halt_badge": "Sí" if brakes.get("halt") else "No", "reason": reason_text,
+                   "halt": "Bloqueado" if blocked == "start_base_unconfirmed" and not brakes.get("halt") else (
+                       "Activo" if brakes.get("halt") else "No"),
+                   "halt_badge": "Bloqueado" if blocked == "start_base_unconfirmed" and not brakes.get("halt") else (
+                       "Sí" if brakes.get("halt") else "No"), "reason": reason_text,
                    "brake_start": _plain_amount(brakes.get("brake_start")),
                    "equity_amount": _plain_amount(account.get("equity")),
                    "state_line": _brake_state_line(flags, brakes, known, currency)},
