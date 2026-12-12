@@ -14,7 +14,7 @@ from runtime.config import RuntimeConfig
 from runtime.cloud import cloud_preflight
 from runtime.demo_runner import DemoRunner
 from runtime.notifications import SlackNotificationSink
-from runtime.paper_contracts import paper_instruments
+from runtime.instruments import paper_instruments
 
 EXPERIMENT_BASELINE_SHA = "f5032baeb87766ad74905093c1b4195117995092"
 SHA_PATTERN = re.compile(r"[0-9a-fA-F]{7,40}")
