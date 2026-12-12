@@ -5,6 +5,7 @@
 - Integración de la cuenta 2 con `panel_state`. `snapshot={}` no lee la base de la cuenta 1. `GET /panel/snapshot.json?cuenta=cuenta2` con la cuenta 2 apagada responde 404.
 - La cuenta 2 arranca un solo reloj, `start_numbers_loop`. Con `AI_FLOOR_PANEL_STATE=1` ese reloj de 20 s no arranca. Apagado, arranca uno. La cuenta 1, con las banderas apagadas, sigue el fragmento de 20 s.
 - Sin merge, sin deploy, sin cambio de estrategia, frenos, PAPER, env ni autenticación.
+- La prueba de Chrome del cierre reintenta una vez si el proceso no devuelve el DOM.
 
 
 ## 2026-12-10 — un solo chip de frescura y cifras de ejemplo coherentes
