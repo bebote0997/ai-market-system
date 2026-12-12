@@ -11,9 +11,11 @@ import unittest
 from execution.broker_port import BrokerBalance
 from execution.combo_history import (
     DEALS_AT_FLAG, DEALS_INCOMPLETE_FLAG, _json_deals, fetch_deals)
+from execution.daily_loss_limit import day_key
 from execution.exness_brakes import (
-    DAILY_BASE_ENV, DAY_EQUITY_FLAG, DAY_FLAG, DAY_TRANSFERS_FLAG, DETECT_ENV, START_FLAG,
-    BrakeStatus, DealSource, ExnessBrakes, MemoryFlags, reconstruct_daily_base, transfer_detect_enabled)
+    DAILY_BASE_ENV, DAY_EQUITY_FLAG, DAY_FLAG, DAY_TRANSFERS_FLAG, DETECT_ENV, PCT_START_FLAG,
+    START_FLAG, START_TRANSFERS_FLAG, BrakeStatus, DealSource, ExnessBrakes, MemoryFlags,
+    reconstruct_daily_base, transfer_detect_enabled)
 from execution.exness_broker import ExnessBroker
 from execution.exness_session import ExnessSession
 from execution.exness_transport import FakeExnessTransport
@@ -567,6 +569,134 @@ class BothFlagsTransferTests(unittest.TestCase):
         self.assertFalse(status.entry_allowed)
         self.assertTrue(status.flatten)
         self.assertEqual(status.reason, "daily_loss")
+
+
+# 17:10 ET on 9 Dec 2026, after the 17:00 rollover. 17:15 ET is the later cash deal.
+_TODAY = datetime(2026, 12, 9, 22, 10, tzinfo=timezone.utc)
+_SECOND_AT = datetime(2026, 12, 9, 22, 16, tzinfo=timezone.utc)
+_SECOND_DEAL_AT = datetime(2026, 12, 9, 22, 15, tzinfo=timezone.utc)
+_MARK_AT = datetime(2026, 12, 9, 21, 40, tzinfo=timezone.utc)  # 16:40 ET, still yesterday's book
+_PRIORS = (Decimal("0"), Decimal("500"), Decimal("-300"))
+
+
+class RolloverTransferTests(unittest.TestCase):
+    """Yesterday's day bucket must not survive the 17:00 roll, in either call order."""
+
+    def setUp(self):
+        self._saved = os.environ.get(DETECT_ENV)
+        os.environ[DETECT_ENV] = "1"
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop(DETECT_ENV, None)
+        else:
+            os.environ[DETECT_ENV] = self._saved
+
+    def world(self, prior, *, pct=False, daily="100", drawdown="5000"):
+        store = MemoryFlags()
+        yesterday = day_key(_TODAY - timedelta(days=1))
+        self.assertNotEqual(yesterday, day_key(_TODAY))
+        store.set_flag(DAY_FLAG, yesterday)
+        store.set_flag(DAY_EQUITY_FLAG, "10000")
+        store.set_flag(START_FLAG, "10000")
+        store.set_flag(DAY_TRANSFERS_FLAG, format(prior, "f"))
+        data = {
+            "AI_FLOOR_BROKER": "exness", DAILY_BASE_ENV: "1", DETECT_ENV: "1",
+            "AI_FLOOR_PCT_BRAKES": "1" if pct else "0",
+            "AI_FLOOR_EXNESS_START_BALANCE": "10000",
+            "AI_FLOOR_DAILY_LOSS_PCT": "1", "AI_FLOOR_MAX_DRAWDOWN_PCT": "1",
+            "AI_FLOOR_EXNESS_DAILY_LOSS_USD": daily,
+            "AI_FLOOR_EXNESS_MAX_DRAWDOWN_USD": drawdown,
+        }
+        brakes = ExnessBrakes.from_env(store, data)
+        self.assertIsNotNone(brakes)
+        self.assertIsNone(brakes.note_balance(
+            BOOK, DealSource([], _MARK_AT, live=True, complete=True), _MARK_AT))
+        return brakes, store, _on(data)
+
+    def play(self, brakes, env, order, equity, closed, transfers, pairs, deals):
+        source = DealSource(deals, _TODAY, live=True, complete=True)
+        if order == "note":
+            brakes.note_balance(equity, source, _TODAY)
+            return brakes.evaluate(equity, "USD", _TODAY, env=env, balance=equity,
+                                   closed_pnl=closed, transfers=transfers, transfer_deals=pairs)
+        status = brakes.evaluate(equity, "USD", _TODAY, env=env, balance=equity,
+                                 closed_pnl=closed, transfers=transfers, transfer_deals=pairs)
+        brakes.note_balance(equity, source, _TODAY)
+        return status
+
+    def later(self, brakes, balance, deal):
+        brakes.note_balance(balance, DealSource([deal], _SECOND_AT, live=True, complete=True), _SECOND_AT)
+
+    def assert_buckets(self, store, day, cycle, *, pct):
+        self.assertEqual(Decimal(store.get_flag(DAY_TRANSFERS_FLAG)), day)
+        self.assertEqual(Decimal(store.get_flag(START_TRANSFERS_FLAG)), cycle)
+        if pct:
+            self.assertEqual(Decimal(store.get_flag(PCT_START_FLAG)), BOOK)
+        else:
+            self.assertIsNone(store.get_flag(PCT_START_FLAG))
+
+    def test_deposit_and_withdrawal_ignore_yesterdays_day_bucket(self):
+        for prior in _PRIORS:
+            for order in ("evaluate", "note"):
+                for pct in (False, True):
+                    with self.subTest(prior=prior, order=order, pct=pct, cash="deposit"):
+                        brakes, store, env = self.world(prior, pct=pct)
+                        deal = _cash("dep-100", "100", _TODAY - timedelta(minutes=5), "deposit")
+                        status = self.play(brakes, env, order, BOOK + Decimal("100"), Decimal("0"),
+                                           Decimal("100"), [("dep-100", Decimal("100"))], [deal])
+                        self.assert_buckets(store, Decimal("100"), Decimal("100"), pct=pct)
+                        self.assertTrue(status.entry_allowed)
+                        self.assertFalse(status.flatten)
+                    with self.subTest(prior=prior, order=order, pct=pct, cash="withdrawal"):
+                        brakes, store, env = self.world(prior, pct=pct, daily="10000", drawdown="150")
+                        deal = _cash("wd-200", "-200", _TODAY - timedelta(minutes=5), "withdrawal")
+                        status = self.play(
+                            brakes, env, order, BOOK - Decimal("200"), Decimal("0"),
+                            Decimal("-200"), [("wd-200", Decimal("-200"))], [deal])
+                        self.assert_buckets(store, Decimal("-200"), Decimal("-200"), pct=pct)
+                        self.assertTrue(status.entry_allowed, status.reason)
+                        self.assertFalse(status.flatten)
+
+    def test_a_later_transfer_adds_once_to_the_day_and_the_cycle(self):
+        for prior in _PRIORS:
+            for order in ("evaluate", "note"):
+                for pct in (False, True):
+                    with self.subTest(prior=prior, order=order, pct=pct, second="+50"):
+                        brakes, store, env = self.world(prior, pct=pct, daily="10000")
+                        first = _cash("dep-100", "100", _TODAY - timedelta(minutes=5), "deposit")
+                        self.play(brakes, env, order, BOOK + Decimal("100"), Decimal("0"),
+                                  Decimal("100"), [("dep-100", Decimal("100"))], [first])
+                        second = _cash("dep-50", "50", _SECOND_DEAL_AT, "deposit")
+                        self.later(brakes, BOOK + Decimal("150"), second)
+                        self.assert_buckets(store, Decimal("150"), Decimal("150"), pct=pct)
+                    with self.subTest(prior=prior, order=order, pct=pct, second="-50"):
+                        brakes, store, env = self.world(prior, pct=pct, daily="10000")
+                        first = _cash("wd-200", "-200", _TODAY - timedelta(minutes=5), "withdrawal")
+                        self.play(brakes, env, order, BOOK - Decimal("200"), Decimal("0"),
+                                  Decimal("-200"), [("wd-200", Decimal("-200"))], [first])
+                        second = _cash("wd-50", "-50", _SECOND_DEAL_AT, "withdrawal")
+                        self.later(brakes, BOOK - Decimal("250"), second)
+                        self.assert_buckets(store, Decimal("-250"), Decimal("-250"), pct=pct)
+
+    def test_real_loss_still_flattens_after_a_deposit_and_yesterdays_bucket(self):
+        for prior in _PRIORS:
+            for order in ("evaluate", "note"):
+                for pct in (False, True):
+                    with self.subTest(prior=prior, order=order, pct=pct):
+                        brakes, store, env = self.world(prior, pct=pct, daily="100", drawdown="5000")
+                        equity = BOOK + Decimal("100") - Decimal("150")
+                        deals = [
+                            _loss_close(_TODAY - timedelta(minutes=4), "-150"),
+                            _cash("dep-100", "100", _TODAY - timedelta(minutes=5), "deposit"),
+                        ]
+                        status = self.play(
+                            brakes, env, order, equity, Decimal("-150"), Decimal("100"),
+                            [("dep-100", Decimal("100"))], deals)
+                        self.assert_buckets(store, Decimal("100"), Decimal("100"), pct=pct)
+                        self.assertFalse(status.entry_allowed)
+                        self.assertTrue(status.flatten)
+                        self.assertEqual(status.reason, "daily_loss")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-12 — v3 del borrador: el día nuevo no hereda el bucket de ayer
+
+- Con las dos claves en `1`, `DAY_TRANSFERS` del día es el total reconstruido de hoy. El valor guardado de ayer no se reutiliza aunque `note_balance` haya corrido antes del primer `evaluate`.
+- Cada deal de caja que `evaluate` ve por primera vez suma su importe al bucket del ciclo, igual que `record_transfer`, sin volver a tocar el bucket del día. Si ese id ya estaba en `DEAL_IDS`, no se suma otra vez. El marca del balance avanza cuando no es posterior.
+- Un retiro de 200 con los frenos en % no aplana por drawdown. Una pérdida real de 150, con tope 100, sí aplana por pérdida diaria aunque ayer el bucket fuera −300.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
+
 ## 2026-12-12 — v2 del borrador: el mismo depósito no cuenta dos veces
 
 - Con `AI_FLOOR_TRANSFER_DETECT` y `AI_FLOOR_EXNESS_DAILY_BASE` las dos en `1`, la base del día guarda los ids de los deals de caja y deja el marca del balance en esa lectura. `note_balance` no vuelve a sumar ese mismo deal, ni si corre antes ni si corre después. Un +100 no dispara la pérdida diaria. Un −200 con una pérdida real de 250 sí aplana cuando el tope diario es 100.

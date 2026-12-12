@@ -334,11 +334,11 @@ def close_deal_net(deal):
 
 
 def summarize_day_flows(deals, since):
-    """``(closed_net, transfers, cash_ids)`` at or after ``since``, or None when a row is incomplete.
+    """``(closed_net, transfers, cash_deals)`` at or after ``since``, or None when a row is incomplete.
 
     Closed net is profit + commission + swap. Confirmed cash transfers are not P/L.
-    ``cash_ids`` are the deal ids included in ``transfers``. An empty list is ``(0, 0, [])``:
-    the read happened and nothing moved. ``None`` means do not invent a daily base from equity.
+    ``cash_deals`` is ``(deal_id, amount)`` for each cash row in ``transfers``. An empty list is
+    ``(0, 0, [])``: the read happened and nothing moved. ``None`` means do not invent a daily base.
     """
     if not isinstance(since, datetime) or since.tzinfo is None or since.utcoffset() is None:
         return None
@@ -347,7 +347,7 @@ def summarize_day_flows(deals, since):
     since = since.astimezone(timezone.utc)
     closed = Decimal(0)
     transfers = Decimal(0)
-    cash_ids = []
+    cash_deals = []
     try:
         rows = list(deals)
     except TypeError:
@@ -367,7 +367,7 @@ def summarize_day_flows(deals, since):
             if amount is None:
                 return None
             transfers += amount
-            cash_ids.append(_deal_id(deal))
+            cash_deals.append((_deal_id(deal), amount))
             continue
         if kind != "close":
             continue
@@ -375,7 +375,29 @@ def summarize_day_flows(deals, since):
         if net is None:
             return None
         closed += net
-    return closed, transfers, cash_ids
+    return closed, transfers, cash_deals
+
+
+def _cash_deal_rows(transfer_deals, transfer_ids, reconstructed):
+    """``(deal_id, amount)`` rows. One bare id uses the reconstructed total as its amount."""
+    rows = []
+    bare = []
+    for item in list(transfer_deals or ()) + list(transfer_ids or ()):
+        if isinstance(item, str) and item:
+            bare.append(item)
+            continue
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            ident, part = item
+            part = _money(part)
+            if isinstance(ident, str) and ident and part is not None:
+                rows.append((ident, part))
+    known = {ident for ident, _part in rows}
+    if not rows and len(bare) == 1 and reconstructed is not None:
+        return [(bare[0], reconstructed)]
+    for ident in bare:
+        if ident not in known:
+            rows.append((ident, Decimal(0)))
+    return rows
 
 
 def reconstruct_daily_base(balance, closed_pnl, transfers):
@@ -571,7 +593,8 @@ class ExnessBrakes:
         self._store.set_flag(REASON_FLAG, reason)
 
     def evaluate(self, equity, currency, now, *, confirmed_deposit=None, env=None,
-                 balance=None, closed_pnl=None, transfers=None, transfer_ids=None):
+                 balance=None, closed_pnl=None, transfers=None, transfer_ids=None,
+                 transfer_deals=None):
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return BrakeStatus(False, self.halted(), "invalid_time")
         if self.halted():
@@ -622,7 +645,7 @@ class ExnessBrakes:
                     day_transfers = _money(transfers)
                     if detect:
                         day_transfers = self._seed_reconstructed_transfers(
-                            day_transfers, balance, now, transfer_ids)
+                            day_transfers, balance, now, transfer_deals, transfer_ids)
                     self._store.set_flag(DAY_FLAG, key)
                     self._store.set_flag(DAY_EQUITY_FLAG, format(base, "f"))
                     self._store.set_flag(DAY_TRANSFERS_FLAG, format(day_transfers, "f"))
@@ -712,32 +735,51 @@ class ExnessBrakes:
             return BrakeStatus(False, True, "drawdown")
         return BrakeStatus(True, False, None)
 
-    def _seed_reconstructed_transfers(self, reconstructed, balance, now, transfer_ids):
-        """Cash already inside the 17:00 base is applied once, in either order.
+    def _seed_reconstructed_transfers(self, reconstructed, balance, now, transfer_deals, transfer_ids):
+        """Today's cash total replaces the day bucket. Fresh deals also enter the cycle bucket.
 
-        The deal ids go into ``DEAL_IDS_FLAG`` and the balance mark moves to this
-        reading, so a later ``note_balance`` does not call ``record_transfer`` for
-        the same deals. If ``note_balance`` already recorded them, the stored day
-        total is kept instead of adding the reconstruction on top.
+        ``DAY_TRANSFERS_FLAG`` is always today's reconstructed total. Yesterday's stored
+        value is not reused. A deal id already in ``DEAL_IDS_FLAG`` was applied by
+        ``note_balance`` and is not added to ``START_TRANSFERS_FLAG`` again. Every id is
+        then remembered, and the balance mark moves forward when it is not already later.
         """
-        ids = [item for item in (transfer_ids or ()) if isinstance(item, str) and item]
-        seen = set(self._seen_deals())
-        fresh = [item for item in ids if item not in seen]
-        try:
-            stored_raw = self._store.get_flag(DAY_TRANSFERS_FLAG)
-        except Exception:  # noqa: BLE001 - an unreadable flag is treated as empty
-            stored_raw = None
-        stored = self._net_transfers(DAY_TRANSFERS_FLAG)
         amount = Decimal(0) if reconstructed is None else reconstructed
-        if ids and not fresh and stored_raw not in (None, "") and stored is not None:
-            amount = stored
-        self._remember_deals(ids)
+        rows = _cash_deal_rows(transfer_deals, transfer_ids, amount)
+        seen = set(self._seen_deals())
+        for ident, part in rows:
+            if ident in seen or part == 0:
+                continue
+            self._credit_cycle_transfer(part, ident)
+        self._remember_deals([ident for ident, _part in rows])
         bal = _money(balance)
         if bal is not None and isinstance(now, datetime) and now.tzinfo is not None and now.utcoffset() is not None:
             previous = _balance_mark(self._store)
             if previous is None or previous[0] <= now:
                 _write_mark(self._store, bal, now)
         return amount
+
+    def _credit_cycle_transfer(self, amount, transfer_id):
+        """Cycle half of ``record_transfer``. Does not touch the day bucket.
+
+        The anchor is ``START_FLAG`` or ``PCT_START_FLAG``. The same ``transfer_id`` is applied once.
+        """
+        seen = self._seen_transfer_ids()
+        if transfer_id and transfer_id in seen:
+            return False
+        moved = False
+        if (_money(self._store.get_flag(START_FLAG)) is not None
+                or _money(self._store.get_flag(PCT_START_FLAG)) is not None):
+            current = self._net_transfers(START_TRANSFERS_FLAG)
+            if current is None:
+                current = Decimal(0)
+            self._store.set_flag(START_TRANSFERS_FLAG, format(current + amount, "f"))
+            moved = True
+        if transfer_id:
+            seen.append(transfer_id)
+            self._store.set_flag(TRANSFER_IDS_FLAG, json.dumps(seen[-80:]))
+        if moved:
+            LOG.info("component=exness event=TRANSFER_RECORDED amount=%s", format(amount, "f"))
+        return moved
 
     def _remember_pct_base(self, start):
         stored = _money(self._store.get_flag(PCT_START_FLAG))
@@ -801,17 +843,9 @@ class ExnessBrakes:
                 current = Decimal(0)
             self._store.set_flag(DAY_TRANSFERS_FLAG, format(current + amount, "f"))
             moved = True
-        if (_money(self._store.get_flag(START_FLAG)) is not None
-                or _money(self._store.get_flag(PCT_START_FLAG)) is not None):
-            current = self._net_transfers(START_TRANSFERS_FLAG)
-            if current is None:
-                current = Decimal(0)
-            self._store.set_flag(START_TRANSFERS_FLAG, format(current + amount, "f"))
+        if self._credit_cycle_transfer(amount, transfer_id):
             moved = True
-        if transfer_id:
-            seen.append(transfer_id)
-            self._store.set_flag(TRANSFER_IDS_FLAG, json.dumps(seen[-80:]))
-        if moved:
+        elif moved:
             LOG.info("component=exness event=TRANSFER_RECORDED amount=%s", format(amount, "f"))
         return moved
 

@@ -354,11 +354,11 @@ class ExnessBroker:
             return self._brakes.evaluate(equity, currency, now, env=self._env)
         flows = self._flows_since_rollover(now)
         closed = transfers = None
-        transfer_ids = ()
+        transfer_deals = ()
         if flows is not None:
-            closed, transfers, transfer_ids = flows
+            closed, transfers, transfer_deals = flows
         return self._brakes.evaluate(equity, currency, now, env=self._env, balance=balance_amount,
-                                     closed_pnl=closed, transfers=transfers, transfer_ids=transfer_ids)
+                                     closed_pnl=closed, transfers=transfers, transfer_deals=transfer_deals)
 
     def _flows_since_rollover(self, now):
         """Closed net and confirmed transfers since 17:00 ET. None when the read is incomplete.
