@@ -13,10 +13,13 @@ import sqlite3
 import stat
 from pathlib import Path
 
-from execution.account_env import account2_state_path, flatten_disabled
+from execution.account_env import ROLE, account2_state_path, flatten_disabled
+from execution.live_book import (OPEN_BOOK_FLAG, live_open_positions, position_ticket,
+                                 tickets_from_published)
 
 
 _TICKET = re.compile(r"^[0-9]{1,20}$")
+CUENTA1_CLOSE_FLAG = "AI_FLOOR_CUENTA1_MANUAL_CLOSE"
 _OPEN = ("filled", "submitted")
 _IN_FLIGHT = ("queued", "sent", "unknown")
 _RATE_LIMIT = 5
@@ -104,48 +107,108 @@ def _connect(path):
     return con
 
 
+def cuenta1_manual_close_enabled(env):
+    """Exact ``1`` lets Account 1 drain a manual close. Anything else is off."""
+    if env is None or not hasattr(env, "get"):
+        return False
+    return env.get(CUENTA1_CLOSE_FLAG) == "1"
+
+
+def drain_cuenta1_on_cycle(env, session, *, now=None):
+    """One Account 1 mailbox row, only when the flag is exactly ``1``.
+
+    Off returns ``None`` and does not call the broker. A close is only the ticket
+    that was queued.
+    """
+    if not cuenta1_manual_close_enabled(env):
+        return None
+    broker = getattr(session, "broker", None)
+    if broker is None:
+        return None
+    return drain_one(env, broker, now=now, cuenta="cuenta1",
+                     price_of=lambda ticket: quote_from_broker(broker, ticket))
+
+
 def ticket_ok(ticket):
     """Digits only. A path, a slash or a query never reaches the broker DELETE."""
     return isinstance(ticket, str) and _TICKET.fullmatch(ticket) is not None
 
 
-def open_tickets(env):
-    """Position ids still open in the cuenta 2 flags. Empty when the file is not that account."""
+def close_state_path(env, cuenta=None):
+    """State file for this account. Cuenta 1 is the unsuffixed path, not ``None``.
+
+    Cuenta 2 keeps its own file. A parent with both paths does not mix them.
+    ``os.environ`` is a mapping, not a ``dict``.
+    """
+    if env is None or not hasattr(env, "get"):
+        return None
+    if cuenta == "cuenta1":
+        path = env.get("AI_FLOOR_EXNESS_STATE_DB_PATH")
+        return path.strip() if isinstance(path, str) and path.strip() else None
+    if cuenta == "cuenta2" or env.get(ROLE) == "cuenta2":
+        return account2_state_path(env)
     path = account2_state_path(env)
-    if path is None or not Path(path).is_file():
-        return set()
-    try:
-        con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        rows = con.execute("SELECT key, value FROM flags").fetchall()
-        con.close()
-    except (OSError, sqlite3.Error):
-        return set()
+    if path:
+        return path
+    main = env.get("AI_FLOOR_EXNESS_STATE_DB_PATH")
+    return main.strip() if isinstance(main, str) and main.strip() else None
+
+
+def open_tickets(env, source=None, cuenta=None):
+    """Tickets the panel may close.
+
+    Combo flags still count. The runner's published book
+    (``exness_open_tickets``) counts too, so the HTTP route does not need a
+    broker. ``source`` remains for a test that already holds the book.
+    """
     found = set()
-    for key, raw in rows:
-        if not isinstance(key, str) or not key.startswith("combo_") or not isinstance(raw, str):
-            continue
+    path = close_state_path(env, cuenta)
+    if path is not None and Path(path).is_file():
         try:
-            parsed = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(parsed, dict) or parsed.get("exited") is True:
-            continue
-        if parsed.get("status") not in _OPEN:
-            continue
-        ticket = parsed.get("position_id")
-        if ticket_ok(ticket if isinstance(ticket, str) else str(ticket or "")):
-            found.add(str(ticket))
+            con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+            rows = con.execute("SELECT key, value FROM flags").fetchall()
+            con.close()
+        except (OSError, sqlite3.Error):
+            rows = ()
+        for key, raw in rows:
+            if not isinstance(key, str) or not isinstance(raw, str):
+                continue
+            if key == OPEN_BOOK_FLAG:
+                for ticket in tickets_from_published(raw):
+                    found.add(ticket)
+                continue
+            if not key.startswith("combo_"):
+                continue
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict) or parsed.get("exited") is True:
+                continue
+            if parsed.get("status") not in _OPEN:
+                continue
+            ticket = parsed.get("position_id")
+            if ticket_ok(ticket if isinstance(ticket, str) else str(ticket or "")):
+                found.add(str(ticket))
+    for row in live_open_positions(source) or ():
+        ticket = position_ticket(row)
+        if ticket_ok(ticket):
+            found.add(ticket)
     return found
 
 
-def enqueue(env, *, ticket, request_id, actor="dashboard", now=None):
-    """Insert one mailbox row on the cuenta 2 file. Does not call the broker."""
-    path = account2_state_path(env)
+def enqueue(env, *, ticket, request_id, actor="dashboard", now=None, source=None, cuenta=None):
+    """Insert one mailbox row on that account's file. Does not call the broker.
+
+    Cuenta 1 uses its own state file. The published book is enough; ``source``
+    is optional.
+    """
+    path = close_state_path(env, cuenta)
     if path is None or not _request_ok(request_id):
         return {"ok": False, "error": "rejected"}
     if not ticket_ok(ticket):
         return {"ok": False, "error": "format"}
-    if ticket not in open_tickets(env):
+    if ticket not in open_tickets(env, source, cuenta):
         return {"ok": False, "error": "missing"}
     stamp_at = now or datetime.now(timezone.utc)
     stamp = stamp_at.isoformat()
@@ -178,8 +241,8 @@ def _request_ok(value):
     return 32 <= len(text) <= 64 and all(ch in "0123456789abcdef" for ch in text)
 
 
-def list_closes(env):
-    path = account2_state_path(env)
+def list_closes(env, cuenta=None):
+    path = close_state_path(env, cuenta)
     if path is None or not Path(path).is_file():
         return []
     try:
@@ -240,9 +303,9 @@ def quote_from_broker(broker, ticket):
     return {}
 
 
-def drain_one(env, broker, *, now=None, price_of=None, program_price_of=None):
+def drain_one(env, broker, *, now=None, price_of=None, program_price_of=None, cuenta=None):
     """One mailbox row. A rejected close stays on this account and is not retried here."""
-    path = account2_state_path(env)
+    path = close_state_path(env, cuenta)
     if path is None or not Path(path).is_file():
         return None
     with _connect(path) as con:

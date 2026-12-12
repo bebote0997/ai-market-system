@@ -1,5 +1,35 @@
 # Agent Changelog
 
+## 2026-12-12 — el cierre manual de la Cuenta 1 sale en cada tick y en el sondeo
+
+- El buzón de la Cuenta 1 se vacía en cada tick del scheduler y en cada sondeo de 5 s, también un jueves a las 12:00 ET, fuera de las ventanas de entrada. Sigue apagado si `AI_FLOOR_CUENTA1_MANUAL_CLOSE` no es exactamente `1`.
+- Con esa clave en `1`, la vista de la Cuenta 1 pinta «Cerrar ahora». Apagada, el HTML queda igual que antes. El clic hace POST a `/cuentas/cuenta1/cierres`.
+- La prueba de Chrome añade `--disable-dev-shm-usage` y reintenta una vez si el volcado no trae el precio (el DOM vacío de CI).
+- Sin merge y sin deploy.
+
+
+## 2026-12-12 — la Cuenta 1 lee las flags en os.environ y drena su propio cierre
+
+- `AI_FLOOR_ORPHAN_RECONCILE` y `AI_FLOOR_ORPHAN_AUTOCLOSE` se leen de un mapping, incluido `os.environ`, que es lo que usa la Cuenta 1. Con el cierre automático encendido y la adopción apagada, una pata ya `filled` no arrastra un trade manual del mismo volumen.
+- `AI_FLOOR_CUENTA1_MANUAL_CLOSE` apagado (si no es exactamente `1`) responde 404 y el ciclo no cierra nada. Encendido, el POST de la Cuenta 1 se drena en el ciclo de esa cuenta y cierra solo ese ticket. El botón pide `/cuentas/cuenta1/cierres` o `/cuentas/cuenta2/cierres` según la cuenta en pantalla.
+- Sin merge y sin deploy.
+
+
+## 2026-12-12 — el libro publicado entra al HTTP, y el cierre huérfano queda apagado
+
+- Cada cuenta copia sus tickets abiertos a `exness_open_tickets` solo cuando el conjunto cambia. El POST de cierre lee esa copia, sin un broker en el panel. Cuenta 1 y cuenta 2 usan cada una su fichero. Un ticket que no está publicado responde 404. El cierre es solo el ticket pedido.
+- `AI_FLOOR_ORPHAN_RECONCILE` y `AI_FLOOR_ORPHAN_AUTOCLOSE` están apagados salvo que valgan exactamente `1`. Apagados no hay cierre automático de huérfanas. Encendido, hace falta el mismo volumen (medio paso de lote): un 0.10 no se toca si la pata es 0.96. Dos candidatos iguales avisan y no cierran ninguno. Un comentario `combo-f` / `combo-fi` no se trata como ajeno. El cierre automático para a los tres intentos.
+- Sin merge y sin deploy.
+
+
+## 2026-12-12 — el libro de Exness adopta la posición huérfana y «Cerrar ahora» la ve
+
+- Cada ciclo lee el libro abierto de Exness. Una posición se liga a la pata por símbolo, lado, volumen y hora, aunque no haya comentario y aunque la pata haya quedado `submitted` (`ack_unconfirmed`), `done`, `skipped` o `cancelled` dentro de su ventana. `submitted` no cierra la salida. La cuenta 2 (`enter_shared`) usa el mismo camino.
+- Si esa posición no se puede ligar al intento sin confirmar, se cierra ese ticket y se avisa `EXNESS_ORPHAN_POSITION`. Un comentario que no es del combo (`desk-note`, `manual`, `other-desk`) no se toca.
+- «Cerrar ahora» lista los tickets de ese mismo libro, no solo las flags `combo_*`, y el cierre es solo de ese ticket.
+- Sin cambio de estrategia, frenos, PAPER, variables de entorno ni acceso al panel. Sin deploy.
+
+
 ## 2026-12-10 — con la parada y sin aplanar, la cuenta 2 sigue cerrando
 
 - Si `cuenta2_stop.request` está y `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0`, el bucle no se sale: sigue en salidas (cierre manual, 11:00 ET, 30 min) y no abre. Tras un reinicio el supervisor vuelve a lanzar ese proceso, solo en salidas, y lo relanza si se cae. Con el aplanado permitido el supervisor no lo lanza.

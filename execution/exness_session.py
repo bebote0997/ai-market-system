@@ -136,6 +136,10 @@ class ExnessSession:
             return self._manage(at, bars)
         finally:
             try:
+                self._publish_open_book()
+            except Exception as exc:  # noqa: BLE001 - the panel copy must not stop the cycle
+                LOG.warning("component=exness event=OPEN_BOOK_FAILED error_type=%s", type(exc).__name__)
+            try:
                 self._remember_desk(at)
             except Exception as exc:  # noqa: BLE001 - the account cache must turn off even if the copy fails
                 LOG.warning("component=exness event=DESK_REMEMBER_FAILED error_type=%s detail=%s",
@@ -146,6 +150,23 @@ class ExnessSession:
                 LOG.warning("component=exness event=BRAKE_STATE_FAILED error_type=%s", type(exc).__name__)
             if cache is not None:
                 cache(False)
+
+    def _publish_open_book(self):
+        """Copy open ticket ids into this account's flag store. Skip when unchanged.
+
+        Uses the book ``manage`` already read. Account 1 and account 2 each
+        write their own file. The HTTP close route reads that file.
+        """
+        from execution.live_book import live_open_positions, publish_open_tickets
+        store = getattr(self.broker, "flag_store", None)
+        cached = getattr(self.broker, "_read_cache", None)
+        if cached is not None:
+            rows = list(getattr(cached, "positions", ()) or ())
+        else:
+            rows = live_open_positions(self.broker)
+        if rows is None:
+            return
+        publish_open_tickets(store, rows)
 
     def refresh_chart(self, at):
         """One closed-candle GET, at most every 30 s, on the cycle's client. No order is sent.

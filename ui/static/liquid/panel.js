@@ -365,16 +365,23 @@
         button.removeAttribute("data-confirm");
         button.textContent = ["Cie", "rrar ahora"].join("");
       }
+      var cuenta = "cuenta1";
+      try {
+        if (new URL(String(window.location)).searchParams.get("cuenta") === "cuenta2") cuenta = "cuenta2";
+      } catch (err) {
+        cuenta = "cuenta1";
+      }
+      var path = "/cuentas/" + cuenta + "/cierres";
       function poll() {
-        fetch("/cuentas/cuenta2/cierres?request_id=" + requestId, {credentials: "same-origin"})
+        fetch(path + "?request_id=" + requestId, {credentials: "same-origin"})
           .then(function (response) { return response.json().then(function (payload) { paint(payload, response.status); }); })
           .catch(function () { button.disabled = false; });
       }
-      fetch("/cuentas/cuenta2/cierres", {
+      fetch(path, {
         method: "POST",
         credentials: "same-origin",
         headers: {"Content-Type": "application/json", "X-Floor-Action": ["cie", "rrar"].join("")},
-        body: JSON.stringify({confirm: ["CIE", "RRAR"].join(""), request_id: requestId, ticket: ticket, cuenta: "cuenta2"})
+        body: JSON.stringify({confirm: ["CIE", "RRAR"].join(""), request_id: requestId, ticket: ticket, cuenta: cuenta})
       }).then(function (response) {
         return response.json().then(function (payload) { paint(payload, response.status); });
       }).catch(function () { button.disabled = false; });

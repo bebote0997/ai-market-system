@@ -188,6 +188,11 @@ def render_enabled(st, section):
     elif cuenta == "cuenta2":
         extra += account_cards(view.get("kpis"), modo=True)
         extra += close_controls((view.get("positions") or {}).get("rows"), list_closes(os.environ))
+    elif cuenta == "cuenta1":
+        from execution.manual_close import cuenta1_manual_close_enabled
+        if cuenta1_manual_close_enabled(os.environ):
+            extra += close_controls(
+                (view.get("positions") or {}).get("rows"), list_closes(os.environ, cuenta="cuenta1"))
         if tab == "Historial":
             extra += history_table(_history_rows(view))
     if cuenta == "comparar":
