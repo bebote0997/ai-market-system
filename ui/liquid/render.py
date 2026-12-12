@@ -557,9 +557,18 @@ def _months_card(view):
 
 def _reconcile_note(view):
     check = view.get("reconcile") or {}
-    if check.get("ok") is not False:
+    if check.get("status") == "sin verificar":
+        return '<p class="hint">Saldo de Exness: sin verificar.</p>'
+    if check.get("ok") is False:
+        return '<p class="hint">El saldo de Exness no cuadra con el P/L cerrado, el flotante y las transferencias.</p>'
+    return ""
+
+
+def _live_history_cards(view):
+    """Diario and monthly P/L only when the live-history flag is on."""
+    if not view.get("live_history"):
         return ""
-    return ('<p class="hint">El saldo de Exness no cuadra con el P/L cerrado, el flotante y las transferencias.</p>')
+    return f'{_journal_card(view)}{_months_card(view)}{_reconcile_note(view)}'
 
 
 def _history_page(view):
@@ -592,7 +601,7 @@ def _history_page(view):
             f'<span data-page-label>Página 1</span> <button type="button" data-next="1">Siguiente</button></div></article>'
             f'<article class="card"><h2>Estadísticas del periodo</h2>{periodo}</article>'
             f'<article class="card"><h2>Estadísticas clave</h2>{clave}</article>'
-            f'{_journal_card(view)}{_months_card(view)}{_reconcile_note(view)}')
+            f'{_live_history_cards(view)}')
 
 
 def _nav(current):

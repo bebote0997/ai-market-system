@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-12 — la lectura viva no pisa un historial bueno y nace apagada
+
+- Una página mal formada, un `items` que no es lista, o el tope de 8 páginas con `has_more` todavía en verdadero no se publica. El snapshot anterior de `exness_live_deals` se queda. Se anota `malformed` o `truncated`, sin cuenta ni host.
+- `AI_FLOOR_LIVE_HISTORY` exacto `1` enciende la lectura. Sin esa clave no hay GET, no hay escritura y el Historial no añade Diario ni P/L mensual. Con la clave, tres lecturas iguales escriben una sola vez: el sello `at` no cuenta como cambio.
+- Un ticket que sigue en el libro no se pinta como operación cerrada aunque haya un deal de cierre parcial.
+- La cuenta del saldo usa solo deals posteriores a `exness_launch_start`, suma comisión y swap sin `position_id`, y tolera 0.05 USC. Sin esa hora el texto es «sin verificar», no «no cuadra».
+
+
 ## 2026-12-12 — el cierre manual huérfano entra sin el cache del backfill
 
 - El historial salía de las flags `combo_*` y del cache `exness_closed_deals`, y ese cache solo lo escribe el backfill. Si el GET del cache falla, o si `pending` llega a 0, el ciclo deja de pedirlo. Un cierre hecho a mano en Exness, sin flag, no entraba en el historial, el diario ni el P/L del mes, y el saldo de Exness se separaba del panel.

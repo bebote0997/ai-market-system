@@ -487,31 +487,52 @@ def _equity_delta(account, brakes):
     return floating, delta
 
 
-def _reconcile(legs, live_deals, account, brakes, now):
-    from execution.live_history import confirmed_transfers, unshown_closed_pnl
-    chosen = _closed_chosen(legs, now)
-    counted, tickets = [], set()
-    for leg in chosen:
-        if leg.get("pnl") is None:
+def _open_tickets(book):
+    """Tickets still on the book. A missing book is not an empty book."""
+    found = set()
+    if not isinstance(book, dict):
+        return found
+    for item in book.get("positions") or ():
+        if not isinstance(item, dict):
             continue
-        counted.append(leg["pnl"])
-        if leg.get("position_id"):
-            tickets.add(str(leg["position_id"]))
-    closed = sum(counted, Decimal(0))
-    transfers = None
-    if live_deals is not None:
-        transfers = confirmed_transfers(live_deals)
-        closed += unshown_closed_pnl(live_deals, tickets)
+        ticket = _ident(_get(item, "position_id", "ticket", "id"))
+        if ticket:
+            found.add(ticket)
+    return found
+
+
+def _cycle_start(flags):
+    """Timestamp of the cycle start. The brake amount alone is not a window."""
+    if not isinstance(flags, dict):
+        return None
+    return _aware(flags.get("exness_launch_start"))
+
+
+def _blank_reconcile(status):
+    return {"closed_pnl": None, "floating": None, "transfers": None, "fees": None,
+            "delta": None, "ok": None, "status": status}
+
+
+def _reconcile(live_deals, account, brakes, flags):
+    """Balance check on deals after the cycle start. Missing window is not a mismatch."""
+    from execution.live_history import TOLERANCE, window_amounts
+    start = _cycle_start(flags)
     floating, delta = _equity_delta(account, brakes)
-    ok = None
-    if None not in (transfers, floating, delta):
-        ok = closed + floating + transfers == delta
+    if live_deals is None or start is None or floating is None or delta is None:
+        return _blank_reconcile("sin verificar")
+    parts = window_amounts(live_deals, start)
+    if parts is None:
+        return _blank_reconcile("sin verificar")
+    closed, transfers, fees = parts
+    gap = abs(closed + floating + transfers + fees - delta)
+    ok = gap <= TOLERANCE
 
     def plain(amount):
         return None if amount is None else format(amount, "f")
 
     return {"closed_pnl": plain(closed), "floating": plain(floating), "transfers": plain(transfers),
-            "delta": plain(delta), "ok": ok}
+            "fees": plain(fees), "delta": plain(delta), "ok": ok,
+            "status": "ok" if ok else "no cuadra"}
 
 
 def _history(legs, currency, now):
@@ -1077,23 +1098,27 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     for row in added:
         row["side"] = _side(row.pop("_side", None))
     legs = legs + added
-    # Live deals come from a direct GET, or from the publication of that GET.
-    # They are not the backfill cache. A combo_* ticket is not added again.
-    if live_deals is None:
-        live_deals = published_deals(flags)
+    from execution.live_history import live_history_enabled
+    live_on = live_history_enabled(env)
     live_rows = []
-    if live_deals is not None:
-        taken = {str(item) for item in shown if item}
-        taken.update(combo_tickets(flags))
-        for row in added:
-            if row.get("position_id"):
-                taken.add(str(row["position_id"]))
-        live_rows = orphan_legs(live_deals, taken, now)
-        for row in live_rows:
-            row["side"] = _side(row.pop("_side", None))
-            row["origin"] = ORIGIN
-        legs = legs + live_rows
     book = _book_from_snapshot(snap, book)
+    # Off: the published deals are ignored, so the history matches a build without them.
+    if live_on:
+        if live_deals is None:
+            live_deals = published_deals(flags)
+        if live_deals is not None:
+            taken = {str(item) for item in shown if item}
+            taken.update(combo_tickets(flags))
+            for row in added:
+                if row.get("position_id"):
+                    taken.add(str(row["position_id"]))
+            live_rows = orphan_legs(live_deals, taken, now, _open_tickets(book))
+            for row in live_rows:
+                row["side"] = _side(row.pop("_side", None))
+                row["origin"] = ORIGIN
+            legs = legs + live_rows
+    else:
+        live_deals = None
     if book is None:
         book = _book_from_marks(flags, now)
     # desk_from_book (execution/exness_desk.py) stores current equity at the cycle
@@ -1213,9 +1238,10 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
                    "halt": "Activo" if brakes.get("halt") else "No",
                    "halt_badge": "Sí" if brakes.get("halt") else "No", "reason": reason_text,
                    "state_line": _brake_state_line(flags, brakes, known, currency)},
-        "history": _history(legs, currency, now), "journal": _journal(legs, currency, now),
-        "months": _months(legs, currency, now),
-        "reconcile": _reconcile(legs, live_deals, account, brakes, now),
+        "history": _history(legs, currency, now), "live_history": live_on,
+        "journal": _journal(legs, currency, now) if live_on else {"rows": []},
+        "months": _months(legs, currency, now) if live_on else {"rows": []},
+        "reconcile": _reconcile(live_deals, account, brakes, flags) if live_on else _blank_reconcile("off"),
         "system": system, "unavailable": unavailable, "banner": None,
     }
     return _log_history_view(view, added, live_rows)

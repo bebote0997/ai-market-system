@@ -13,7 +13,7 @@ from threading import Lock
 
 from execution.combo_history import (
     HISTORY_START, LONDON_SYMBOL, NY, _deal_side, _deal_time, _dec, cache_deals_from,
-    fetch_deals, history_client, profit_amount,
+    fetch_deals_result, history_client, profit_amount,
 )
 from execution.exness_client import safe_detail
 
@@ -21,15 +21,29 @@ from execution.exness_client import safe_detail
 LOG = logging.getLogger("ai_floor.session_combo")
 ORIGIN = "manual/huérfana"
 LIVE_DEALS_FLAG = "exness_live_deals"
+LIVE_HISTORY_ENV = "AI_FLOOR_LIVE_HISTORY"
 TTL_SECONDS = 60.0
+# A cent or two of rounding is not a broken balance. Larger than this is a real gap.
+TOLERANCE = Decimal("0.05")
 _CASH_TYPES = frozenset({
     "balance", "transfer", "deposit", "withdrawal", "credit", "cash",
     "correction", "inout", "in", "out",
 })
+_FEE_TYPES = frozenset({"commission", "swap"})
 _PUBLIC = ("id", "type", "position_id", "price", "profit", "instrument",
            "direction", "volume", "create_time", "event_time", "open_time")
 _LOCK = Lock()
 _CACHE = {"mono": None, "deals": None, "error": None}
+
+
+def live_history_enabled(env):
+    """Exactly ``AI_FLOOR_LIVE_HISTORY=1``. Unset is off: no read and no write."""
+    if env is None:
+        return False
+    try:
+        return env.get(LIVE_HISTORY_ENV) == "1"
+    except Exception:  # noqa: BLE001 - a bad env mapping is off
+        return False
 
 
 def reset_live_history_cache():
@@ -146,14 +160,16 @@ def _symbol(deal):
     return None
 
 
-def orphan_legs(deals, taken, now):
+def orphan_legs(deals, taken, now, open_ids=()):
     """Closed trades whose ticket is not already represented. One ticket, one row.
 
+    A ticket still open on the book is not a closed trade, even after a partial close.
     The origin is always ``manual/huérfana``. No ticket is special-cased.
     """
     if not isinstance(now, datetime) or now.tzinfo is None:
         return []
     skip = {str(item) for item in taken or () if item}
+    skip.update(str(item) for item in open_ids or () if item)
     grouped, _cash, _other = group_deals(deals)
     rows = []
     for ticket, items in grouped.items():
@@ -218,14 +234,83 @@ def _window(store, now):
     return start, now + timedelta(hours=1)
 
 
+def _deal_rows(deals):
+    return [row for row in (_public(deal) for deal in deals or ()) if row]
+
+
+def _deals_text(rows):
+    return json.dumps(rows, sort_keys=True)
+
+
+def _same_deals(stored, rows):
+    """True when the published deals match ``rows``. The ``at`` stamp is ignored."""
+    if not isinstance(stored, str) or not stored.strip():
+        return False
+    try:
+        parsed = json.loads(stored)
+    except (TypeError, ValueError):
+        return False
+    old = parsed.get("deals") if isinstance(parsed, dict) else parsed
+    if not isinstance(old, list):
+        return False
+    return _deals_text(old) == _deals_text(rows)
+
+
 def _publish(store, deals, now):
+    """Write the snapshot only when the deals changed. Returns True on a write."""
     if store is None or not callable(getattr(store, "set_flag", None)):
-        return
-    payload = {
-        "at": now.astimezone(timezone.utc).isoformat(),
-        "deals": [row for row in (_public(deal) for deal in deals) if row],
-    }
+        return False
+    rows = _deal_rows(deals)
+    previous = None
+    try:
+        previous = store.get_flag(LIVE_DEALS_FLAG) if callable(getattr(store, "get_flag", None)) else None
+    except Exception:  # noqa: BLE001 - a failed read still allows one write of this snapshot
+        previous = None
+    if _same_deals(previous, rows):
+        return False
+    payload = {"at": now.astimezone(timezone.utc).isoformat(), "deals": rows}
     store.set_flag(LIVE_DEALS_FLAG, json.dumps(payload, sort_keys=True))
+    return True
+
+
+def window_amounts(deals, start):
+    """Closed P/L, confirmed transfers and commission/swap strictly after ``start``.
+
+    ``None`` when a cash or fee deal in that window has no readable amount.
+    Deals before the cycle start are not part of the balance change since then.
+    """
+    if start is None:
+        return None
+    closed = transfers = fees = Decimal(0)
+    grouped = {}
+    for deal in deals or ():
+        if not isinstance(deal, dict):
+            continue
+        stamp = _deal_time(deal)
+        if stamp is None or stamp < start:
+            continue
+        kind = str(deal.get("type") or "").strip().lower()
+        ticket = str(deal.get("position_id") or "").strip()
+        if kind in _FEE_TYPES and not ticket:
+            amount = profit_amount(deal.get("profit"))
+            if amount is None:
+                return None
+            fees += amount
+            continue
+        if ticket:
+            grouped.setdefault(ticket, []).append(deal)
+            continue
+        if kind in _CASH_TYPES:
+            amount = profit_amount(deal.get("profit"))
+            if amount is None:
+                return None
+            transfers += amount
+    for items in grouped.values():
+        pnl = _close_pnl(items)
+        if pnl is None:
+            continue
+        closed += pnl
+    return closed, transfers, fees
 
 
 def published_deals(flags):
@@ -254,13 +339,24 @@ def _cached(mono, ttl):
         return {"fetched": False, "deals": _CACHE["deals"], "error": _CACHE["error"], "cached": True}
 
 
-def refresh_live_history(broker, *, now=None, get_json=None, mono=None, ttl=TTL_SECONDS, force=False):
-    """One deals GET per ``ttl`` seconds. Never raises. Does not read the backfill cache.
+def _keep_previous(clock_mono, error):
+    """Remember the failure and leave the last good deals in memory."""
+    with _LOCK:
+        _CACHE["mono"] = clock_mono
+        previous = _CACHE["deals"]
+        _CACHE["error"] = error
+    return previous
 
-    On success the deals are published for the panel. On failure the previous publication
-    stays and the error type is logged, without the path or the account id.
+
+def refresh_live_history(broker, *, now=None, get_json=None, mono=None, ttl=TTL_SECONDS, force=False):
+    """One deals GET per ``ttl`` seconds when the flag is on. Never raises.
+
+    Does not read the backfill cache. An incomplete or failed read does not replace
+    the last good published snapshot. An unchanged deal list is not written again.
     """
-    result = {"fetched": False, "deals": None, "error": None, "cached": False}
+    result = {"fetched": False, "deals": None, "error": None, "cached": False, "complete": False, "wrote": False}
+    if not live_history_enabled(getattr(broker, "_env", None)):
+        return result
     try:
         clock_mono = time.monotonic() if mono is None else float(mono)
     except (TypeError, ValueError):
@@ -280,18 +376,22 @@ def refresh_live_history(broker, *, now=None, get_json=None, mono=None, ttl=TTL_
             return result
         store = getattr(broker, "flag_store", None)
         start, end = _window(store, now)
-        deals = fetch_deals(client, start, end, get_json=get_json, keep_unpositioned=True)
+        deals, complete = fetch_deals_result(
+            client, start, end, get_json=get_json, keep_unpositioned=True, log=True)
     except Exception as exc:  # noqa: BLE001 - the session and the panel keep running
         LOG.warning("component=session_combo event=LIVE_HISTORY status=failed reason=read_failed "
                     "error_type=%s detail=%s", type(exc).__name__, safe_detail(exc))
-        with _LOCK:
-            _CACHE["mono"] = clock_mono
-            previous = _CACHE["deals"]
-            _CACHE["error"] = type(exc).__name__
-        return {"fetched": False, "deals": previous, "error": type(exc).__name__, "cached": False}
+        previous = _keep_previous(clock_mono, type(exc).__name__)
+        return {"fetched": False, "deals": previous, "error": type(exc).__name__,
+                "cached": False, "complete": False, "wrote": False}
+    if not complete:
+        previous = _keep_previous(clock_mono, "incomplete")
+        return {"fetched": False, "deals": previous, "error": "incomplete",
+                "cached": False, "complete": False, "wrote": False}
+    wrote = False
     try:
-        _publish(store, deals, now)
-    except Exception as exc:  # noqa: BLE001 - the read succeeded; the panel can still use these deals
+        wrote = _publish(store, deals, now)
+    except Exception as exc:  # noqa: BLE001 - the read succeeded; the previous snapshot stays
         LOG.warning("component=session_combo event=LIVE_HISTORY status=failed reason=publish_failed "
                     "error_type=%s detail=%s", type(exc).__name__, safe_detail(exc))
     cash = group_deals(deals)[1]
@@ -299,5 +399,5 @@ def refresh_live_history(broker, *, now=None, get_json=None, mono=None, ttl=TTL_
         _CACHE["mono"] = clock_mono
         _CACHE["deals"] = deals
         _CACHE["error"] = None
-    _log("ok", deals=len(deals), cash=len(cash))
-    return {"fetched": True, "deals": deals, "error": None, "cached": False}
+    _log("ok", deals=len(deals), cash=len(cash), wrote="yes" if wrote else "no")
+    return {"fetched": True, "deals": deals, "error": None, "cached": False, "complete": True, "wrote": wrote}
