@@ -688,6 +688,52 @@ def _cycle_stats(view):
             f'{_stat("n", count)}{warn}</div>')
 
 
+def _summary_table(headers, rows, cells):
+    if not rows:
+        return '<p class="hint">Sin cierres.</p>'
+    head = "".join(f"<th>{_e(name)}</th>" for name in headers)
+    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells(row)) + "</tr>" for row in rows)
+    return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def _journal_card(view):
+    rows = (view.get("journal") or {}).get("rows") or []
+
+    def cells(row):
+        pnl = f'<span class="{_e(row.get("pnl_tone"))}">{_e(row.get("pnl"))}</span>'
+        return (_e(row.get("day")), _e(row.get("count")), pnl, _e(row.get("origin") or ""))
+
+    table = _summary_table(("DÍA", "OPERACIONES", "P/L", "ORIGEN"), rows, cells)
+    return f'<article class="card"><h2>Diario</h2>{table}</article>'
+
+
+def _months_card(view):
+    rows = (view.get("months") or {}).get("rows") or []
+
+    def cells(row):
+        pnl = f'<span class="{_e(row.get("pnl_tone"))}">{_e(row.get("pnl"))}</span>'
+        return (_e(row.get("label")), _e(row.get("count")), pnl, _e(row.get("origin") or ""))
+
+    table = _summary_table(("MES", "OPERACIONES", "P/L", "ORIGEN"), rows, cells)
+    return f'<article class="card"><h2>P/L mensual</h2>{table}</article>'
+
+
+def _reconcile_note(view):
+    check = view.get("reconcile") or {}
+    if check.get("status") == "sin verificar":
+        return '<p class="hint">Saldo de Exness: sin verificar.</p>'
+    if check.get("ok") is False:
+        return '<p class="hint">El saldo de Exness no cuadra con el P/L cerrado, el flotante y las transferencias.</p>'
+    return ""
+
+
+def _live_history_cards(view):
+    """Diario and monthly P/L only when the live-history flag is on."""
+    if not view.get("live_history"):
+        return ""
+    return f'{_journal_card(view)}{_months_card(view)}{_reconcile_note(view)}'
+
+
 def _history_page(view):
     stats = view["history"]["stats"]
     has_curve = view["curve"].get("state") == "ok"
@@ -717,7 +763,8 @@ def _history_page(view):
             f'{table}<div class="pager"><button type="button" data-prev="1">Anterior</button> '
             f'<span data-page-label>Página 1</span> <button type="button" data-next="1">Siguiente</button></div></article>'
             f'<article class="card"><h2>Estadísticas del periodo</h2>{periodo}</article>'
-            f'<article class="card"><h2>Estadísticas clave</h2>{clave}</article>')
+            f'<article class="card"><h2>Estadísticas clave</h2>{clave}</article>'
+            f'{_live_history_cards(view)}')
 
 
 # Nav icons: Lucide home, list, history, shield, settings. ISC license.
