@@ -162,12 +162,16 @@ def _query_value(query, name):
 
 
 def _chart_env(env, query):
-    """Cuenta 2 chart reads only that account's flag file. Flag off keeps cuenta 1."""
+    """Cuenta 2 chart reads only that account's flag file.
+
+    ``?cuenta=cuenta2`` while the flag is off, or without that file, is None.
+    The chart route turns None into 404. Anything else stays on cuenta 1.
+    """
     if _query_value(query, "cuenta") != "cuenta2":
         return env
     from execution.account_env import account2_enabled, account2_state_path
     if not account2_enabled(env):
-        return env
+        return None
     path = account2_state_path(env)
     if not path:
         return None

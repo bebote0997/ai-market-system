@@ -6,6 +6,7 @@
 - La cuenta 2 arranca un solo reloj, `start_numbers_loop`. Con `AI_FLOOR_PANEL_STATE=1` ese reloj de 20 s no arranca. Apagado, arranca uno. La cuenta 1, con las banderas apagadas, sigue el fragmento de 20 s.
 - Sin merge, sin deploy, sin cambio de estrategia, frenos, PAPER, env ni autenticación.
 - La prueba de Chrome del cierre reintenta una vez si el proceso no devuelve el DOM.
+- `GET /chart/<par>.json?cuenta=cuenta2` con la cuenta 2 apagada responde 404. El gráfico pide esa cuenta y, con la instantánea encendida, borra Entrada/SL/TP si esa cuenta no tiene la posición.
 
 
 ## 2026-12-10 — un solo chip de frescura y cifras de ejemplo coherentes

@@ -13,6 +13,53 @@ function aifPositionForSymbol(positions, symbol, ticket) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+function aifPageCuentaQuery() {
+  var raw = "";
+  try { raw = String(window.location.search || ""); } catch (err) { raw = ""; }
+  var match = raw.match(/[?&]cuenta=([^&]*)/);
+  if (!match) return "";
+  return "?cuenta=" + match[1];
+}
+
+function aifChartCuentaSuffix(cuentaQuery) {
+  var cuenta = cuentaQuery || "";
+  if (cuenta.charAt(0) === "?") cuenta = "&" + cuenta.slice(1);
+  return cuenta;
+}
+
+function aifChartUrl(pair, timeframe, cuentaQuery) {
+  return "/chart/" + encodeURIComponent(pair) + ".json?timeframe=" + encodeURIComponent(timeframe) + aifChartCuentaSuffix(cuentaQuery);
+}
+
+function aifQuoteFromSnapshot(data, snap, symbol, ticket) {
+  if (!snap || !data) return data;
+  var quote = snap.quotes && snap.quotes[symbol];
+  var held = aifPositionForSymbol(snap.positions, symbol, ticket);
+  var next = {};
+  var key;
+  for (key in data) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) next[key] = data[key];
+  }
+  if (quote && quote.bid) {
+    next.bid = quote.bid;
+    next.ask = quote.ask;
+    next.last_update = snap.at;
+    next.stale = !!(snap.state && snap.state.stale);
+  }
+  if (held) {
+    next.position = {
+      entry: held.entry,
+      stop: held.sl,
+      target: held.tp,
+      side: held.side,
+      floating: held.floating
+    };
+  } else {
+    next.position = null;
+  }
+  return next;
+}
+
 (function () {
   "use strict";
   if (typeof document === "undefined") return;
@@ -395,7 +442,8 @@ function aifPositionForSymbol(positions, symbol, ticket) {
       var mine = ++requestId;
       var asked = timeframe;
       var pair = symbol;
-      fetch("/chart/" + encodeURIComponent(pair) + ".json?timeframe=" + encodeURIComponent(asked), {
+      var cuenta = typeof aifCuentaQuery === "function" ? aifCuentaQuery() : aifPageCuentaQuery();
+      fetch("/chart/" + encodeURIComponent(pair) + ".json?timeframe=" + encodeURIComponent(asked) + aifChartCuentaSuffix(cuenta), {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store"
@@ -413,30 +461,7 @@ function aifPositionForSymbol(positions, symbol, ticket) {
 
     function quoteFromSnapshot(data) {
       if (!window.__aifUnified || !window.__aifSnap || !data) return data;
-      var snap = window.__aifSnap;
-      var quote = snap.quotes && snap.quotes[symbol];
-      var held = aifPositionForSymbol(snap.positions, symbol, el.getAttribute("data-ticket"));
-      var next = {};
-      var key;
-      for (key in data) {
-        if (Object.prototype.hasOwnProperty.call(data, key)) next[key] = data[key];
-      }
-      if (quote && quote.bid) {
-        next.bid = quote.bid;
-        next.ask = quote.ask;
-        next.last_update = snap.at;
-        next.stale = !!(snap.state && snap.state.stale);
-      }
-      if (held) {
-        next.position = {
-          entry: held.entry,
-          stop: held.sl,
-          target: held.tp,
-          side: held.side,
-          floating: held.floating
-        };
-      }
-      return next;
+      return aifQuoteFromSnapshot(data, window.__aifSnap, symbol, el.getAttribute("data-ticket"));
     }
 
     tick();
@@ -476,5 +501,9 @@ function aifPositionForSymbol(positions, symbol, ticket) {
 })();
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { aifPositionForSymbol: aifPositionForSymbol };
+  module.exports = {
+    aifPositionForSymbol: aifPositionForSymbol,
+    aifChartUrl: aifChartUrl,
+    aifQuoteFromSnapshot: aifQuoteFromSnapshot
+  };
 }

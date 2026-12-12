@@ -398,7 +398,7 @@ class ChildProcessTests(unittest.TestCase):
             self.assertEqual(view["bid"], "157.105")
             off = dict(parent)
             off["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
-            self.assertIs(_chart_env(off, "cuenta=cuenta2"), off)
+            self.assertIsNone(_chart_env(off, "cuenta=cuenta2"))
         script = Path("ui/static/liquid/panel.js").read_text(encoding="utf-8")
         for piece in ("data-account-selector", "request_id", "X-Floor-Action", "Confirmar", "data-close-live"):
             self.assertIn(piece, script)
@@ -1382,6 +1382,76 @@ class A3IntegrationTests(unittest.TestCase):
             text = body.decode("utf-8")
             self.assertEqual(status, 200)
             self.assertNotIn("919191.91", text)
+
+    def test_disabled_cuenta2_chart_is_404(self):
+        import sqlite3
+        from ui.liquid.chart_feed import answer
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "cuenta1.db")
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            feed = json.dumps({"symbols": {"USDJPY": {
+                "candles": [{"time": 1, "open": 1, "high": 2, "low": 1, "close": 2}],
+                "bid": "157.777", "ask": "157.779", "last_update": "2026-12-16T07:00:00+00:00",
+                "stale": False}}})
+            con.execute("INSERT INTO flags(key, value) VALUES('chart_feed', ?)", (feed,))
+            con.commit()
+            con.close()
+            env = _auth_env({"AI_FLOOR_EXNESS_STATE_DB_PATH": path, "AI_FLOOR_BROKER": "exness"})
+            env["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            status, body = answer(
+                "GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000, query="cuenta=cuenta2")
+            text = body.decode("utf-8")
+            self.assertEqual(status, 404)
+            self.assertIn("cuenta2_sin_estado", text)
+            self.assertNotIn("157.777", text)
+            status, body = answer(
+                "GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000, query=b"cuenta=cuenta2")
+            self.assertEqual(status, 404)
+            self.assertNotIn("157.777", body.decode("utf-8"))
+            own = answer("GET", "/chart/USDJPY.json", _headers(), env, now=1_700_000_000, query="")
+            self.assertEqual(own[0], 200)
+            self.assertIn("157.777", own[1].decode("utf-8"))
+
+    def test_chart_url_uses_cuenta_and_clears_a_missing_position(self):
+        import shutil
+        import subprocess
+        source = Path("ui/static/liquid/chart.js").read_text(encoding="utf-8")
+        fetch = source.split("function tick()", 1)[1].split("function quoteFromSnapshot", 1)[0]
+        self.assertIn("aifCuentaQuery()", fetch)
+        self.assertIn('fetch("/chart/"', fetch)
+        self.assertIn("aifChartCuentaSuffix(cuenta)", fetch)
+        node = shutil.which("node") or "/exec-daemon/node"
+        script = r"""
+const { aifChartUrl, aifQuoteFromSnapshot } = require("./ui/static/liquid/chart.js");
+const { aifCuentaQuery } = require("./ui/static/liquid/live.js");
+global.window = { location: { search: "?tab=Posiciones&cuenta=cuenta2" } };
+const url = aifChartUrl("USDJPY", "M5", aifCuentaQuery());
+if (url !== "/chart/USDJPY.json?timeframe=M5&cuenta=cuenta2") process.exit(2);
+global.window = { location: { search: "" } };
+if (aifChartUrl("EURUSD", "H1", aifCuentaQuery()) !== "/chart/EURUSD.json?timeframe=H1") process.exit(3);
+const chart = {
+  bid: "157.777",
+  position: { entry: "157.100", stop: "156.800", target: "158.000", side: "LONG", floating: "12" }
+};
+const empty = aifQuoteFromSnapshot(chart, {
+  positions: [],
+  quotes: { USDJPY: { bid: "157.200", ask: "157.210" } },
+  at: "t",
+  state: {}
+}, "USDJPY", "");
+if (empty.position !== null) process.exit(4);
+if (empty.bid !== "157.200") process.exit(5);
+if (String(JSON.stringify(empty)).indexOf("157.100") >= 0) process.exit(6);
+const held = aifQuoteFromSnapshot(chart, {
+  positions: [{ symbol: "USDJPY", ticket: "9", entry: "157.500", sl: "157.000", tp: "159.000",
+    side: "SHORT", floating: "-4" }]
+}, "USDJPY", "9");
+if (!held.position || held.position.entry !== "157.500" || held.position.stop !== "157.000") process.exit(7);
+if (held.position.target !== "159.000") process.exit(8);
+"""
+        result = subprocess.run([node, "-e", script], cwd=Path(".").resolve(), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":
