@@ -18,6 +18,8 @@ from execution.session_combo import LONDON_SYMBOL
 
 LOG = logging.getLogger("ai_floor.session_combo")
 HISTORY_START = date(2026, 11, 18)
+# Eight pages of 200 is the read cap. A further page still waiting is not a complete history.
+DEAL_PAGE_CAP = 8
 # The table starts on HISTORY_START. The cache also keeps earlier closes so the
 # P/L-total note can show them without putting those rows in the Historial.
 CACHE_LOOKBACK_DAYS = 14
@@ -137,6 +139,15 @@ def _deal_node(item):
         row["event_time"] = item.get("event_time")
     row["position_id"] = str(row.get("position_id") or "").strip() or None
     row["type"] = str(row.get("type") or "").strip().lower() or None
+    raw_id = node.get("id")
+    if raw_id in (None, "") and item is not node:
+        raw_id = item.get("id")
+    if raw_id in (None, ""):
+        raw_id = node.get("deal_id")
+    if raw_id not in (None, ""):
+        text = str(raw_id).strip()
+        if text:
+            row["id"] = text
     for name in _DEAL_EXTRA:
         value = node.get(name)
         if value in (None, "") and item is not node:
@@ -146,41 +157,71 @@ def _deal_node(item):
     return row
 
 
-def fetch_deals(client, start, end, *, get_json=None):
-    """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path."""
+def _fail_read(reason, rows, log):
+    """A bad page or a cut-off cursor. ``rows`` already seen are not a full history."""
+    if log:
+        LOG.warning("component=session_combo event=LIVE_HISTORY status=failed reason=%s", reason)
+    return rows, False
+
+
+def fetch_deals_result(client, start, end, *, get_json=None, keep_unpositioned=False, log=False):
+    """GET deal history. Returns ``(rows, complete)``.
+
+    ``complete`` is false when the payload is not a deal list, a page is missing, or the
+    page cap is hit while ``has_more`` is still true. The caller must not publish that
+    read over a previous good snapshot. Never calls ``mutate``. Does not log the path.
+    """
     if client is None:
-        return []
+        return [], False
     reader = get_json or getattr(client, "get_json", None)
     if not callable(reader):
-        return []
+        return [], False
     if not isinstance(start, datetime) or not isinstance(end, datetime):
-        return []
+        return [], False
     if start.tzinfo is None or end.tzinfo is None or end < start:
-        return []
+        return [], False
     account = getattr(client, "account_id", None)
     if not account:
-        return []
+        return [], False
     frm = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     to = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     base = "/v1/history/accounts/%s/deals?" % account
     query = {"from": frm, "to": to, "limit": 200}
     rows, pages, cursor = [], 0, None
-    while pages < 8:
+    while pages < DEAL_PAGE_CAP:
         path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
         if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
             raise RuntimeError("blocked_non_history_get")
         payload = reader(path)
         pages += 1
-        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return _fail_read("malformed", rows, log)
+        items = payload.get("items")
         if not isinstance(items, list):
-            break
+            return _fail_read("malformed", rows, log)
         for item in items:
             row = _deal_node(item)
-            if row is not None and row.get("position_id"):
+            if row is None:
+                continue
+            if keep_unpositioned or row.get("position_id"):
                 rows.append(row)
-        cursor = payload.get("next_cursor") if payload.get("has_more") else None
+        has_more = payload.get("has_more") is True
+        cursor = payload.get("next_cursor") if has_more else None
+        if not has_more:
+            return rows, True
         if not cursor:
-            break
+            return _fail_read("malformed", rows, log)
+    return _fail_read("truncated", rows, log)
+
+
+def fetch_deals(client, start, end, *, get_json=None, keep_unpositioned=False):
+    """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path.
+
+    The backfill keeps only deals that carry a ``position_id``. The live reconciliation
+    uses ``fetch_deals_result`` so a cash deal is kept and an incomplete read is visible.
+    """
+    rows, _complete = fetch_deals_result(
+        client, start, end, get_json=get_json, keep_unpositioned=keep_unpositioned, log=False)
     return rows
 
 

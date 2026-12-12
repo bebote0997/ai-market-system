@@ -53,6 +53,7 @@ class ExnessSession:
         self._history_backfill_done = False
         self._brake_logged = None
         self._backfill_history()
+        self._reconcile_live_history()
         self._open_live_quotes()
 
     @property
@@ -296,9 +297,24 @@ class ExnessSession:
             LOG.warning("component=session_combo event=HISTORY_BACKFILL status=failed error_type=%s",
                         type(exc).__name__)
 
+    def _reconcile_live_history(self):
+        """Direct deals GET when ``AI_FLOOR_LIVE_HISTORY`` is exactly ``1``.
+
+        Off: no GET and no write. On: runs even when the backfill has stopped.
+        """
+        try:
+            from execution.live_history import live_history_enabled, refresh_live_history
+            if not live_history_enabled(self._env):
+                return
+            refresh_live_history(self.broker, now=self._clock())
+        except Exception as exc:  # noqa: BLE001 - a history miss must not stop the session
+            LOG.warning("component=session_combo event=LIVE_HISTORY status=failed error_type=%s",
+                        type(exc).__name__)
+
     def _manage(self, at, bars):
         try:
             self._backfill_history()
+            self._reconcile_live_history()
             if bars is None:
                 bars = self._bars(at)
             fresh = self.broker.note_link()
