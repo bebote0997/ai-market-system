@@ -35,15 +35,40 @@ def motivo_code(reason):
     return ""
 
 
-def hypothetical_pnl(side, entry, exit_price, known_pnl, take_profit=None):
-    """P/L at a known close. Take-profit is used only when the exit price is unknown."""
-    if exit_price not in (None, ""):
-        try:
-            amount = Decimal(str(known_pnl))
-        except (ArithmeticError, ValueError, TypeError):
-            return None
-        return amount if amount.is_finite() else None
-    return program_pnl(side, entry, take_profit, known_pnl, take_profit)
+def program_target_price(quote, fallback=None):
+    """The program's own exit. A known manual close is not this price.
+
+    An explicit program exit wins. Otherwise SL or TP is used when that is the
+    plan. The stored program price is the remaining target.
+    """
+    if isinstance(quote, dict):
+        explicit = quote.get("program_exit")
+        if explicit not in (None, ""):
+            return explicit
+        kind = str(quote.get("program_kind") or "").strip().lower()
+        if kind == "sl" and quote.get("stop") not in (None, ""):
+            return quote.get("stop")
+        if kind == "tp" and quote.get("target") not in (None, ""):
+            return quote.get("target")
+        planned = quote.get("program_price")
+        if planned not in (None, ""):
+            return planned
+        if quote.get("target") not in (None, ""):
+            return quote.get("target")
+    return fallback
+
+
+def hypothetical_pnl(side, entry, exit_price, known_pnl, take_profit=None, *, program_price=None):
+    """Scale the manual fill to the program's own exit. Never copies the manual P/L.
+
+    ``exit_price`` is the distance already taken. ``take_profit`` is the program
+    target only when ``program_price`` was not given. A known manual exit does
+    not become the program exit.
+    """
+    target = program_price if program_price not in (None, "") else take_profit
+    if exit_price in (None, ""):
+        return None
+    return program_pnl(side, entry, exit_price, known_pnl, target)
 
 
 def program_pnl(side, entry, manual_price, manual_pnl, program_price):
@@ -297,8 +322,9 @@ def drain_one(env, broker, *, now=None, price_of=None, program_price_of=None):
         except Exception:  # noqa: BLE001
             planned = None
     from execution.panel_polish import polish_enabled
-    if polish_enabled(env) and price not in (None, ""):
-        program = hypothetical_pnl(side, quote.get("entry"), price, pnl, planned)
+    if polish_enabled(env):
+        planned = program_target_price(quote, planned)
+        program = hypothetical_pnl(side, quote.get("entry"), price, pnl, program_price=planned)
     else:
         program = program_pnl(side, quote.get("entry"), price, pnl, planned)
     _finish(path, request_id, ticket, status="closed", price=price, pnl=pnl, program_pnl=program,

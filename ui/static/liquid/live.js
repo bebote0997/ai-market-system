@@ -161,6 +161,43 @@ function aifBlankRow(ticket, snap, parent) {
   return table ? aifBlankTableRow(ticket, snap) : aifBlankCard(ticket, snap);
 }
 
+function aifApplyLevels(root, snap) {
+  if (!root || !snap || !root.querySelectorAll) return;
+  var rows = snap.positions || [];
+  rows.forEach(function (info) {
+    if (!info || info.ticket == null) return;
+    var ticket = String(info.ticket);
+    if (!/^[A-Za-z0-9_-]+$/.test(ticket)) return;
+    var sl = info.sl == null ? null : String(info.sl);
+    var tp = info.tp == null ? null : String(info.tp);
+    root.querySelectorAll('[data-ticket="' + ticket + '"]').forEach(function (node) {
+      if (sl != null) {
+        node.querySelectorAll('[data-bind="pos.' + ticket + '.sl"]').forEach(function (el) {
+          if (el.textContent !== sl) el.textContent = sl;
+        });
+      }
+      if (tp != null) {
+        node.querySelectorAll('[data-bind="pos.' + ticket + '.tp"]').forEach(function (el) {
+          if (el.textContent !== tp) el.textContent = tp;
+        });
+      }
+      if (node.tagName === "TR") {
+        var cells = node.querySelectorAll("td");
+        if (cells.length >= 8) {
+          if (sl != null && cells[5].textContent !== sl) cells[5].textContent = sl;
+          if (tp != null && cells[6].textContent !== tp) cells[6].textContent = tp;
+        }
+      }
+      node.querySelectorAll("span").forEach(function (label) {
+        var next = label.nextElementSibling;
+        if (!next || next.tagName !== "B" || next.querySelector("[data-bind]")) return;
+        if (label.textContent === "SL" && sl != null && next.textContent !== sl) next.textContent = sl;
+        if (label.textContent === "TP" && tp != null && next.textContent !== tp) next.textContent = tp;
+      });
+    });
+  });
+}
+
 function aifAgedSnapshot(snap, nowMs, receivedAt) {
   var server = Date.parse(snap && (snap.server_now || snap.at));
   if (!snap || !isFinite(server) || !isFinite(nowMs) || !isFinite(receivedAt)) return snap;
@@ -246,6 +283,8 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
       cells[0].textContent = row.symbol || "";
       cells[1].textContent = row.side || "";
       if (cells[4].querySelector("[data-bind]")) cells[4].querySelector("[data-bind]").textContent = row.mark || "";
+      if (cells[5] && row.sl != null) cells[5].textContent = String(row.sl);
+      if (cells[6] && row.tp != null) cells[6].textContent = String(row.tp);
       if (cells[7].querySelector("[data-bind]")) cells[7].querySelector("[data-bind]").textContent = row.floating || "";
     }
   }
@@ -320,6 +359,7 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
       write('[data-bind="pos.' + ticket + '.mark"]', row.mark);
       writeFloating('[data-bind="pos.' + ticket + '.floating"]', row.floating);
     });
+    aifApplyLevels(root(), snap);
     paintBadge(aifAgeLabel(snap));
     paintChip(snap);
     painting = false;
@@ -404,6 +444,7 @@ if (typeof module !== "undefined" && module.exports) {
     aifAgedSnapshot: aifAgedSnapshot,
     aifHeaderChip: aifHeaderChip,
     aifCuentaQuery: aifCuentaQuery,
-    aifBlankRow: aifBlankRow
+    aifBlankRow: aifBlankRow,
+    aifApplyLevels: aifApplyLevels
   };
 }

@@ -335,7 +335,11 @@ def answer(method, path, headers, env, *, now=None, cache=None, query=""):
         from execution.chart_cache import _as_time
         cache.note(symbol, timeframe, _as_time(now))
     from execution.panel_polish import polish_enabled
-    if not polish_enabled(env):
+    # The middleware serves the chart with no in-process cache. chart_view is the
+    # only hint _fresh_want has. Polish throttles the write; it does not drop it.
+    if polish_enabled(env):
+        remember_chart_view(env, symbol, timeframe, now, min_gap=30)
+    else:
         remember_chart_view(env, symbol, timeframe, now)
     view = cache.view(symbol, timeframe) if cache is not None else published_view(env, symbol, timeframe)
     return 200, _body(_clean_view(symbol, view, timeframe))

@@ -1102,39 +1102,55 @@ def panel_payload(snap, now, env=None):
     return body
 
 
-def _tick_moments(snap):
-    found = []
+def _open_ticks(snap):
+    """One stamp per open position. A missing stamp stays None so a fresh neighbour cannot hide it."""
     if not isinstance(snap, dict):
-        return found
-    sources = snap.get("sources") if isinstance(snap.get("sources"), dict) else {}
-    stamp = _aware(sources.get("quote_at"))
-    if stamp is not None:
-        found.append(stamp)
-    for item in snap.get("positions") or []:
-        if isinstance(item, dict):
-            stamp = _aware(item.get("tick_at"))
-            if stamp is not None:
-                found.append(stamp)
+        return []
     quotes = snap.get("quotes") if isinstance(snap.get("quotes"), dict) else {}
+    rows = [item for item in (snap.get("positions") or []) if isinstance(item, dict) and str(item.get("ticket") or "").strip()]
+    if rows:
+        stamps = []
+        for item in rows:
+            stamp = _aware(item.get("tick_at"))
+            if stamp is None and isinstance(item.get("symbol"), str):
+                quote = quotes.get(item["symbol"])
+                stamp = _aware(quote.get("tick_at")) if isinstance(quote, dict) else None
+            stamps.append(stamp)
+        return stamps
+    stamps = []
     for item in quotes.values():
         if isinstance(item, dict):
-            stamp = _aware(item.get("tick_at"))
-            if stamp is not None:
-                found.append(stamp)
-    return found
+            stamps.append(_aware(item.get("tick_at")))
+    if stamps:
+        return stamps
+    sources = snap.get("sources") if isinstance(snap.get("sources"), dict) else {}
+    stamp = _aware(sources.get("quote_at"))
+    return [stamp] if stamp is not None else []
 
 
 def _apply_tick_freshness(view, snap, now):
-    """A poll that just ran does not make an old tick fresh."""
+    """A poll that just ran does not make an old tick fresh.
+
+    Each open symbol is checked on its own. A fresh tick on one pair does not
+    hide a tick older than 12 seconds on another open pair.
+    """
     from execution.panel_polish import TICK_FRESH_SECONDS
     state = snap.get("state") if isinstance(snap, dict) and isinstance(snap.get("state"), dict) else {}
     if state.get("market_closed") is True or state.get("stale_reason") in ("closed", "no_service"):
         return
-    moments = _tick_moments(snap)
-    if not moments:
+    stamps = _open_ticks(snap)
+    if not stamps:
         return
-    age = (now - max(moments)).total_seconds()
-    if -2 <= age <= TICK_FRESH_SECONDS:
+    stale = False
+    for stamp in stamps:
+        if stamp is None:
+            stale = True
+            break
+        age = (now - stamp).total_seconds()
+        if not -2 <= age <= TICK_FRESH_SECONDS:
+            stale = True
+            break
+    if not stale:
         return
     view["fresh_badge"] = "sin cotización"
     view["fresh_tone"] = "wait"

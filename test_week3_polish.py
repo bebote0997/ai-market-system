@@ -139,24 +139,38 @@ class SnapshotAndChartTests(unittest.TestCase):
         self.assertGreater(len(full.encode("utf-8")), 3072)
         self.assertIn('"candles"', full)
 
-    def test_chart_poll_does_not_write_chart_view_when_polish_is_on(self):
-        at = OPEN.timestamp()
-        token = issue_remember_token(PASSWORD, at)
+    def test_polish_throttles_chart_view_and_keeps_the_on_screen_pair(self):
+        token = issue_remember_token(PASSWORD, OPEN.timestamp())
         headers = [("cookie", f"aif_remember={token}")]
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "exness_state.db")
+            SqliteFlags(path)
+            env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "AI_FLOOR_EXNESS_STATE_DB_PATH": path,
+                   "AI_FLOOR_PANEL_POLISH": "1"}
+            status, _body = answer("GET", "/chart/GBPUSD.json?timeframe=M1", headers, env, now=OPEN.timestamp())
+            self.assertEqual(status, 200)
+            saved = json.loads(SqliteFlags(path).get_flag("chart_view"))
+            self.assertEqual((saved["symbol"], saved["timeframe"]), ("GBPUSD", "M1"))
+            with patch.dict(os.environ, {"AI_FLOOR_EXNESS_STATE_DB_PATH": path}):
+                self.assertEqual(ChartCache()._fresh_want(OPEN), ("GBPUSD", "M1"))
+            writes = []
+            real = SqliteFlags.set_flag
 
-        def once(polish):
-            with tempfile.TemporaryDirectory() as folder:
-                path = str(Path(folder) / "exness_state.db")
-                SqliteFlags(path)
-                env = {"AI_FLOOR_DASHBOARD_PASSWORD": PASSWORD, "AI_FLOOR_EXNESS_STATE_DB_PATH": path}
-                if polish:
-                    env["AI_FLOOR_PANEL_POLISH"] = "1"
-                status, _body = answer("GET", "/chart/USDJPY.json", headers, env, now=at)
-                self.assertEqual(status, 200)
-                return SqliteFlags(path).get_flag("chart_view")
+            def spy(store, key, value):
+                if key == "chart_view":
+                    writes.append(value)
+                return real(store, key, value)
 
-        self.assertIsNotNone(once(False))
-        self.assertIsNone(once(True))
+            with patch.object(SqliteFlags, "set_flag", spy):
+                answer("GET", "/chart/GBPUSD.json?timeframe=M1", headers, env, now=OPEN.timestamp())
+                answer("GET", "/chart/GBPUSD.json?timeframe=M1", headers, env,
+                       now=(OPEN + timedelta(seconds=10)).timestamp())
+            self.assertEqual(writes, [])
+            answer("GET", "/chart/GBPUSD.json?timeframe=M1", headers, env,
+                   now=(OPEN + timedelta(seconds=31)).timestamp())
+            later = json.loads(SqliteFlags(path).get_flag("chart_view"))
+            self.assertEqual((later["symbol"], later["timeframe"]), ("GBPUSD", "M1"))
+            self.assertNotEqual(later["at"], saved["at"])
 
 
 class TickFreshnessTests(unittest.TestCase):
@@ -186,6 +200,35 @@ class TickFreshnessTests(unittest.TestCase):
         self.assertEqual(body["state"]["stale_reason"], "quotes")
         off = apply_panel_state(_view(), json.dumps(snap), now, env=ENV)
         self.assertNotEqual(off["fresh_badge"], "sin cotización")
+
+    def test_a_fresh_symbol_does_not_hide_a_stale_open_symbol(self):
+        now = OPEN
+        fresh = now.isoformat()
+        old = (now - timedelta(seconds=13)).isoformat()
+        snap = {
+            "v": 1, "seq": 2, "at": fresh,
+            "sources": {"quote_at": fresh},
+            "state": {"stale": False, "stale_reason": None, "market_closed": False},
+            "account": {"currency": "USC", "balance": "100", "equity_live": "100"},
+            "positions": [
+                {"ticket": "1", "symbol": "USDJPY", "side": "LONG", "mark": "157.1",
+                 "floating": "1.5", "tick_at": fresh},
+                {"ticket": "2", "symbol": "EURUSD", "side": "SHORT", "mark": "1.08",
+                 "floating": "-0.4", "tick_at": old},
+            ],
+            "quotes": {
+                "USDJPY": {"bid": "157.1", "ask": "157.2", "tick_at": fresh},
+                "EURUSD": {"bid": "1.08", "ask": "1.0802", "tick_at": old},
+            },
+            "floating_total": "1.1",
+        }
+        shown = apply_panel_state(_view(), json.dumps(snap), now, env=dict(ENV, AI_FLOOR_PANEL_POLISH="1"))
+        self.assertEqual(shown["fresh_badge"], "sin cotización")
+        both = json.loads(json.dumps(snap))
+        both["positions"][1]["tick_at"] = fresh
+        both["quotes"]["EURUSD"]["tick_at"] = fresh
+        clear = apply_panel_state(_view(), json.dumps(both), now, env=dict(ENV, AI_FLOOR_PANEL_POLISH="1"))
+        self.assertNotEqual(clear["fresh_badge"], "sin cotización")
 
     def test_chart_cache_stamps_the_tick_not_the_poll(self):
         symbol = chart_symbols()[0]
@@ -264,6 +307,78 @@ if (String(require("fs").readFileSync("./ui/static/liquid/panel.js")).includes("
                              capture_output=True, text=True, check=False)
         self.assertEqual(run.returncode, 0, run.stderr)
 
+    def test_panel_state_updates_sl_tp_on_the_same_ticket(self):
+        source = Path("ui/static/liquid/live.js").read_text(encoding="utf-8")
+        self.assertIn("aifApplyLevels(root(), snap)", source)
+        node = shutil.which("node") or "/exec-daemon/node"
+        script = r"""
+const { aifApplyLevels } = require("./ui/static/liquid/live.js");
+function Node(tag, text) {
+  this.tagName = tag;
+  this.textContent = text || "";
+  this.childNodes = [];
+  this.attrs = {};
+  this.parentNode = null;
+}
+Node.prototype.setAttribute = function (name, value) { this.attrs[name] = value; };
+Node.prototype.getAttribute = function (name) { return this.attrs[name] || ""; };
+Node.prototype.append = function (child) { child.parentNode = this; this.childNodes.push(child); return this; };
+Node.prototype.querySelectorAll = function (sel) {
+  var out = [];
+  var walk = function (node) {
+    node.childNodes.forEach(function (child) {
+      if (match(child, sel)) out.push(child);
+      walk(child);
+    });
+  };
+  walk(this);
+  return out;
+};
+Node.prototype.querySelector = function (sel) {
+  var found = this.querySelectorAll(sel);
+  return found.length ? found[0] : null;
+};
+Object.defineProperty(Node.prototype, "nextElementSibling", {
+  get: function () {
+    if (!this.parentNode) return null;
+    var kids = this.parentNode.childNodes;
+    var index = kids.indexOf(this);
+    return index < 0 ? null : (kids[index + 1] || null);
+  }
+});
+function match(node, sel) {
+  if (sel === "td") return node.tagName === "TD";
+  if (sel === "span") return node.tagName === "SPAN";
+  if (sel.indexOf("[data-ticket=") === 0) return node.attrs["data-ticket"] === sel.slice(14, -2);
+  if (sel.indexOf("[data-bind=") === 0) return node.attrs["data-bind"] === sel.slice(12, -2);
+  return false;
+}
+var tr = new Node("TR");
+tr.setAttribute("data-ticket", "77");
+["EURUSD", "LONG", "0.01", "1.10000", "1.10500", "1.09000", "1.13000", "1.50"].forEach(function (text) {
+  tr.append(new Node("TD", text));
+});
+var article = new Node("ARTICLE");
+article.setAttribute("data-ticket", "77");
+var kv = new Node("DIV");
+kv.append(new Node("SPAN", "SL")).append(new Node("B", "1.09000"));
+kv.append(new Node("SPAN", "TP")).append(new Node("B", "1.13000"));
+article.append(kv);
+var root = new Node("DIV");
+root.append(tr);
+root.append(article);
+var snap = { positions: [{ ticket: "77", symbol: "EURUSD", sl: "1.09500", tp: "1.14000" }],
+             display: { positions: { "77": { mark: "1.10500", floating: "1.50" } } } };
+aifApplyLevels(root, snap);
+if (tr.childNodes[5].textContent !== "1.09500") process.exit(2);
+if (tr.childNodes[6].textContent !== "1.14000") process.exit(3);
+if (kv.childNodes[1].textContent !== "1.09500") process.exit(4);
+if (kv.childNodes[3].textContent !== "1.14000") process.exit(5);
+"""
+        run = subprocess.run([node, "-e", script], cwd=Path(__file__).resolve().parent,
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr or run.stdout)
+
 
 class SourceLineTests(unittest.TestCase):
     def test_empty_book_and_unreadable_source_differ_and_the_label_is_a_short_commit(self):
@@ -300,11 +415,19 @@ class SourceLineTests(unittest.TestCase):
 
 
 class AccountPolishTests(unittest.TestCase):
-    def test_known_exit_does_not_use_take_profit(self):
+    def test_program_pnl_stays_a_comparison_when_the_exit_is_known(self):
+        from execution.manual_close import program_target_price
+        from ui.liquid.accounts_panel import comparison_block
         scaled = program_pnl("SHORT", "157.420", "157.100", "48", "157.000")
         known = hypothetical_pnl("SHORT", "157.420", "157.100", "48", "157.000")
-        self.assertNotEqual(known, scaled)
-        self.assertEqual(known, Decimal("48"))
+        self.assertEqual(known, scaled)
+        self.assertNotEqual(known, Decimal("48"))
+        self.assertEqual(program_target_price(
+            {"program_kind": "sl", "stop": "157.800", "program_price": "157.000", "price": "157.100"}),
+            "157.800")
+        self.assertEqual(program_target_price(
+            {"program_exit": "157.200", "program_price": "157.000", "price": "157.100"}),
+            "157.200")
         with tempfile.TemporaryDirectory() as folder:
             from test_dos_cuentas import _Broker, _env, _mark_open
             env = _env(folder, AI_FLOOR_PANEL_POLISH="1")
@@ -314,9 +437,16 @@ class AccountPolishTests(unittest.TestCase):
             quote = {"price": "157.100", "pnl": "48.00", "entry": "157.420", "side": "SHORT",
                      "symbol": "USDJPY", "program_price": "157.000"}
             result = drain_one(env, _Broker(), price_of=lambda _ticket: quote)
-            self.assertEqual(result["program_pnl"], Decimal("48"))
-            self.assertEqual(Decimal(list_closes(env)[0]["program_pnl"]), Decimal("48"))
-            self.assertNotEqual(Decimal(list_closes(env)[0]["program_pnl"]), scaled)
+            self.assertEqual(result["pnl"], "48.00")
+            self.assertEqual(Decimal(result["program_pnl"]), scaled)
+            self.assertNotEqual(Decimal(result["program_pnl"]), Decimal("48"))
+            stored = list_closes(env)[0]
+            block = comparison_block([stored])
+            self.assertIn("P/L manual", block)
+            self.assertIn("P/L del programa", block)
+            self.assertIn("48", block)
+            self.assertIn(format(scaled, "f"), block)
+            self.assertNotEqual(stored["pnl"], stored["program_pnl"])
 
     def test_cuenta2_resume_phrase_is_not_the_cuenta1_phrase(self):
         class Store:
@@ -341,6 +471,29 @@ class AccountPolishTests(unittest.TestCase):
         cuenta1 = ExnessBrakes.from_env(Store(), {"AI_FLOOR_PANEL_POLISH": "1"})
         self.assertTrue(cuenta1.clear_halt(RESUME_PHRASE))
         self.assertFalse(cuenta1.clear_halt(RESUME_PHRASE_2))
+
+    def test_cli_resume_uses_the_account_phrase(self):
+        import io
+        from contextlib import redirect_stdout
+        from execution.exness_check import main
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "state.db")
+            one = {"AI_FLOOR_EXNESS_STATE_DB_PATH": path, "AI_FLOOR_PANEL_POLISH": "1",
+                   "AI_FLOOR_ACCOUNT_ROLE": "cuenta1", "AI_FLOOR_EXNESS_RESUME": RESUME_PHRASE}
+            buf = io.StringIO()
+            with patch.dict(os.environ, one, clear=False), redirect_stdout(buf):
+                self.assertEqual(main(["--resume"]), 0)
+            self.assertTrue(json.loads(buf.getvalue())["phrase_ok"])
+            rejected = dict(one, AI_FLOOR_ACCOUNT_ROLE="cuenta2", AI_FLOOR_EXNESS_RESUME=RESUME_PHRASE)
+            buf = io.StringIO()
+            with patch.dict(os.environ, rejected, clear=False), redirect_stdout(buf):
+                self.assertEqual(main(["--resume"]), 1)
+            self.assertFalse(json.loads(buf.getvalue())["resumed"])
+            accepted = dict(rejected, AI_FLOOR_EXNESS_RESUME=RESUME_PHRASE_2)
+            buf = io.StringIO()
+            with patch.dict(os.environ, accepted, clear=False), redirect_stdout(buf):
+                self.assertEqual(main(["--resume"]), 0)
+            self.assertTrue(json.loads(buf.getvalue())["resumed"])
 
     def test_account_paths_resolve_only_when_polish_is_on(self):
         with tempfile.TemporaryDirectory() as folder:
