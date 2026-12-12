@@ -682,6 +682,11 @@ class OperationalRuntime:
                 LOG.warning("component=broker_demo event=MANAGE_FAILED error_type=%s", type(exc).__name__)
         if self.exness_session is not None and not (self.halt_gate is not None and self.halt_gate.halted):
             try:
+                from execution.manual_close import drain_cuenta1_on_cycle
+                drain_cuenta1_on_cycle(os.environ, self.exness_session, now=self._exness_manage_at(at))
+            except Exception as exc:  # noqa: BLE001 - a close mailbox must not stop the paper pass
+                LOG.warning("component=exness event=CUENTA1_DRAIN_FAILED error_type=%s", type(exc).__name__)
+            try:
                 # The scheduler passes the 15-minute boundary. The open M5 bar follows the real clock.
                 self.exness_session.manage(self._exness_manage_at(at))
             except Exception as exc:  # noqa: BLE001
@@ -811,6 +816,11 @@ class OperationalRuntime:
             gap = (when - last).total_seconds()
             if 0 <= gap < EXNESS_ENTRY_PACE_SECONDS:
                 return None
+        try:
+            from execution.manual_close import drain_cuenta1_on_cycle
+            drain_cuenta1_on_cycle(os.environ, session, now=when)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("component=exness event=CUENTA1_DRAIN_FAILED error_type=%s", type(exc).__name__)
         try:
             session.last_manage_at = when
             return session.manage(when)

@@ -6,7 +6,7 @@ reads only that account's published book.
 import json
 
 from execution.account_env import account2_enabled
-from execution.manual_close import enqueue
+from execution.manual_close import cuenta1_manual_close_enabled, enqueue
 from ui.liquid.chart_feed import authorized
 
 
@@ -26,6 +26,10 @@ def decide(method, path, body, env, headers, *, now=None, query="", source=None)
         return 403, {"error": "cierre_manual_no_permitido"}
     if cuenta == "cuenta2" and not account2_enabled(env):
         return 404, {"error": "cuenta_2_apagada"}
+    if cuenta == "cuenta1" and not cuenta1_manual_close_enabled(env):
+        if method == "POST" and _header(headers, "x-floor-action") != "cerrar":
+            return 403, {"error": "cierre_manual_no_permitido"}
+        return 404, {"error": "cuenta_1_cierre_apagado"}
     if method == "GET":
         if not authorized(headers, env, now=now):
             return 401, {"error": "unauthorized"}

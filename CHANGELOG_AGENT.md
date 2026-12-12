@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-12 — la Cuenta 1 lee las flags en os.environ y drena su propio cierre
+
+- `AI_FLOOR_ORPHAN_RECONCILE` y `AI_FLOOR_ORPHAN_AUTOCLOSE` se leen de un mapping, incluido `os.environ`, que es lo que usa la Cuenta 1. Con el cierre automático encendido y la adopción apagada, una pata ya `filled` no arrastra un trade manual del mismo volumen.
+- `AI_FLOOR_CUENTA1_MANUAL_CLOSE` apagado (si no es exactamente `1`) responde 404 y el ciclo no cierra nada. Encendido, el POST de la Cuenta 1 se drena en el ciclo de esa cuenta y cierra solo ese ticket. El botón pide `/cuentas/cuenta1/cierres` o `/cuentas/cuenta2/cierres` según la cuenta en pantalla.
+- Sin merge y sin deploy.
+
+
 ## 2026-12-12 — el libro publicado entra al HTTP, y el cierre huérfano queda apagado
 
 - Cada cuenta copia sus tickets abiertos a `exness_open_tickets` solo cuando el conjunto cambia. El POST de cierre lee esa copia, sin un broker en el panel. Cuenta 1 y cuenta 2 usan cada una su fichero. Un ticket que no está publicado responde 404. El cierre es solo el ticket pedido.

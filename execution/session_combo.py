@@ -36,6 +36,7 @@ even if the position id was not stored. The 11:00 ET exit closes the live ticket
 closes the matching USDJPY. Each cycle also closes a ``combo-fix-`` or ``combo-lon-`` position that is
 already past its exit, and records a combo position that left the book by reading the closing deal.
 """
+from collections.abc import Mapping
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 import json
@@ -83,13 +84,16 @@ def combo_enabled(env):
 
 
 def orphan_reconcile_enabled(env):
-    """Exact ``1`` links a live book position onto a leg. Anything else is off."""
-    return isinstance(env, dict) and env.get(ORPHAN_RECONCILE_FLAG) == "1"
+    """Exact ``1`` links a live book position onto a leg. Anything else is off.
+
+    ``os.environ`` is a mapping, not a ``dict``. Account 1 passes that object.
+    """
+    return isinstance(env, Mapping) and env.get(ORPHAN_RECONCILE_FLAG) == "1"
 
 
 def orphan_autoclose_enabled(env):
     """Exact ``1`` may close one unlinked ticket. Off never sends that close."""
-    return isinstance(env, dict) and env.get(ORPHAN_AUTOCLOSE_FLAG) == "1"
+    return isinstance(env, Mapping) and env.get(ORPHAN_AUTOCLOSE_FLAG) == "1"
 
 
 def entry_window(at):
@@ -865,7 +869,7 @@ class SessionCombo:
 
     def _orphan_env(self):
         env = getattr(self._broker, "_env", None)
-        return env if isinstance(env, dict) else {}
+        return env if isinstance(env, Mapping) else {}
 
     def _held_on_book(self, state):
         """Comment match, then one symbol/side/volume/time match when reconcile is on.
@@ -1328,6 +1332,9 @@ class SessionCombo:
             if not isinstance(state, dict) or state.get("exited"):
                 continue
             if state.get("status") not in ("submitted", "filled"):
+                continue
+            # Autoclose without reconcile must not touch a manual trade near a leg the bot already filled.
+            if state.get("status") == "filled" and not adopt:
                 continue
             tracked.append({
                 "symbol": state.get("symbol"), "side": state.get("side"),

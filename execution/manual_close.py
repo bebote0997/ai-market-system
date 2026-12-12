@@ -19,6 +19,7 @@ from execution.live_book import (OPEN_BOOK_FLAG, live_open_positions, position_t
 
 
 _TICKET = re.compile(r"^[0-9]{1,20}$")
+CUENTA1_CLOSE_FLAG = "AI_FLOOR_CUENTA1_MANUAL_CLOSE"
 _OPEN = ("filled", "submitted")
 _IN_FLIGHT = ("queued", "sent", "unknown")
 _RATE_LIMIT = 5
@@ -104,6 +105,28 @@ def _connect(path):
     except OSError:
         pass
     return con
+
+
+def cuenta1_manual_close_enabled(env):
+    """Exact ``1`` lets Account 1 drain a manual close. Anything else is off."""
+    if env is None or not hasattr(env, "get"):
+        return False
+    return env.get(CUENTA1_CLOSE_FLAG) == "1"
+
+
+def drain_cuenta1_on_cycle(env, session, *, now=None):
+    """One Account 1 mailbox row, only when the flag is exactly ``1``.
+
+    Off returns ``None`` and does not call the broker. A close is only the ticket
+    that was queued.
+    """
+    if not cuenta1_manual_close_enabled(env):
+        return None
+    broker = getattr(session, "broker", None)
+    if broker is None:
+        return None
+    return drain_one(env, broker, now=now, cuenta="cuenta1",
+                     price_of=lambda ticket: quote_from_broker(broker, ticket))
 
 
 def ticket_ok(ticket):

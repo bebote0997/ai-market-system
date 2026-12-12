@@ -306,6 +306,7 @@ class OrphanBookTests(unittest.TestCase):
             self.assertTrue(publish_open_tickets(store2, [_Row("730508"), _Row("730510")]))
             env = {
                 "AI_FLOOR_ACCOUNT_2_ENABLED": "1",
+                "AI_FLOOR_CUENTA1_MANUAL_CLOSE": "1",
                 "AI_FLOOR_EXNESS_STATE_DB_PATH": str(cuenta1),
                 "AI_FLOOR_EXNESS_STATE_DB_PATH_2": str(cuenta2),
                 "AI_FLOOR_DASHBOARD_PASSWORD": "fixture-password-ok",
@@ -352,6 +353,141 @@ class OrphanBookTests(unittest.TestCase):
             self.assertEqual(open_tickets(env, cuenta="cuenta2"), {"730510"})
             self.assertEqual(open_tickets(env, cuenta="cuenta1"), {"730507"})
 
+
+    def test_account1_os_environ_activates_orphan_reconcile(self):
+        import os
+        from unittest.mock import patch
+        from execution.session_combo import orphan_autoclose_enabled, orphan_reconcile_enabled
+        at = lon(2026, 12, 10, 16, 2)
+        _clock, fake, broker, combo = world(at)
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "cancelled", "exited": False, "symbol": "GBPUSD", "side": "LONG",
+            "client_id": "combo-fix-2026-12-10-GBPUSD", "volume": "0.96", "position_id": None,
+            "opened_at": at.isoformat(), "stop": "1.24500", "target": "1.25400"}))
+        fake.positions = [Position(
+            "730507", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+            Decimal("1.24500"), Decimal("1.25400"), comment="", opened_at=at)]
+        with patch.dict(os.environ, {"AI_FLOOR_ORPHAN_RECONCILE": "0", "AI_FLOOR_ORPHAN_AUTOCLOSE": "0"}, clear=False):
+            broker._env = os.environ
+            self.assertFalse(orphan_reconcile_enabled(broker._env))
+            combo.tick(at, [])
+        self.assertEqual(json.loads(fake.get_flag(fix_key(at.date())))["status"], "cancelled")
+        with patch.dict(os.environ, {"AI_FLOOR_ORPHAN_RECONCILE": "1", "AI_FLOOR_ORPHAN_AUTOCLOSE": "0"}, clear=False):
+            broker._env = os.environ
+            self.assertNotIsInstance(broker._env, dict)
+            self.assertTrue(orphan_reconcile_enabled(broker._env))
+            self.assertFalse(orphan_autoclose_enabled(broker._env))
+            combo.tick(at, [])
+        saved = json.loads(fake.get_flag(fix_key(at.date())))
+        self.assertEqual(saved["status"], "filled")
+        self.assertEqual(saved["position_id"], "730507")
+
+    def test_autoclose_without_reconcile_skips_a_filled_leg(self):
+        at = lon(2026, 12, 10, 16, 2)
+        later = at + timedelta(seconds=30)
+        clock, fake, broker, combo = world(at)
+        broker._env["AI_FLOOR_ORPHAN_AUTOCLOSE"] = "1"
+        self.assertNotEqual(broker._env.get("AI_FLOOR_ORPHAN_RECONCILE"), "1")
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), later, symbol="GBPUSD")
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), later)
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "filled", "exited": False, "symbol": "GBPUSD", "side": "LONG",
+            "volume": "0.96", "position_id": "111", "opened_at": at.isoformat(),
+            "exit_at": (at + FIX_HOLD).isoformat()}))
+        manual = Position("222", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                          comment="", opened_at=later)
+        fake.positions = [
+            Position("111", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                     comment="combo-fix-2026-12-10-GBPUSD", opened_at=at),
+            manual,
+        ]
+        clock.at = later
+        combo.tick(clock.at, [])
+        self.assertEqual(_closes(fake), [])
+        self.assertEqual(manual.volume, Decimal("0.96"))
+        self.assertEqual({row.ticket for row in fake.positions}, {"111", "222"})
+
+    def test_account1_cycle_closes_only_the_posted_ticket_and_off_does_nothing(self):
+        import asyncio
+        import os
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from execution.exness_brakes import SqliteFlags
+        from execution.live_book import publish_open_tickets
+        from runtime.config import RuntimeConfig
+        from runtime.service import OperationalRuntime
+        from ui.auth import REMEMBER_COOKIE, issue_remember_token
+        from ui.liquid.close_feed import CloseFeedMiddleware, decide
+        at = lon(2026, 12, 10, 12, 0)
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "cuenta1.db"
+            other = Path(folder) / "cuenta2.db"
+            store = SqliteFlags(state)
+            SqliteFlags(other)
+            publish_open_tickets(store, [_Row("730507"), _Row("730510")])
+            base = {
+                "AI_FLOOR_ACCOUNT_2_ENABLED": "1",
+                "AI_FLOOR_EXNESS_STATE_DB_PATH": str(state),
+                "AI_FLOOR_EXNESS_STATE_DB_PATH_2": str(other),
+                "AI_FLOOR_DASHBOARD_PASSWORD": "fixture-password-ok",
+                "AI_FLOOR_BROKER": "oanda",
+                "AI_FLOOR_CUENTA1_MANUAL_CLOSE": "0",
+            }
+            token = issue_remember_token("fixture-password-ok", int(time.time()))
+            headers = [(b"cookie", f"{REMEMBER_COOKIE}={token}".encode()), (b"x-floor-action", b"cerrar")]
+            body = json.dumps({"confirm": "CERRAR", "ticket": "730507", "request_id": "e" * 32}).encode()
+            with patch.dict(os.environ, base, clear=False):
+                status, payload = decide("POST", "/cuentas/cuenta1/cierres", body, os.environ, headers)
+            self.assertEqual((status, payload["error"]), (404, "cuenta_1_cierre_apagado"))
+            book = _Book([_Row("730507"), _Row("730510")])
+
+            class Session:
+                def __init__(self):
+                    self.broker = book
+
+                def manage(self, when, bars=None):
+                    return {}
+
+            config = RuntimeConfig(db_path=Path(folder) / "trading.db", enabled_symbols=("EURUSD",),
+                                   scheduler_enabled=True)
+            runtime = OperationalRuntime(config, clock=lambda: at, broker_router=None,
+                                         market_provider=SimpleNamespace())
+            self.addCleanup(runtime.close)
+            runtime.exness_session = Session()
+            with patch.dict(os.environ, base, clear=False):
+                runtime.manage_trade_duration(at)
+            self.assertEqual(book.closed, [])
+            on = dict(base)
+            on["AI_FLOOR_CUENTA1_MANUAL_CLOSE"] = "1"
+            with patch.dict(os.environ, on, clear=False):
+                sent = []
+
+                async def receive():
+                    return {"type": "http.request", "body": body, "more_body": False}
+
+                async def send(message):
+                    sent.append(message)
+
+                async def app(_scope, _receive, _send):
+                    raise AssertionError("close route fell through")
+
+                scope = {"type": "http", "method": "POST", "path": "/cuentas/cuenta1/cierres",
+                         "headers": headers, "query_string": b""}
+                asyncio.run(CloseFeedMiddleware(app)(scope, receive, send))
+                self.assertEqual(sent[0]["status"], 202)
+                unknown = json.dumps({"confirm": "CERRAR", "ticket": "730599", "request_id": "f" * 32}).encode()
+
+                async def receive_unknown():
+                    return {"type": "http.request", "body": unknown, "more_body": False}
+
+                sent.clear()
+                asyncio.run(CloseFeedMiddleware(app)(scope, receive_unknown, send))
+                self.assertEqual(json.loads(sent[-1]["body"].decode("utf-8"))["error"], "ticket_not_open")
+                runtime.manage_trade_duration(at)
+            self.assertEqual(book.closed, ["730507"])
+            self.assertEqual([row.ticket for row in book.open_trades()], ["730510"])
 
     def test_manage_publishes_tickets_once_per_change(self):
         from test_exness_m5 import armed, session
