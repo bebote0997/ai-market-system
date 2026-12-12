@@ -148,6 +148,14 @@ def render(st, section):
     symbol = _choice(st, "chart", symbols[0] if symbols else "", symbols)
     timeframe = _choice(st, "tf", "M5", TIMEFRAMES)
     body = fragment(load(live_reader=panel_marks), section=tab, chart_symbol=symbol, chart_tf=timeframe)
+    from execution.manual_close import cuenta1_manual_close_enabled, list_closes
+    if cuenta1_manual_close_enabled(os.environ):
+        from ui.liquid.accounts_panel import close_controls
+        shown = load(live_reader=panel_marks)
+        block = close_controls((shown.get("positions") or {}).get("rows"), list_closes(os.environ, cuenta="cuenta1"))
+        if block:
+            script_at = body.find("<script>")
+            body = body[:script_at] + block + body[script_at:] if script_at >= 0 else body + block
     _draw(st, body)
 
     def _tick():

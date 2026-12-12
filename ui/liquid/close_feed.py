@@ -1,26 +1,39 @@
-"""POST /cuentas/cuenta2/cierres. Cuenta 1 is refused before any database is opened."""
+"""POST /cuentas/cuenta1/cierres and /cuentas/cuenta2/cierres.
+
+A missing action header is refused before any database is opened. Each route
+reads only that account's published book.
+"""
 import json
 
 from execution.account_env import account2_enabled
-from execution.manual_close import enqueue
+from execution.manual_close import cuenta1_manual_close_enabled, enqueue
 from ui.liquid.chart_feed import authorized
 
 
-_PATH = "/cuentas/cuenta2/cierres"
+_ROUTES = {"/cuentas/cuenta1/cierres": "cuenta1", "/cuentas/cuenta2/cierres": "cuenta2"}
 
 
-def decide(method, path, body, env, headers, *, now=None, query=""):
-    """Status and JSON for the close route. ``None`` when the path is not ours."""
+def decide(method, path, body, env, headers, *, now=None, query="", source=None):
+    """Status and JSON for the close route. ``None`` when the path is not ours.
+
+    ``source`` is optional. The HTTP middleware does not pass it: the tickets
+    come from the book the runner already published.
+    """
     if not isinstance(path, str) or not path.startswith("/cuentas/"):
         return None
-    if path != _PATH:
+    cuenta = _ROUTES.get(path)
+    if cuenta is None:
         return 403, {"error": "cierre_manual_no_permitido"}
-    if not account2_enabled(env):
+    if cuenta == "cuenta2" and not account2_enabled(env):
         return 404, {"error": "cuenta_2_apagada"}
-    if not authorized(headers, env, now=now):
-        return 401, {"error": "unauthorized"}
+    if cuenta == "cuenta1" and not cuenta1_manual_close_enabled(env):
+        if method == "POST" and _header(headers, "x-floor-action") != "cerrar":
+            return 403, {"error": "cierre_manual_no_permitido"}
+        return 404, {"error": "cuenta_1_cierre_apagado"}
     if method == "GET":
-        return _status(env, query)
+        if not authorized(headers, env, now=now):
+            return 401, {"error": "unauthorized"}
+        return _status(env, query, cuenta)
     if method != "POST":
         return 405, {"error": "method"}
     if not _header(headers, "x-floor-action") == "cerrar":
@@ -31,9 +44,12 @@ def decide(method, path, body, env, headers, *, now=None, query=""):
         return 403, {"error": "cierre_manual_no_permitido"}
     if not isinstance(payload, dict) or payload.get("confirm") != "CERRAR":
         return 403, {"error": "cierre_manual_no_permitido"}
-    if payload.get("cuenta") not in (None, "cuenta2"):
+    if payload.get("cuenta") not in (None, cuenta):
         return 403, {"error": "cierre_manual_no_permitido"}
-    result = enqueue(env, ticket=payload.get("ticket"), request_id=payload.get("request_id"), now=now)
+    if not authorized(headers, env, now=now):
+        return 401, {"error": "unauthorized"}
+    result = enqueue(env, ticket=payload.get("ticket"), request_id=payload.get("request_id"), now=now,
+                     source=source, cuenta=cuenta)
     if result.get("error") == "format":
         return 400, {"error": "ticket_invalid"}
     if result.get("error") == "missing":
@@ -47,14 +63,14 @@ def decide(method, path, body, env, headers, *, now=None, query=""):
     return 202, {"status": "queued", "request_id": result["request_id"]}
 
 
-def _status(env, query):
+def _status(env, query, cuenta):
     from urllib.parse import parse_qs
     from execution.manual_close import list_closes
-    if not account2_enabled(env):
+    if cuenta == "cuenta2" and not account2_enabled(env):
         return 404, {"error": "cuenta_2_apagada"}
     parsed = parse_qs(str(query or ""), keep_blank_values=False)
     request_id = str((parsed.get("request_id") or [""])[0])
-    for row in list_closes(env):
+    for row in list_closes(env, cuenta):
         if row.get("request_id") == request_id:
             return 200, {"status": row.get("status"), "price": row.get("price"), "pnl": row.get("pnl"),
                          "error": row.get("detail")}

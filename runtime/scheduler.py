@@ -42,6 +42,8 @@ class Scheduler:
         config = self.runtime.config
         gate = getattr(self.runtime, "halt_gate", None)  # V2 P4a R-HALT; None = legacy (flag OFF)
         self.runtime.store.heartbeat(now, "RUNNING" if config.scheduler_enabled else "DISABLED")  # P: allowed
+        # Account 1 manual close does not wait for an entry window or for the session to end.
+        self._drain_cuenta1(now)
         if not config.scheduler_enabled:
             return []
         slot = slot_at(now, config.cadence_minutes)
@@ -92,6 +94,19 @@ class Scheduler:
         # pace_exness throttles this so the 5-second poll does not become a request burst.
         self._pace_exness(now)
         return results
+
+    def _drain_cuenta1(self, now):
+        """One queued Account 1 close. Off unless ``AI_FLOOR_CUENTA1_MANUAL_CLOSE`` is exactly ``1``."""
+        gate = getattr(self.runtime, "halt_gate", None)
+        if gate is not None and getattr(gate, "halted", False):
+            return
+        drain = getattr(self.runtime, "drain_cuenta1_manual_close", None)
+        if drain is None:
+            return
+        try:
+            drain(now)
+        except Exception as exc:  # noqa: BLE001 - the next tick retries the mailbox
+            LOG.warning("component=exness event=CUENTA1_DRAIN_FAILED error_type=%s", type(exc).__name__)
 
     def _pace_exness(self, now):
         pace = getattr(self.runtime, "pace_exness", None)
