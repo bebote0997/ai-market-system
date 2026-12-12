@@ -72,6 +72,7 @@ class Scheduler:
                 except Exception as exc:  # noqa: BLE001
                     LOG.warning("component=trade_duration event=TRADE_DURATION_FAILED error_type=%s",
                                 type(exc).__name__)
+            self._poll_overnight_book(slot)
             return []
         # DEC-XAU-OFF-1: flatten paused symbols (PAPER, simulated) before the cycles; out of session the
         # manage pass above does it. Never raises into the scheduler.
@@ -107,6 +108,26 @@ class Scheduler:
             drain(now)
         except Exception as exc:  # noqa: BLE001 - the next tick retries the mailbox
             LOG.warning("component=exness event=CUENTA1_DRAIN_FAILED error_type=%s", type(exc).__name__)
+
+    def _poll_overnight_book(self, slot):
+        """One book refresh from 17:00 to 03:00 ET, only when the flag is exactly ``1``.
+
+        The flag off leaves this as a no-op: no call, no GET, no write.
+        """
+        from runtime.overnight_book import enabled, in_window
+        env = getattr(self.runtime, "environ", None)
+        if env is None:
+            import os
+            env = os.environ
+        if not enabled(env) or not in_window(slot):
+            return
+        refresh = getattr(self.runtime, "refresh_overnight_book", None)
+        if refresh is None:
+            return
+        try:
+            refresh(slot)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("component=scheduler event=OVERNIGHT_BOOK_FAILED error_type=%s", type(exc).__name__)
 
     def _pace_exness(self, now):
         pace = getattr(self.runtime, "pace_exness", None)

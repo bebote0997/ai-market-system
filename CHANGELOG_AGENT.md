@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-12 — base diaria, P/L del ciclo y libro de madrugada (v2)
+
+- `AI_FLOOR_EXNESS_DAILY_BASE=1` (apagado por defecto). Si el estado del día está vacío, la base sale del balance real en el corte de las 17:00 ET: balance actual menos el P/L neto de los deals cerrados (profit, commission y swap) menos las transferencias confirmadas desde ese corte. Un reinicio a mitad del día no copia el equity de ese momento. Si la lectura falla, queda truncada a 8 páginas o está en espera de 60 s, no se escribe la base. La caída máxima se evalúa igual contra el equity y aplana si se cruza. Con la flag apagada el freno sigue usando el equity de la primera evaluación y no pide deals.
+- `AI_FLOOR_CYCLE_PNL_FROM_DEALS=1` (apagado por defecto). El P/L del ciclo del panel es la suma de los cierres de Exness más el flotante abierto. Un depósito o un retiro no entra. Un cierre sin profit, o una lectura marcada incompleta, deja «sin datos» en lugar de `equity - brake_start`. El caché se refresca en el ciclo, aparte del backfill que se apaga al primer `pending == 0`, como mucho un GET cada 60 s, y deja la hora de esa lectura. Un cierre posterior entra sin reiniciar el proceso. Commission y swap se guardan en la copia cuando el deal los trae. Con la flag apagada no hay ese GET y el número sigue siendo `equity - brake_start`.
+- `AI_FLOOR_OVERNIGHT_BOOK_POLL=1` (apagado por defecto). Entre las 17:00 y las 03:00 ET el scheduler pide el libro que el ciclo ya sabe leer, y el panel usa esa copia si es más nueva que la foto de las 16:45. Una posición abierta a las 02:30 ET se lista con el equity de esa lectura. Con la flag apagada no hay esa llamada ni esa escritura.
+- El match por ticket no entra en este PR: ya está en #134.
+- Sin cambio de estrategia, de env de producción, de frenos por defecto, de órdenes ni de secretos. Sin merge y sin deploy.
+
 ## 2026-12-12 — la lectura viva no pisa un historial bueno y nace apagada
 
 - Una página mal formada, un `items` que no es lista, o el tope de 8 páginas con `has_more` todavía en verdadero no se publica. El snapshot anterior de `exness_live_deals` se queda. Se anota `malformed` o `truncated`, sin cuenta ni host.

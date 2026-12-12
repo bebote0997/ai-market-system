@@ -812,6 +812,18 @@ class OperationalRuntime:
             LOG.warning("component=exness event=CUENTA1_DRAIN_FAILED error_type=%s", type(exc).__name__)
             return None
 
+    def refresh_overnight_book(self, at):
+        """One account read during 17:00–03:00 ET. The scheduler calls this only when the flag is exactly ``1``."""
+        session = getattr(self, "exness_session", None)
+        refresh = getattr(session, "refresh_account_desk", None) if session is not None else None
+        if refresh is None:
+            return None
+        try:
+            return refresh(at)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("component=exness event=OVERNIGHT_BOOK_FAILED error_type=%s", type(exc).__name__)
+            return None
+
     def pace_exness(self, at):
         """One session-combo ``manage`` during the live entry window, at most every 30 seconds.
 

@@ -29,6 +29,12 @@ RESUME_PHRASE = "RESUME_EXNESS"
 RESUME_PHRASE_2 = "RESUME_EXNESS_2"
 HALT_FLAG, REASON_FLAG = "exness_brake_halt", "exness_brake_reason"
 DAY_FLAG, DAY_EQUITY_FLAG = "exness_brake_day", "exness_brake_day_equity"
+# Daily base writes this only while AI_FLOOR_EXNESS_DAILY_BASE is exactly "1".
+# Transfer detection writes it only while AI_FLOOR_TRANSFER_DETECT is exactly "1".
+# With both flags off, evaluate does not read it.
+DAY_TRANSFERS_FLAG = "exness_brake_day_transfers"
+DAILY_BASE_ENV = "AI_FLOOR_EXNESS_DAILY_BASE"
+_CASH_TYPES = frozenset({"balance", "deposit", "withdrawal", "transfer", "credit"})
 LAST_BALANCE_FLAG = "exness_last_balance"
 LAST_EQUITY_FLAG = "exness_last_equity"
 LAST_CURRENCY_FLAG = "exness_last_currency"
@@ -271,6 +277,142 @@ def _window_sums(deals, start, end, seen):
     return trading, cash, ids
 
 
+def _flow_money(value):
+    """``_money`` plus a deal profit object ``{\"amount\": ...}``. Flags and equity stay on ``_money``."""
+    if isinstance(value, dict):
+        return _money(value.get("amount"))
+    return _money(value)
+
+
+def flag_is_on(env, name):
+    """True only when ``env.get(name)`` is exactly ``\"1\"``. ``env`` is any Mapping, including ``os.environ``."""
+    if env is None:
+        env = os.environ
+    try:
+        return env.get(name) == "1"
+    except Exception:  # noqa: BLE001 - a broken mapping stays off
+        return False
+
+
+def _deal_when(deal):
+    raw = None
+    if isinstance(deal, dict):
+        raw = deal.get("event_time") or deal.get("create_time")
+    if isinstance(raw, datetime):
+        parsed = raw
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def close_deal_net(deal):
+    """Profit plus commission and swap. None when profit is missing or a present number will not parse.
+
+    A missing commission or swap is not invented as a charge: only a present value is added.
+    An unreadable present value makes the deal incomplete.
+    """
+    if not isinstance(deal, dict) or "profit" not in deal:
+        return None
+    amount = _flow_money(deal.get("profit"))
+    if amount is None:
+        return None
+    for name in ("commission", "swap"):
+        if name not in deal or deal.get(name) in (None, ""):
+            continue
+        part = _flow_money(deal.get(name))
+        if part is None:
+            return None
+        amount += part
+    return amount
+
+
+def summarize_day_flows(deals, since):
+    """``(closed_net, transfers)`` at or after ``since``, or None when a row in range is incomplete.
+
+    Closed net is profit + commission + swap. Confirmed cash transfers are not P/L.
+    An empty list is ``(0, 0)``: the read happened and nothing moved. ``None`` means do not
+    invent a daily base from the current equity.
+    """
+    if not isinstance(since, datetime) or since.tzinfo is None or since.utcoffset() is None:
+        return None
+    if deals is None:
+        return None
+    since = since.astimezone(timezone.utc)
+    closed = Decimal(0)
+    transfers = Decimal(0)
+    try:
+        rows = list(deals)
+    except TypeError:
+        return None
+    for deal in rows:
+        if not isinstance(deal, dict):
+            return None
+        when = _deal_when(deal)
+        if when is None:
+            return None
+        if when < since:
+            continue
+        kind = str(deal.get("type") or "").strip().lower()
+        ticket = str(deal.get("position_id") or "").strip()
+        if kind in _CASH_TYPES or not ticket:
+            amount = _flow_money(deal.get("profit")) if "profit" in deal else None
+            if amount is None:
+                return None
+            transfers += amount
+            continue
+        if kind != "close":
+            continue
+        net = close_deal_net(deal)
+        if net is None:
+            return None
+        closed += net
+    return closed, transfers
+
+
+def reconstruct_daily_base(balance, closed_pnl, transfers):
+    """Real balance at the 17:00 ET boundary.
+
+    ``balance_now = base + closed_net + transfers`` with a deposit positive, so
+    ``base = balance_now - closed_net - transfers``. None when any input is missing:
+    the caller must not substitute the equity of this restart.
+    """
+    balance = _money(balance)
+    closed = _money(closed_pnl)
+    moved = _money(transfers)
+    if balance is None or closed is None or moved is None:
+        return None
+    base = balance - closed - moved
+    if not base.is_finite() or base <= 0:
+        return None
+    return base
+
+
+def day_base_missing(store, now):
+    """True when this trading day has no stored daily base yet. Does not write."""
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        return True
+    try:
+        key = day_key(now.astimezone(timezone.utc))
+    except (ValueError, OverflowError):
+        return True
+    try:
+        same = store.get_flag(DAY_FLAG) == key
+        amount = _money(store.get_flag(DAY_EQUITY_FLAG))
+    except Exception:  # noqa: BLE001 - an unreadable store is an empty one
+        return True
+    return not same or amount is None
+
+
 def _env_amount(raw, default):
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
@@ -429,7 +571,8 @@ class ExnessBrakes:
         self._store.set_flag(HALT_FLAG, "1")
         self._store.set_flag(REASON_FLAG, reason)
 
-    def evaluate(self, equity, currency, now, *, confirmed_deposit=None):
+    def evaluate(self, equity, currency, now, *, confirmed_deposit=None, env=None,
+                 balance=None, closed_pnl=None, transfers=None):
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return BrakeStatus(False, self.halted(), "invalid_time")
         if self.halted():
@@ -462,17 +605,44 @@ class ExnessBrakes:
         except (ValueError, OverflowError):
             return BrakeStatus(False, False, "invalid_time")
         detect = transfer_detect_enabled()
-        if self._store.get_flag(DAY_FLAG) != key or _money(self._store.get_flag(DAY_EQUITY_FLAG)) is None:
-            self._store.set_flag(DAY_FLAG, key)
-            self._store.set_flag(DAY_EQUITY_FLAG, format(equity, "f"))
-            if detect:
-                self._store.set_flag(DAY_TRANSFERS_FLAG, "0")
-                self._store.set_flag(DAY_UNRECONCILED_FLAG, "0")
-            day_open = equity
-            day_transfers = Decimal(0)
+        daily_base_on = flag_is_on(env, DAILY_BASE_ENV)
+        defer_daily = False
+        day_transfers = Decimal(0)
+        day_open = None
+        missing_day = (self._store.get_flag(DAY_FLAG) != key
+                       or _money(self._store.get_flag(DAY_EQUITY_FLAG)) is None)
+        if missing_day:
+            if daily_base_on:
+                # Empty or restarted state. Never copy the current equity: that hides today's loss.
+                # A missing deal read defers only this daily base. Drawdown still runs below.
+                base = reconstruct_daily_base(balance, closed_pnl, transfers)
+                if base is None:
+                    defer_daily = True
+                    day_transfers = None
+                else:
+                    day_transfers = _money(transfers)
+                    self._store.set_flag(DAY_FLAG, key)
+                    self._store.set_flag(DAY_EQUITY_FLAG, format(base, "f"))
+                    self._store.set_flag(DAY_TRANSFERS_FLAG, format(day_transfers, "f"))
+                    day_open = base
+                    if detect:
+                        self._store.set_flag(DAY_UNRECONCILED_FLAG, "0")
+            else:
+                self._store.set_flag(DAY_FLAG, key)
+                self._store.set_flag(DAY_EQUITY_FLAG, format(equity, "f"))
+                if detect:
+                    self._store.set_flag(DAY_TRANSFERS_FLAG, "0")
+                    self._store.set_flag(DAY_UNRECONCILED_FLAG, "0")
+                day_open = equity
+                day_transfers = Decimal(0)
         else:
             day_open = _money(self._store.get_flag(DAY_EQUITY_FLAG))
-            day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG) if detect else Decimal(0)
+            if daily_base_on:
+                day_transfers = _money(self._store.get_flag(DAY_TRANSFERS_FLAG))
+            elif detect:
+                day_transfers = self._net_transfers(DAY_TRANSFERS_FLAG)
+            else:
+                day_transfers = Decimal(0)
         if self._pct_brakes:
             # Drawdown hangs on the deposit. The fixed-mode anchor in START_FLAG stays as it was.
             start = pct_base
@@ -481,16 +651,48 @@ class ExnessBrakes:
             if start is None:
                 start = self._configured_start if self._configured_start is not None else equity
                 self._store.set_flag(START_FLAG, format(start, "f"))
+        if daily_base_on:
+            if start is None or start <= 0:
+                return BrakeStatus(False, False, "equity_unavailable")
+            if not defer_daily:
+                if day_open is None or day_open <= 0:
+                    return BrakeStatus(False, False, "equity_unavailable")
+                moved = Decimal(0) if day_transfers is None else day_transfers
+                if detect:
+                    credit, naked = self._notice_parts()
+                    if credit > 0 and naked > 0:
+                        moved = moved + credit
+                loss = day_open - equity + moved
+                if loss >= daily_limit:
+                    self._halt("daily_loss")
+                    return BrakeStatus(False, True, "daily_loss")
+            if detect or self._pct_brakes:
+                cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG) if detect else Decimal(0)
+                if cycle_transfers is None:
+                    cycle_transfers = Decimal(0)
+                cycle_pnl = trading_pnl(equity, start, cycle_transfers)
+                if detect:
+                    credit, naked = self._notice_parts()
+                    if credit > 0 and naked > 0:
+                        cycle_pnl = trading_pnl(equity, start, cycle_transfers + credit)
+                if cycle_pnl is None:
+                    return BrakeStatus(False, False, "equity_unavailable")
+                if cycle_pnl <= -drawdown_limit:
+                    self._halt("drawdown")
+                    return BrakeStatus(False, True, "drawdown")
+            elif start - equity >= drawdown_limit:
+                self._halt("drawdown")
+                return BrakeStatus(False, True, "drawdown")
+            if defer_daily:
+                return BrakeStatus(False, False, "equity_unavailable")
+            return BrakeStatus(True, False, None)
         cycle_transfers = self._net_transfers(START_TRANSFERS_FLAG) if detect else Decimal(0)
         if day_open is None or start is None or day_open <= 0 or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
-        # An unreadable transfer flag is zero. The brake still evaluates and still flattens.
         if day_transfers is None:
             day_transfers = Decimal(0)
         if cycle_transfers is None:
             cycle_transfers = Decimal(0)
-        # A jump with no cash deal stays in P/L. It is a notice, not an offset.
-        # A later naked loss is not hidden by an open deposit-sized credit.
         day_pnl = trading_pnl(equity, day_open, day_transfers)
         cycle_pnl = trading_pnl(equity, start, cycle_transfers)
         if detect:

@@ -36,6 +36,9 @@ CEO_FIX_REASON = "cierre manual por orden del CEO (fallo del time-exit Fix)"
 CEO_FIX_DAY = date(2026, 12, 8)
 TICKET_EXIT_OVERRIDE = {"440549": "hq_manual", CEO_FIX_TICKET: CEO_FIX_REASON}
 CLOSED_DEALS_FLAG = "exness_closed_deals"
+DEALS_AT_FLAG = "exness_closed_deals_at"
+DEALS_INCOMPLETE_FLAG = "exness_closed_deals_incomplete"
+_DEAL_PAGES = 8
 LONDON_FLAG_KEY = "combo_lon_2026-11-25"
 
 KNOWN_EXIT_REASONS = {
@@ -148,6 +151,9 @@ def _deal_node(item):
         text = str(raw_id).strip()
         if text:
             row["id"] = text
+    for name in ("commission", "swap"):
+        if name in node and node.get(name) not in (None, ""):
+            row[name] = node.get(name)
     for name in _DEAL_EXTRA:
         value = node.get(name)
         if value in (None, "") and item is not node:
@@ -168,6 +174,7 @@ def _fail_read(reason, rows, log):
     if log:
         LOG.warning("component=session_combo event=LIVE_HISTORY status=failed reason=%s", reason)
     return rows, False
+
 
 
 def fetch_deals_result(client, start, end, *, get_json=None, keep_unpositioned=False, log=False):
@@ -220,15 +227,66 @@ def fetch_deals_result(client, start, end, *, get_json=None, keep_unpositioned=F
     return _fail_read("truncated", rows, log)
 
 
-def fetch_deals(client, start, end, *, get_json=None, keep_unpositioned=False):
+
+def _fetch_deals_strict(client, start, end, *, get_json=None, keep_cash=False):
+    """Strict 8-page read. None when a page is not a list or the cap still has ``has_more``.
+
+    Used by the daily base and the cycle P/L. An incomplete set must not become a base.
+    """
+    if client is None:
+        return []
+    reader = get_json or getattr(client, "get_json", None)
+    if not callable(reader):
+        return []
+    if not isinstance(start, datetime) or not isinstance(end, datetime):
+        return []
+    if start.tzinfo is None or end.tzinfo is None or end < start:
+        return []
+    account = getattr(client, "account_id", None)
+    if not account:
+        return []
+    frm = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    to = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base = "/v1/history/accounts/%s/deals?" % account
+    query = {"from": frm, "to": to, "limit": 200}
+    rows, pages, cursor = [], 0, None
+    while pages < _DEAL_PAGES:
+        path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
+        if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
+            raise RuntimeError("blocked_non_history_get")
+        payload = reader(path)
+        pages += 1
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            row = _deal_node(item)
+            if row is not None and (row.get("position_id") or keep_cash):
+                rows.append(row)
+        cursor = payload.get("next_cursor") if payload.get("has_more") else None
+        if not cursor:
+            break
+    else:
+        # The page cap stopped the read while another page was still advertised.
+        return None
+    return rows
+
+
+def fetch_deals(client, start, end, *, get_json=None, keep_unpositioned=False, keep_cash=False, strict=False):
     """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path.
 
-    The backfill keeps only deals that carry a ``position_id``. The live reconciliation
-    uses ``fetch_deals_result`` so a cash deal is kept and an incomplete read is visible.
+    ``keep_cash`` and ``keep_unpositioned`` also return rows with no position id.
+    ``strict`` returns None when a page is not a list, or when the 8-page cap stops
+    the read while another page was still advertised. Both default off. The backfill
+    still receives a list: an incomplete read returns the rows already seen.
     """
+    keep = bool(keep_unpositioned or keep_cash)
+    if strict:
+        return _fetch_deals_strict(client, start, end, get_json=get_json, keep_cash=keep)
     rows, _complete = fetch_deals_result(
-        client, start, end, get_json=get_json, keep_unpositioned=keep_unpositioned, log=False)
+        client, start, end, get_json=get_json, keep_unpositioned=keep, log=False)
     return rows
+
 
 
 def fetch_transfer_deals(client, start, end, *, get_json=None):
@@ -1071,7 +1129,7 @@ def _json_deals(deals):
     for deal in deals or ():
         if not isinstance(deal, dict):
             continue
-        rows.append({
+        row = {
             "type": deal.get("type"),
             "position_id": str(deal.get("position_id") or "").strip() or None,
             "price": deal.get("price"),
@@ -1082,10 +1140,11 @@ def _json_deals(deals):
             "create_time": deal.get("create_time"),
             "event_time": deal.get("event_time"),
             "open_time": deal.get("open_time"),
-        })
-        for name in ("swap", "commission"):
+        }
+        for name in ("commission", "swap"):
             if deal.get(name) not in (None, ""):
-                rows[-1][name] = deal.get(name)
+                row[name] = deal.get(name)
+        rows.append(row)
     return rows
 
 
@@ -1094,6 +1153,40 @@ def store_closed_deals(store, deals):
     if store is None or not callable(getattr(store, "set_flag", None)):
         return
     store.set_flag(CLOSED_DEALS_FLAG, json.dumps(_json_deals(deals), sort_keys=True))
+
+
+def _stamp_deals(store, now, *, incomplete):
+    if store is None or not callable(getattr(store, "set_flag", None)):
+        return
+    stamp = now.astimezone(timezone.utc).isoformat() if hasattr(now, "astimezone") else None
+    if stamp:
+        store.set_flag(DEALS_AT_FLAG, stamp)
+    store.set_flag(DEALS_INCOMPLETE_FLAG, "1" if incomplete else None)
+
+
+def refresh_cycle_deals(broker, now):
+    """GET the closed-deal cache for cycle P/L. Independent of the one-shot history backfill.
+
+    The caller must already have checked ``AI_FLOOR_CYCLE_PNL_FROM_DEALS == "1"``.
+    A truncated or failed read is stamped incomplete and does not replace the cache
+    with a partial set. Returns True only when a complete read was stored.
+    """
+    store = getattr(broker, "flag_store", None)
+    client = history_client(broker)
+    if store is None or client is None or not isinstance(now, datetime) or now.tzinfo is None:
+        return False
+    try:
+        rows = fetch_deals(client, cache_deals_from(), now + timedelta(hours=1), keep_cash=True, strict=True)
+    except Exception as exc:  # noqa: BLE001 - the host stays out of the log
+        _log("skip", reason="cycle_deals_unread", error_type=type(exc).__name__)
+        _stamp_deals(store, now, incomplete=True)
+        return False
+    if rows is None:
+        _stamp_deals(store, now, incomplete=True)
+        return False
+    store_closed_deals(store, rows)
+    _stamp_deals(store, now, incomplete=False)
+    return True
 
 
 

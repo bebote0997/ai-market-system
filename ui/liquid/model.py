@@ -12,7 +12,7 @@ from decimal import Decimal
 import json
 import re
 
-from execution.exness_brakes import LIVE_FLAG, USC_DAILY, USC_DRAWDOWN, _money
+from execution.exness_brakes import LIVE_FLAG, USC_DAILY, USC_DRAWDOWN, _money, flag_is_on
 from execution.session_combo import FIX_SYMBOLS, LONDON, LONDON_SYMBOL, NY, fix_key, london_key
 from ui.exness_present import LABEL, OFF_SAFETY, broker_is_exness, brake_view, live_badge, money_line, read_account, session_clock
 from ui.i18n_es import datetime_et, long_date_et
@@ -1568,6 +1568,146 @@ def _book_from_marks(flags, now):
     return {"positions": [], "orders": orders, "floating_pnl": None}
 
 
+_CASH_TYPES = frozenset({"balance", "deposit", "withdrawal", "transfer", "credit"})
+CYCLE_PNL_ENV = "AI_FLOOR_CYCLE_PNL_FROM_DEALS"
+
+
+def _deal_amount(value):
+    if isinstance(value, dict):
+        return _money(value.get("amount"))
+    return _money(value)
+
+
+def _deal_stamp(deal):
+    if not isinstance(deal, dict):
+        return None
+    for key in ("event_time", "create_time", "time"):
+        stamp = _aware(deal.get(key))
+        if stamp is not None:
+            return stamp
+    return None
+
+
+def cycle_closed_pnl(flags):
+    """Sum of closed-deal profit + commission + swap since the cycle start.
+
+    Confirmed cash transfers are left out. None when the cache is missing or a close
+    in range has no usable profit: the panel then shows the gap instead of a made-up number.
+    """
+    if not isinstance(flags, dict):
+        return None
+    raw = flags.get("exness_closed_deals")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        deals = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(deals, list):
+        return None
+    from execution.combo_history import DEALS_INCOMPLETE_FLAG, HISTORY_START
+    if flags.get(DEALS_INCOMPLETE_FLAG) == "1":
+        return None
+    start = _aware(flags.get("exness_launch_start"))
+    floor = datetime(HISTORY_START.year, HISTORY_START.month, HISTORY_START.day, tzinfo=NY)
+    if start is None or start < floor:
+        start = floor
+    total = Decimal(0)
+    for deal in deals:
+        if not isinstance(deal, dict):
+            return None
+        when = _deal_stamp(deal)
+        if when is None:
+            return None
+        if when < start:
+            continue
+        kind = str(deal.get("type") or "").strip().lower()
+        ticket = str(deal.get("position_id") or "").strip()
+        if kind in _CASH_TYPES or not ticket:
+            continue
+        if kind != "close":
+            continue
+        if "profit" not in deal:
+            return None
+        profit = _deal_amount(deal.get("profit"))
+        if profit is None:
+            return None
+        for name in ("commission", "swap"):
+            if name not in deal or deal.get(name) in (None, ""):
+                continue
+            part = _deal_amount(deal.get(name))
+            if part is None:
+                return None
+            profit += part
+        total += profit
+    return total
+
+
+def book_floating(book):
+    """Sum of position profit already on the book. None when an open row has no profit."""
+    if not isinstance(book, dict) or not isinstance(book.get("positions"), (list, tuple)):
+        return None
+    total = Decimal(0)
+    for item in book["positions"]:
+        if not isinstance(item, dict):
+            return None
+        if not any(name in item and item.get(name) is not None
+                   for name in ("profit", "floating_pnl", "unrealized_pnl", "unrealized")):
+            return None
+        amount = _money(_get(item, "profit", "floating_pnl", "unrealized_pnl", "unrealized"))
+        if amount is None:
+            return None
+        total += amount
+    return total
+
+
+def _overnight_live(env, flags, snap, now):
+    """Fresh desk published for 17:00–03:00 ET, or None when the flag is off or the desk is older."""
+    from runtime import overnight_book
+    if not overnight_book.enabled(env) or not overnight_book.in_window(now):
+        return None
+    if not isinstance(flags, dict):
+        return None
+    raw = flags.get(overnight_book.DESK_FLAG)
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    stamp = _aware(parsed.get("at"))
+    if stamp is None:
+        return None
+    try:
+        age = (now - stamp).total_seconds()
+    except TypeError:
+        return None
+    if not 0 <= age <= _BOOK_FRESH_SECONDS:
+        return None
+    snap_at = _aware(snap.get("as_of")) if isinstance(snap, dict) else None
+    if snap_at is not None and stamp < snap_at:
+        return None
+    positions = parsed.get("positions")
+    if not isinstance(positions, list):
+        return None
+    equity = _money(parsed.get("equity"))
+    balance = _money(parsed.get("balance"))
+    if equity is None and balance is None:
+        return None
+    code = parsed.get("currency")
+    code = code.strip().upper() if isinstance(code, str) else ""
+    if code not in ("USC", "USD"):
+        code = "USC"
+    orders = parsed.get("orders") if isinstance(parsed.get("orders"), list) else []
+    return {
+        "account": {"balance": balance, "equity": equity, "currency": code, "stored": False,
+                    "kind": "overnight", "at": stamp.isoformat()},
+        "book": {"positions": positions, "orders": orders, "floating_pnl": None},
+    }
+
+
 def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book=None, health=None,
                     errors=None, curve=None, snapshot=None, marks=None, live_deals=None):
     """One read-only view. Positions' SL/TP come from the linked ``sltp`` order, not the position fields."""
@@ -1585,14 +1725,21 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     else:
         account = _saved_account(flags) or {
             "balance": None, "equity": None, "currency": "USC", "stored": True, "kind": "none", "at": None}
+    overnight = _overnight_live(env, flags, snap, now)
+    if overnight is not None:
+        account = overnight["account"]
     brakes = brake_view(env, flags=flags)
     clock = session_clock(env, now=now, flags=flags)
     currency = account.get("currency") or "USC"
-    known = account.get("equity") if account.get("kind") in ("snapshot", "reader", "last") else None
+    known = account.get("equity") if account.get("kind") in ("snapshot", "reader", "last", "overnight") else None
     day_moves = _transfer_amount(brakes.get("day_transfers"))
     cycle_moves = _transfer_amount(brakes.get("cycle_transfers"))
     today_amount = None if known is None else (None if _money(brakes.get("day_base")) is None else known - _money(brakes["day_base"]) - day_moves)
-    total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]) - cycle_moves)
+    deal_pnl = flag_is_on(env, CYCLE_PNL_ENV)
+    if deal_pnl:
+        total_amount = None
+    else:
+        total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]) - cycle_moves)
     today_text, today_tone = _signed(today_amount, currency)
     total_text, total_tone = _signed(total_amount, currency)
     if today_amount is None:
@@ -1631,6 +1778,15 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         live_deals = None
     if book is None:
         book = _book_from_marks(flags, now)
+    if overnight is not None:
+        book = overnight["book"]
+    if deal_pnl:
+        closed = cycle_closed_pnl(flags)
+        floating = book_floating(book)
+        total_amount = None if closed is None or floating is None else closed + floating
+        total_text, total_tone = _signed(total_amount, currency)
+        if total_amount is None:
+            total_text, total_tone = _gap(now), ""
     # desk_from_book (execution/exness_desk.py) stores current equity at the cycle
     # read time; attach_desk appends those points to ui_snapshots.curve. Prefer the
     # realized series at each close so Rendimiento is not that flat sample.
