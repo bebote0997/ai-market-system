@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-12 — el cierre manual de la Cuenta 1 sale en cada tick y en el sondeo
+
+- El buzón de la Cuenta 1 se vacía en cada tick del scheduler y en cada sondeo de 5 s, también un jueves a las 12:00 ET, fuera de las ventanas de entrada. Sigue apagado si `AI_FLOOR_CUENTA1_MANUAL_CLOSE` no es exactamente `1`.
+- Con esa clave en `1`, la vista de la Cuenta 1 pinta «Cerrar ahora». Apagada, el HTML queda igual que antes. El clic hace POST a `/cuentas/cuenta1/cierres`.
+- La prueba de Chrome añade `--disable-dev-shm-usage` y reintenta una vez si el volcado no trae el precio (el DOM vacío de CI).
+- Sin merge y sin deploy.
+
+
 ## 2026-12-12 — la Cuenta 1 lee las flags en os.environ y drena su propio cierre
 
 - `AI_FLOOR_ORPHAN_RECONCILE` y `AI_FLOOR_ORPHAN_AUTOCLOSE` se leen de un mapping, incluido `os.environ`, que es lo que usa la Cuenta 1. Con el cierre automático encendido y la adopción apagada, una pata ya `filled` no arrastra un trade manual del mismo volumen.

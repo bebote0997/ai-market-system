@@ -511,6 +511,178 @@ class OrphanBookTests(unittest.TestCase):
         live.manage(clock.at)
         self.assertEqual(writes, [])
 
+    def test_thursday_noon_tick_and_poll_close_only_the_queued_ticket(self):
+        """Thursday 12:00 ET is in the New York session and outside both entry windows."""
+        import os
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+        from execution.exness_brakes import SqliteFlags
+        from execution.live_book import publish_open_tickets
+        from execution.manual_close import enqueue
+        from execution.session_combo import entry_window
+        from runtime.config import RuntimeConfig
+        from runtime.scheduler import Scheduler, session_names
+        from runtime.service import OperationalRuntime
+        at = datetime(2026, 12, 10, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+        self.assertIn("NEW_YORK", session_names(at))
+        self.assertFalse(entry_window(at))
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "cuenta1.db"
+            store = SqliteFlags(state)
+            publish_open_tickets(store, [_Row("730507"), _Row("730510")])
+            base = {
+                "AI_FLOOR_EXNESS_STATE_DB_PATH": str(state),
+                "AI_FLOOR_BROKER": "oanda",
+                "AI_FLOOR_CUENTA1_MANUAL_CLOSE": "0",
+            }
+            queued = enqueue(base, ticket="730507", request_id="a" * 32, now=at, cuenta="cuenta1")
+            self.assertEqual(queued["status"], "queued")
+            book = _Book([_Row("730507"), _Row("730510")])
+
+            class Session:
+                def __init__(self):
+                    self.broker = book
+
+                def manage(self, when, bars=None):
+                    raise AssertionError("noon must not manage the combo")
+
+            config = RuntimeConfig(db_path=Path(folder) / "trading.db", enabled_symbols=("EURUSD",),
+                                   scheduler_enabled=True)
+            runtime = OperationalRuntime(config, clock=lambda: at, broker_router=None,
+                                         market_provider=SimpleNamespace())
+            runtime.exness_session = Session()
+            runtime.run_cycle = lambda symbol, slot: "DUPLICATE"
+            try:
+                with patch.dict(os.environ, base, clear=False):
+                    Scheduler(runtime, lambda: at).tick()
+                    runtime.process_operator_requests(at)
+                    self.assertIsNone(runtime.pace_exness(at))
+                self.assertEqual(book.closed, [])
+                on = dict(base)
+                on["AI_FLOOR_CUENTA1_MANUAL_CLOSE"] = "1"
+                with patch.dict(os.environ, on, clear=False):
+                    self.assertIsNone(runtime.pace_exness(at))
+                    self.assertEqual(book.closed, [])
+                    runtime.process_operator_requests(at)
+                    self.assertEqual(book.closed, ["730507"])
+                    self.assertEqual([row.ticket for row in book.open_trades()], ["730510"])
+                    again = enqueue(on, ticket="730510", request_id="b" * 32, now=at, cuenta="cuenta1")
+                    self.assertEqual(again["status"], "queued")
+                    Scheduler(runtime, lambda: at).tick()
+                self.assertEqual(book.closed, ["730507", "730510"])
+            finally:
+                runtime.close()
+
+    def test_cuenta1_button_renders_only_when_flag_is_on_and_posts_its_route(self):
+        import asyncio
+        import os
+        import time
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from ui.auth import REMEMBER_COOKIE, issue_remember_token
+        from ui.liquid.accounts_panel import render_enabled
+        from ui.liquid.close_feed import CloseFeedMiddleware
+        from ui.liquid.page import load, render
+        when = datetime(2026, 12, 10, 17, 0, tzinfo=timezone.utc)
+        snap = {
+            "account_state": {"balance": "31000", "equity": "31000", "currency": "USC"},
+            "positions": [{
+                "position_id": "730507", "instrument": "USDJPY", "side": "SHORT",
+                "volume": "0.10", "open_price": "157.200",
+            }],
+            "orders": [],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "cuenta1.db"
+            other = Path(folder) / "cuenta2.db"
+            state.write_bytes(b"")
+            other.write_bytes(b"")
+            base = {
+                "AI_FLOOR_ACCOUNT_2_ENABLED": "1",
+                "AI_FLOOR_EXNESS_STATE_DB_PATH": str(state),
+                "AI_FLOOR_EXNESS_STATE_DB_PATH_2": str(other),
+                "AI_FLOOR_DASHBOARD_PASSWORD": "fixture-password-ok",
+                "AI_FLOOR_BROKER": "exness",
+            }
+            view = load(env=base, now=when, snapshot=snap, live_reader=None)
+            self.assertEqual(view["positions"]["rows"][0]["ticket"], "730507")
+
+            class App:
+                def __init__(self):
+                    self.session_state = {}
+                    self.query_params = {"cuenta": "cuenta1", "tab": "Posiciones"}
+                    self.drawn = []
+
+                def markdown(self, body, **kwargs):
+                    self.drawn.append(body)
+
+                def html(self, body, **kwargs):
+                    self.drawn.append(body)
+
+                def fragment(self, **kwargs):
+                    def wrap(fn):
+                        def inner():
+                            fn()
+                        return inner
+                    return wrap
+
+            def paint(env):
+                app = App()
+                with patch.dict(os.environ, env, clear=False), patch("ui.liquid.page.load", return_value=view):
+                    render_enabled(app, "Posiciones")
+                return "".join(app.drawn)
+
+            off = paint(base)
+            explicit = paint({**base, "AI_FLOOR_CUENTA1_MANUAL_CLOSE": "0"})
+            button = '<button type="button" class="close-now"'
+            self.assertEqual(off, explicit)
+            self.assertNotIn(button, off)
+            self.assertNotIn("Cerrar ahora", off)
+            shown = paint({**base, "AI_FLOOR_CUENTA1_MANUAL_CLOSE": "1"})
+            self.assertIn(button, shown)
+            self.assertIn(">Cerrar ahora<", shown)
+            self.assertIn('data-ticket="730507"', shown)
+            solo = App()
+            solo.query_params = {"tab": "Posiciones"}
+            hidden = {key: value for key, value in base.items() if key != "AI_FLOOR_ACCOUNT_2_ENABLED"}
+            hidden["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            with patch.dict(os.environ, hidden, clear=False), patch("ui.liquid.page.load", return_value=view):
+                render(solo, "Posiciones")
+            quiet = "".join(solo.drawn)
+            self.assertNotIn('<button type="button" class="close-now"', quiet)
+            solo.drawn.clear()
+            hidden["AI_FLOOR_CUENTA1_MANUAL_CLOSE"] = "1"
+            with patch.dict(os.environ, hidden, clear=False), patch("ui.liquid.page.load", return_value=view):
+                render(solo, "Posiciones")
+            self.assertIn('<button type="button" class="close-now"', "".join(solo.drawn))
+            script = Path("ui/static/liquid/panel.js").read_text(encoding="utf-8")
+            self.assertIn('var path = "/cuentas/" + cuenta + "/cierres"', script)
+            from execution.exness_brakes import SqliteFlags
+            from execution.live_book import publish_open_tickets
+            publish_open_tickets(SqliteFlags(state), [_Row("730507")])
+            token = issue_remember_token("fixture-password-ok", int(time.time()))
+            headers = [(b"cookie", f"{REMEMBER_COOKIE}={token}".encode()), (b"x-floor-action", b"cerrar")]
+            body = json.dumps({"confirm": "CERRAR", "ticket": "730507", "request_id": "c" * 32}).encode()
+            sent = []
+
+            async def receive():
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            async def app(_scope, _receive, _send):
+                raise AssertionError("close route fell through")
+
+            scope = {"type": "http", "method": "POST", "path": "/cuentas/cuenta1/cierres",
+                     "headers": headers, "query_string": b""}
+            with patch.dict(os.environ, {**base, "AI_FLOOR_CUENTA1_MANUAL_CLOSE": "1"}, clear=False):
+                asyncio.run(CloseFeedMiddleware(app)(scope, receive, send))
+            self.assertEqual(sent[0]["status"], 202)
+            self.assertEqual(scope["path"], "/cuentas/cuenta1/cierres")
+
 
 def datetime_from(value):
     from datetime import datetime

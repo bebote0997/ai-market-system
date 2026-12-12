@@ -1199,22 +1199,53 @@ class RealBrokerReviewTests(unittest.TestCase):
             f"<script src=\"{script.as_uri()}\"></script>"
             "<script>function press(id){var b=document.getElementById(id);b.click();b.click();}press('ok');press('bad');</script>",
             encoding="utf-8")
+        import os
+        import select
         import shutil
+        import signal
+        import time
         chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
         if chrome is None and Path("/usr/local/bin/google-chrome").is_file():
             chrome = "/usr/local/bin/google-chrome"
         if not chrome:
             self.skipTest("headless Chrome is not installed")
-        proc = subprocess.Popen(
-            [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--virtual-time-budget=8000",
-             "--dump-dom", page.as_uri()],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        try:
-            dom, _err = proc.communicate(timeout=12)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            dom, _err = proc.communicate()
-        self.assertIn("precio 157.25", dom)
+
+        def dump():
+            proc = subprocess.Popen(
+                [chrome, "--headless=new", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage",
+                 "--virtual-time-budget=8000", "--dump-dom", page.as_uri()],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            buf = b""
+            err = b""
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline and b"precio 157.25" not in buf:
+                ready, _, _ = select.select([proc.stdout, proc.stderr], [], [], 0.5)
+                for stream in ready:
+                    chunk = stream.read1(65536)
+                    if not chunk:
+                        continue
+                    if stream is proc.stdout:
+                        buf += chunk
+                    else:
+                        err += chunk
+                if proc.poll() is not None:
+                    rest = proc.stdout.read()
+                    if rest:
+                        buf += rest
+                    break
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+            return buf.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+        dom, err = dump()
+        if "precio 157.25" not in dom:
+            dom, err = dump()
+        self.assertIn("precio 157.25", dom, err[-400:])
         self.assertIn("P/L -12.50", dom)
         self.assertIn("ticket_not_open", dom)
         self.assertNotIn("location.reload", dom)

@@ -797,6 +797,21 @@ class OperationalRuntime:
                         type(exc).__name__, _exness_detail(exc))
             return None
 
+    def drain_cuenta1_manual_close(self, at):
+        """One Account 1 mailbox row on every tick and every 5-second poll.
+
+        Session hours and the London or fix entry window do not matter. The flag
+        stays off unless it is exactly ``1``. A halted gate does not close.
+        """
+        if self.exness_session is None or (self.halt_gate is not None and self.halt_gate.halted):
+            return None
+        try:
+            from execution.manual_close import drain_cuenta1_on_cycle
+            return drain_cuenta1_on_cycle(os.environ, self.exness_session, now=self._exness_manage_at(at))
+        except Exception as exc:  # noqa: BLE001 - the next tick or poll retries the mailbox
+            LOG.warning("component=exness event=CUENTA1_DRAIN_FAILED error_type=%s", type(exc).__name__)
+            return None
+
     def pace_exness(self, at):
         """One session-combo ``manage`` during the live entry window, at most every 30 seconds.
 
@@ -838,6 +853,7 @@ class OperationalRuntime:
         self._consume_provider_transition(at)
         if self.halt_gate is not None and self.halt_gate.halted:
             return {}
+        self.drain_cuenta1_manual_close(at)
         self.pace_exness(at)
         self.refresh_chart_cache(at)
         if self.broker_router is None:
