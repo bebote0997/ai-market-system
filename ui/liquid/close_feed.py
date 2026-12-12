@@ -9,7 +9,7 @@ from ui.liquid.chart_feed import authorized
 _PATH = "/cuentas/cuenta2/cierres"
 
 
-def decide(method, path, body, env, headers, *, now=None, query=""):
+def decide(method, path, body, env, headers, *, now=None, query="", source=None):
     """Status and JSON for the close route. ``None`` when the path is not ours."""
     if not isinstance(path, str) or not path.startswith("/cuentas/"):
         return None
@@ -33,7 +33,8 @@ def decide(method, path, body, env, headers, *, now=None, query=""):
         return 403, {"error": "cierre_manual_no_permitido"}
     if payload.get("cuenta") not in (None, "cuenta2"):
         return 403, {"error": "cierre_manual_no_permitido"}
-    result = enqueue(env, ticket=payload.get("ticket"), request_id=payload.get("request_id"), now=now)
+    result = enqueue(env, ticket=payload.get("ticket"), request_id=payload.get("request_id"), now=now,
+                     source=source)
     if result.get("error") == "format":
         return 400, {"error": "ticket_invalid"}
     if result.get("error") == "missing":

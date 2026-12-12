@@ -14,6 +14,7 @@ import stat
 from pathlib import Path
 
 from execution.account_env import account2_state_path, flatten_disabled
+from execution.live_book import live_open_positions, position_ticket
 
 
 _TICKET = re.compile(r"^[0-9]{1,20}$")
@@ -109,43 +110,54 @@ def ticket_ok(ticket):
     return isinstance(ticket, str) and _TICKET.fullmatch(ticket) is not None
 
 
-def open_tickets(env):
-    """Position ids still open in the cuenta 2 flags. Empty when the file is not that account."""
-    path = account2_state_path(env)
-    if path is None or not Path(path).is_file():
-        return set()
-    try:
-        con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        rows = con.execute("SELECT key, value FROM flags").fetchall()
-        con.close()
-    except (OSError, sqlite3.Error):
-        return set()
+def open_tickets(env, source=None):
+    """Tickets the panel may close.
+
+    Combo flags still count. The live Exness book (``source``) is the same
+    reader the session uses, so an orphan with no ``combo_*`` flag is listed.
+    A flag-file error does not hide a book that was actually read.
+    """
     found = set()
-    for key, raw in rows:
-        if not isinstance(key, str) or not key.startswith("combo_") or not isinstance(raw, str):
-            continue
+    path = account2_state_path(env)
+    if path is not None and Path(path).is_file():
         try:
-            parsed = json.loads(raw)
-        except ValueError:
-            continue
-        if not isinstance(parsed, dict) or parsed.get("exited") is True:
-            continue
-        if parsed.get("status") not in _OPEN:
-            continue
-        ticket = parsed.get("position_id")
-        if ticket_ok(ticket if isinstance(ticket, str) else str(ticket or "")):
-            found.add(str(ticket))
+            con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+            rows = con.execute("SELECT key, value FROM flags").fetchall()
+            con.close()
+        except (OSError, sqlite3.Error):
+            rows = ()
+        for key, raw in rows:
+            if not isinstance(key, str) or not key.startswith("combo_") or not isinstance(raw, str):
+                continue
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(parsed, dict) or parsed.get("exited") is True:
+                continue
+            if parsed.get("status") not in _OPEN:
+                continue
+            ticket = parsed.get("position_id")
+            if ticket_ok(ticket if isinstance(ticket, str) else str(ticket or "")):
+                found.add(str(ticket))
+    for row in live_open_positions(source) or ():
+        ticket = position_ticket(row)
+        if ticket_ok(ticket):
+            found.add(ticket)
     return found
 
 
-def enqueue(env, *, ticket, request_id, actor="dashboard", now=None):
-    """Insert one mailbox row on the cuenta 2 file. Does not call the broker."""
+def enqueue(env, *, ticket, request_id, actor="dashboard", now=None, source=None):
+    """Insert one mailbox row on the cuenta 2 file. Does not call the broker.
+
+    ``source`` is the live Exness book. Without it, only ``combo_*`` flags count.
+    """
     path = account2_state_path(env)
     if path is None or not _request_ok(request_id):
         return {"ok": False, "error": "rejected"}
     if not ticket_ok(ticket):
         return {"ok": False, "error": "format"}
-    if ticket not in open_tickets(env):
+    if ticket not in open_tickets(env, source):
         return {"ok": False, "error": "missing"}
     stamp_at = now or datetime.now(timezone.utc)
     stamp = stamp_at.isoformat()

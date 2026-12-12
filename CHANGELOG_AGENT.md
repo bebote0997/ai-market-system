@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-12 — el libro de Exness adopta la posición huérfana y «Cerrar ahora» la ve
+
+- Cada ciclo lee el libro abierto de Exness. Una posición se liga a la pata por símbolo, lado, volumen y hora, aunque no haya comentario y aunque la pata haya quedado `submitted` (`ack_unconfirmed`), `done`, `skipped` o `cancelled` dentro de su ventana. `submitted` no cierra la salida. La cuenta 2 (`enter_shared`) usa el mismo camino.
+- Si esa posición no se puede ligar al intento sin confirmar, se cierra ese ticket y se avisa `EXNESS_ORPHAN_POSITION`. Un comentario que no es del combo (`desk-note`, `manual`, `other-desk`) no se toca.
+- «Cerrar ahora» lista los tickets de ese mismo libro, no solo las flags `combo_*`, y el cierre es solo de ese ticket.
+- Sin cambio de estrategia, frenos, PAPER, variables de entorno ni acceso al panel. Sin deploy.
+
+
 ## 2026-12-10 — con la parada y sin aplanar, la cuenta 2 sigue cerrando
 
 - Si `cuenta2_stop.request` está y `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0`, el bucle no se sale: sigue en salidas (cierre manual, 11:00 ET, 30 min) y no abre. Tras un reinicio el supervisor vuelve a lanzar ese proceso, solo en salidas, y lo relanza si se cae. Con el aplanado permitido el supervisor no lo lanza.
