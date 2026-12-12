@@ -1,5 +1,11 @@
 # Agent Changelog
 
+## 2026-12-12 — pulido de la semana 3, apagado por defecto
+
+- `AI_FLOOR_UNIFIED_DAY_CLOCK=1` cuenta el día del ciclo en el corte de las 17:00 ET. Sin la clave sigue el calendario de medianoche.
+- `AI_FLOOR_PANEL_POLISH=1` (exacto): el panel no hace GET a Exness y anota el fallo de la foto; la instantánea no lleva velas; el sondeo del gráfico sigue escribiendo `chart_view` (es lo que prioriza el par en pantalla) pero como mucho cada 30 s si el par no cambia; un tick de más de 12 s en un símbolo abierto dice «sin cotización» aunque otro símbolo esté fresco; el libro vacío (0.00) no se confunde con «Sin conexión con Exness»; la versión es el commit corto. Con la instantánea encendida, un cambio de SL/TP en el mismo ticket se pinta sin recargar. La cuenta 2 reanuda con `RESUME_EXNESS_2` también desde `exness_check --resume`. Las rutas de la cuenta se resuelven. El P/L del programa sigue siendo la salida prevista (SL, TP o ese precio), no una copia del P/L manual. El backfill no repite el GET en 15 min.
+- Sin las claves, el panel no añade esas frases ni esos GET. `panel.js` y `live.js` llevan funciones de ayuda, así que el script no es byte a byte el de la base; el HTML pintado sin las claves no añade el texto del pulido. Sin merge, sin deploy, sin cambio de estrategia, de PAPER ni de env de producción.
+
 ## 2026-12-12 — el retiro del ciclo también cuenta con el ancla en porcentaje
 
 - `record_transfer` suma el bucket del ciclo si existe `exness_brake_start` o `exness_brake_pct_start`. Con los frenos en porcentaje y el disco limpio, un retiro de 3,200 USC sobre 31,000 ya no aplana por drawdown. Apagado, el bucket sigue pidiendo solo `exness_brake_start`.

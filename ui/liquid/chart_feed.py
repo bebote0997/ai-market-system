@@ -307,7 +307,7 @@ def panel_answer(method, path, headers, env, *, now=None, query=""):
     seq = snap.get("seq") if isinstance(snap.get("seq"), int) else 0
     if _match_etag(_header_value(headers, "if-none-match"), seq):
         return 304, b"", [(b"etag", _etag(seq))]
-    body = panel_payload(snap, stamp)
+    body = panel_payload(snap, stamp, env=env)
     return 200, _body(body), [(b"etag", _etag(seq))]
 
 
@@ -334,7 +334,13 @@ def answer(method, path, headers, env, *, now=None, cache=None, query=""):
     if cache is not None and hasattr(cache, "note"):
         from execution.chart_cache import _as_time
         cache.note(symbol, timeframe, _as_time(now))
-    remember_chart_view(env, symbol, timeframe, now)
+    from execution.panel_polish import polish_enabled
+    # The middleware serves the chart with no in-process cache. chart_view is the
+    # only hint _fresh_want has. Polish throttles the write; it does not drop it.
+    if polish_enabled(env):
+        remember_chart_view(env, symbol, timeframe, now, min_gap=30)
+    else:
+        remember_chart_view(env, symbol, timeframe, now)
     view = cache.view(symbol, timeframe) if cache is not None else published_view(env, symbol, timeframe)
     return 200, _body(_clean_view(symbol, view, timeframe))
 

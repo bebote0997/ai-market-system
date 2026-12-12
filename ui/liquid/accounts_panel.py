@@ -132,7 +132,9 @@ def comparison_block(closes):
         '<article class="card" data-compare="manual">'
         f'<h2>Cierres manuales</h2><p data-manual-count>{summary["count"]}</p>'
         f'<p data-manual-pnl>P/L manual {_e(manual)}</p>'
-        f'<p data-program-pnl>P/L del programa {_e(program)}</p></article>')
+        f'<p data-program-pnl>P/L del programa {_e(program)}</p>'
+        '<p class="hint">El P/L del programa es la salida prevista (SL, TP o precio de esa salida). '
+        'No es una copia del P/L manual.</p></article>')
 
 
 def closed_cuenta2_panel():

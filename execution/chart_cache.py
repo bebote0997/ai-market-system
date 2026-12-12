@@ -39,6 +39,7 @@ from execution.exness_client import (TWO_PER_SECOND_WINDOW_MS, operation_limit, 
 from execution.exness_m5 import (BAR, MAX_CANDLE_BARS, candle_request_path, candles_path, floor_m5_utc,
                                  parse_candle_payload)
 from execution.exness_m5 import _price, _stamp
+from execution.panel_polish import TICK_FRESH_SECONDS, polish_enabled
 
 
 LOG = logging.getLogger("ai_floor.chart_cache")
@@ -261,8 +262,30 @@ def _state_path(env):
     return path if isinstance(path, Path) else None
 
 
-def remember_chart_view(env, symbol, timeframe, now):
-    """Remember the pair and timeframe on screen. Does not create the state file and sends nothing."""
+def _view_payload(env):
+    path = _state_path(env if env is not None else os.environ)
+    if path is None or not path.is_file():
+        return None
+    try:
+        from execution.exness_brakes import SqliteFlags
+        raw = SqliteFlags(path).get_flag(VIEW_FLAG)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def remember_chart_view(env, symbol, timeframe, now, *, min_gap=None):
+    """Remember the pair and timeframe on screen. Does not create the state file and sends nothing.
+
+    ``min_gap`` skips the write when the same pair was stored less than that many seconds ago.
+    The default still writes on every call, which is what ``_fresh_want`` reads.
+    """
     if symbol not in chart_symbols() or timeframe not in TIMEFRAMES:
         return
     path = _state_path(env if env is not None else os.environ)
@@ -271,6 +294,20 @@ def remember_chart_view(env, symbol, timeframe, now):
     at = _as_time(now)
     if at is None:
         return
+    if isinstance(min_gap, (int, float)) and not isinstance(min_gap, bool) and min_gap > 0:
+        current = _view_payload(env)
+        if isinstance(current, dict) and current.get("symbol") == symbol and current.get("timeframe") == timeframe:
+            try:
+                seen = datetime.fromisoformat(str(current.get("at")))
+            except ValueError:
+                seen = None
+            if isinstance(seen, datetime) and seen.tzinfo is not None and seen.utcoffset() is not None:
+                try:
+                    gap = (at - seen.astimezone(timezone.utc)).total_seconds()
+                except (TypeError, OverflowError):
+                    gap = None
+                if gap is not None and 0 <= gap < min_gap:
+                    return
     body = json.dumps(
         {"symbol": symbol, "timeframe": timeframe, "at": at.astimezone(timezone.utc).isoformat()},
         separators=(",", ":"), ensure_ascii=True)
@@ -487,6 +524,7 @@ class ChartCache:
         boundary = floor_m5_utc(at)
         minute = floor_bar(at, "M1")
         connected = quotes is not None and getattr(quotes, "connected", False) is True
+        polish = polish_enabled()
         for symbol in chart_symbols():
             self._close_forming(self._forming, self._closed, symbol, boundary)
             self._close_forming(self._forming_m1, self._m1, symbol, minute)
@@ -498,10 +536,20 @@ class ChartCache:
             if bid is None or ask is None:
                 self._stale[symbol] = True
                 continue
+            tick = slot.tick_at if polish and _aware(slot.tick_at) else None
+            if polish:
+                age = None if tick is None else (at - tick).total_seconds()
+                if tick is None or age is None or not -2 <= age <= TICK_FRESH_SECONDS:
+                    self._stale[symbol] = True
+                    if tick is not None:
+                        self._last_update[symbol] = tick.astimezone(timezone.utc).isoformat()
+                    continue
+                self._last_update[symbol] = tick.astimezone(timezone.utc).isoformat()
+            else:
+                self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
             self._bid[symbol] = bid
             self._ask[symbol] = ask
             self._stale[symbol] = False
-            self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
             if _aware(slot.tick_at):
                 self._on_tick(symbol, bid, slot.tick_at)
             self._close_forming(self._forming, self._closed, symbol, boundary)

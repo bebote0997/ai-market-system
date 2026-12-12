@@ -69,12 +69,25 @@ def flatten_disabled(env):
     return _text(env, FLATTEN) == "0"
 
 
+def _canonical(env, raw):
+    """Absolute path with symlinks resolved. The flag off returns the text unchanged."""
+    if not raw:
+        return raw
+    from execution.panel_polish import polish_enabled
+    if not polish_enabled(env):
+        return raw
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return raw
+
+
 def signal_path(env):
     raw = _text(env, SIGNAL)
     if raw:
-        return raw
+        return _canonical(env, raw)
     state = _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH") or "data/runtime/exness_state.db"
-    return str(Path(state).with_name("combo_signal.json"))
+    return _canonical(env, str(Path(state).with_name("combo_signal.json")))
 
 
 def account2_state_path(env):
@@ -85,10 +98,10 @@ def account2_state_path(env):
     this returns ``_2`` only when it differs from the cuenta 1 file.
     """
     if _text(env, ROLE) == "cuenta2":
-        path = _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH")
+        path = _canonical(env, _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH"))
         return path or None
-    path = _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH_2")
-    other = _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH")
+    path = _canonical(env, _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH_2"))
+    other = _canonical(env, _text(env, "AI_FLOOR_EXNESS_STATE_DB_PATH"))
     if not path or path == other:
         return None
     return path

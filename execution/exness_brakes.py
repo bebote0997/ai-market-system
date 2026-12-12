@@ -26,6 +26,7 @@ DEFAULT_DAILY, DEFAULT_DRAWDOWN = Decimal("10"), Decimal("50")
 USC_DAILY, USC_DRAWDOWN = Decimal("200"), Decimal("1000")
 ACCOUNT_CURRENCIES = ("USD", "USC")
 RESUME_PHRASE = "RESUME_EXNESS"
+RESUME_PHRASE_2 = "RESUME_EXNESS_2"
 HALT_FLAG, REASON_FLAG = "exness_brake_halt", "exness_brake_reason"
 DAY_FLAG, DAY_EQUITY_FLAG = "exness_brake_day", "exness_brake_day_equity"
 LAST_BALANCE_FLAG = "exness_last_balance"
@@ -315,7 +316,7 @@ class BrakeStatus:
 
 class ExnessBrakes:
     def __init__(self, store, *, daily_usd=DEFAULT_DAILY, drawdown_usd=DEFAULT_DRAWDOWN, start_balance=None,
-                 pct_brakes=False, daily_pct=None, drawdown_pct=None):
+                 pct_brakes=False, daily_pct=None, drawdown_pct=None, resume_phrase=None):
         self._store = store
         self.daily_usd = daily_usd
         self.drawdown_usd = drawdown_usd
@@ -323,6 +324,7 @@ class ExnessBrakes:
         self._pct_brakes = pct_brakes is True
         self._daily_pct = daily_pct
         self._drawdown_pct = drawdown_pct
+        self._resume_phrase = resume_phrase if isinstance(resume_phrase, str) and resume_phrase else RESUME_PHRASE
 
     @classmethod
     def from_env(cls, store, env):
@@ -336,8 +338,18 @@ class ExnessBrakes:
             return None
         if raw not in (None, "") and (start is None or start <= 0):
             return None
+        phrase = RESUME_PHRASE
+        from execution.panel_polish import polish_enabled
+        if polish_enabled(env):
+            try:
+                role = env.get("AI_FLOOR_ACCOUNT_ROLE")
+            except Exception:  # noqa: BLE001 - a broken mapping keeps the account 1 phrase
+                role = None
+            if role == "cuenta2":
+                phrase = RESUME_PHRASE_2
         if not pct_brakes_enabled(env):
-            return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start)
+            return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start,
+                       resume_phrase=phrase)
         daily_pct = _env_pct(env.get(DAILY_PCT_ENV), DEFAULT_DAILY_LOSS_PCT, MAX_DAILY_LOSS_PCT)
         drawdown_pct = _env_pct(env.get(DRAWDOWN_PCT_ENV), DEFAULT_MAX_DRAWDOWN_PCT, MAX_DRAWDOWN_PCT)
         explicit_daily_pct = env.get(DAILY_PCT_ENV) not in (None, "")
@@ -347,7 +359,8 @@ class ExnessBrakes:
         if not _pcts_ok(daily_pct, drawdown_pct):
             return None
         return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start,
-                   pct_brakes=True, daily_pct=daily_pct, drawdown_pct=drawdown_pct)
+                   pct_brakes=True, daily_pct=daily_pct, drawdown_pct=drawdown_pct,
+                   resume_phrase=phrase)
 
     def confirmed_start_base(self, confirmed_deposit=None):
         """Real deposit for percentage brakes. The env start wins. Never ``START_FLAG`` and never live equity.
@@ -402,7 +415,7 @@ class ExnessBrakes:
         return self._store.get_flag(HALT_FLAG) == "1"
 
     def clear_halt(self, confirm):
-        if confirm != RESUME_PHRASE:
+        if confirm != self._resume_phrase:
             LOG.warning("component=exness event=RESUME_REFUSED reason=phrase_mismatch")
             return False
         self._store.set_flag(HALT_FLAG, None)
