@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from execution.broker_port import ACCEPTED, APPROVED, BrokerBalance, OrderPlan, RiskApproval
 from execution.exness_brakes import (
-    BLOCK_FLAG, DAY_EQUITY_FLAG, DAY_FLAG, DETECT_ENV, PCT_START_FLAG, START_FLAG, STATE_FLAG,
+    BLOCK_FLAG, DAY_EQUITY_FLAG, DAY_FLAG, DETECT_ENV, PCT_START_FLAG, START_FLAG, START_TRANSFERS_FLAG,
+    STATE_FLAG,
     USC_DAILY, USC_DRAWDOWN, ExnessBrakes, MemoryFlags)
 from execution.exness_broker import REAL_CONFIRM, ExnessBroker
 from execution.exness_sizing import (
@@ -237,6 +238,31 @@ class PercentageBrakeTests(TestCase):
             self.assertTrue(after.entry_allowed)
             self.assertFalse(after.flatten)
             self.assertIsNone(after.reason)
+        finally:
+            os.environ.pop(DETECT_ENV, None)
+
+    def test_a_3200_withdrawal_uses_the_pct_anchor_for_the_cycle_bucket(self):
+        os.environ[DETECT_ENV] = "1"
+        try:
+            store = MemoryFlags()
+            brakes = ExnessBrakes.from_env(store, pct_env(31000))
+            self.assertTrue(brakes.evaluate(Decimal("31000"), "USC", NOW).entry_allowed)
+            self.assertIsNone(store.get_flag(START_FLAG))
+            self.assertEqual(store.get_flag(PCT_START_FLAG), "31000")
+            self.assertTrue(brakes.record_transfer(Decimal("-3200"), NOW))
+            self.assertEqual(store.get_flag(START_TRANSFERS_FLAG), "-3200")
+            self.assertIsNone(store.get_flag(START_FLAG))
+            after = brakes.evaluate(Decimal("27800"), "USC", NOW)
+            self.assertTrue(after.entry_allowed)
+            self.assertFalse(after.flatten)
+            self.assertIsNone(after.reason)
+            bare = ExnessBrakes.from_env(MemoryFlags(), pct_env(31000))
+            bare.evaluate(Decimal("31000"), "USC", NOW)
+            lost = bare.evaluate(Decimal("27800"), "USC", NOW)
+            self.assertEqual((lost.flatten, lost.reason), (True, "daily_loss"))
+            fixed = ExnessBrakes.from_env(MemoryFlags(), {})
+            self.assertFalse(fixed.record_transfer(Decimal("-3200"), NOW))
+            self.assertIsNone(fixed._store.get_flag(START_TRANSFERS_FLAG))
         finally:
             os.environ.pop(DETECT_ENV, None)
 

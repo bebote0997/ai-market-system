@@ -536,7 +536,8 @@ class ExnessBrakes:
         """Remember a deposit (+) or withdrawal (−) so the brakes and the P/L ignore it.
 
         The sign matches ``daily_loss_limit.record_transfer``. The same ``transfer_id`` is applied once.
-        The day bucket moves only after that day's base exists; the cycle bucket moves only after the start exists.
+        The day bucket moves only after that day's base exists. The cycle bucket moves once either the
+        fixed start or the percentage anchor exists. With percentage mode off, only the fixed start counts.
         """
         amount = _money(amount)
         if amount is None or amount == 0:
@@ -556,7 +557,8 @@ class ExnessBrakes:
                 current = Decimal(0)
             self._store.set_flag(DAY_TRANSFERS_FLAG, format(current + amount, "f"))
             moved = True
-        if _money(self._store.get_flag(START_FLAG)) is not None:
+        if (_money(self._store.get_flag(START_FLAG)) is not None
+                or _money(self._store.get_flag(PCT_START_FLAG)) is not None):
             current = self._net_transfers(START_TRANSFERS_FLAG)
             if current is None:
                 current = Decimal(0)
