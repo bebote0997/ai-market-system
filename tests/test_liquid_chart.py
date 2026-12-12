@@ -879,9 +879,9 @@ class LiveFloatingTests(unittest.TestCase):
         from execution.exness_sizing import InstrumentSpec
         return InstrumentSpec(Decimal("0.01"), Decimal("0.01"), 5, Decimal("1000"), Decimal("100"))
 
-    def _held(self, symbol, side, entry="1.08000"):
+    def _held(self, symbol, side, entry="1.08000", ticket="55"):
         from execution.exness_transport import Position
-        return Position("55", symbol, side, Decimal("0.01"), Decimal(entry))
+        return Position(ticket, symbol, side, Decimal("0.01"), Decimal(entry))
 
     def _book(self, quotes, *rows):
         return type("B", (), {"positions": rows, "specs": {row.symbol: self._spec() for row in rows},
@@ -941,7 +941,7 @@ class LiveFloatingTests(unittest.TestCase):
         from execution.exness_stream import QuoteBook
         quotes = QuoteBook()
         long_row = self._held("EURUSD", "LONG")
-        short_row = self._held("GBPUSD", "SHORT")
+        short_row = self._held("GBPUSD", "SHORT", ticket="56")
         book = self._book(quotes, long_row, short_row)
         desk = {"positions": [
             {"position_id": "55", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",

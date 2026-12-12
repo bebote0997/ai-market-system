@@ -1,5 +1,42 @@
 # Agent Changelog
 
+## 2026-12-10 — un solo chip de frescura y cifras de ejemplo coherentes
+
+- El encabezado lleva un solo «Actualizado hh:mm:ss ET · hace N s», con la fecha de la foto. Las tarjetas ya no repiten el chip: solo marcan `stale` o «desincronizado» si se apartan de esa foto.
+- «Día N de 30» y el USC de P/L de hoy no se cortan. La tabla de posiciones es más ancha, los números no parten, y el P/L flotante es una píldora de una línea con el USD debajo en gris.
+- El texto «Solo lectura…» de los frenos queda en un tooltip. Queda una insignia de estado, no las dos frases a la vez.
+- El ejemplo del 10 dic cumple equity = balance + flotante, y el P/L de hoy sale de esa equity menos la base del día.
+
+
+## 2026-12-10 — transferencias reales, panel idéntico con el flag apagado, cuenta 2
+
+- La detección de transferencias solo corre con `AI_FLOOR_TRANSFER_DETECT=1`. Apagada, no se llama y no escribe. Encendida, solo un deal de caja es una transferencia. Un salto sin ese deal se queda en el P/L, avisa y bloquea entradas nuevas; no cierra ni mueve SL/TP. Si el deal de caja llega después, se concilia. Si llega el deal de la operación (no de caja) que explica el salto, el aviso se borra y el P/L sigue siendo de trading. Si no llega, el operador limpia el aviso con `scripts/clear_unreconciled_balance.py --confirm` (nunca un agente; antes una copia de la BD y después LIBRO_AJUSTES). Un −700 sin deal sigue aplanando.
+- Si la bandera de transferencias no se puede leer, el freno usa 0 y evalúa igual que antes, incluido el cierre. No sale `equity_unavailable` sin aplanar.
+- Con `AI_FLOOR_PANEL_STATE` apagado, `apply_chart_feed` vuelve a ser el de main: casa por símbolo y reescribe solo el P/L, también si falta el ticket o la marca está vieja. El casamiento por ticket y el rechazo de marcas viejas corren solo con el flag en `1`.
+- `GET /panel/snapshot.json?cuenta=cuenta2` lee el libro de esa cuenta. `snapshot={}` no cae en la base de la cuenta 1. El bucle de 20 s no arranca mientras la instantánea sondea.
+- Un libro de más de 60 s no entra en el delta de equity, y `book_at` vacío no se sustituye por `at`. El cliente añade y quita filas, cambia el tono del signo, y en un 304 mide la edad con el reloj local. La cotización fresca aguanta 12 s. Las cotizaciones incluyen pares sin posición.
+- Sin merge, sin deploy, sin cambio de env, de estrategia, de PAPER ni de secretos.
+
+
+## 2026-12-10 — pulido visual del panel (tipografía, frescura, curva, frenos)
+
+- Inter autoalojada (OFL), cifras tabulares, signo explícito y decimales fijos (JPY 3, FX 5, dinero 2). El verde `#16A34A` solo pinta el punto de frescura; el texto de P/L es más oscuro y lleva ▲/▼.
+- Cada tarjeta, con la instantánea encendida, muestra `hh:mm:ss ET · hace N s` (ámbar a los 15 s, gris a los 60 s) y «desincronizado» si el precio de la tarjeta y el del gráfico se separan más de 1 pip.
+- La curva tiene rejilla, base del ciclo, zona de drawdown y rótulos que siguen legibles en 414 px. El gráfico en vivo rotula Entrada, SL y TP a la derecha.
+- Las barras de freno muestran el % y el estado en una insignia. El historial muestra tasa de acierto, profit factor, expectativa en R y «muestra pequeña» si n < 30. Solo presentación.
+- Sin cambio de estrategia, de la lógica de frenos, de PAPER, de autenticación ni de env.
+
+
+## 2026-12-10 — instantánea del panel, ticket, frenos sin transferencias, iconos
+
+- `panel_state` es un objeto con un solo `at`. Se publica en el sondeo que ya existe (sin un GET nuevo al broker) solo si `AI_FLOOR_PANEL_STATE` es exactamente `1`. Apagado, no se escribe y el panel de 20 s sigue igual. Encendido, el primer HTML y el bucle de 5 s leen esa foto; se ve la edad y una insignia si va atrasada.
+- Con `AI_FLOOR_PANEL_STATE=1`, `apply_chart_feed` y el gráfico casan por ticket. Una marca `stale` o sin hora no pisa la fila, y el precio que se pinta es el de ese P/L. Apagado, el panel sigue el camino de main.
+- Los frenos de Exness y el P/L de hoy y del ciclo usan `trading_pnl` (`nav - base - transfers`). Un retiro de 250 USC y un depósito de 5,000 USC no mueven el freno ni el P/L. Los importes siguen 200/1000 USC y 10/50 USD.
+- Un solo camino de tamaño (`_one_path`) si `AI_FLOOR_UNIFIED_SIZING=1`. Apagado, `capped_lots(10000, 10000, 1.10000, 1.09700)` sigue `0.33`. Encendido, con `volume_max` 0.10 ese mismo caso da `0.10`.
+- Navegación con cinco SVG de línea (Lucide, ISC), iguales en el lateral y en la barra inferior. Tipografía y botones un poco más firmes; el número sigue `30,948.81`. Sin botón nuevo, sin tocar la contraseña, Exportar CSV ni el modo oscuro.
+- Sin merge, sin deploy, sin cambio de env en Render, de estrategia, de PAPER ni de `AI_FLOOR_GIT_COMMIT`.
+
+
 ## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
 
 - Si el broker ya muestra la posición, `_commit` la deja `filled` con `position_id` y `exit_at` (fix: apertura + 30 min). No vuelve a `armed` ni borra la salida. Un fallo al anotar el fill no deshace eso. Cada `False` deja `COMMIT_ABORTED` con el motivo.

@@ -37,25 +37,39 @@ def _system(now):
     return snapshot, errors
 
 
-def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None):
-    """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo."""
+def load(env=None, now=None, book=None, account_reader=None, curve=None, live_reader=None,
+         snapshot=None):
+    """Vista en vivo. La foto del ciclo y, si se pide, el precio cacheado. Sin libro de ejemplo.
+
+    ``snapshot={}`` is an explicit empty book (Cuenta 2). None still reads the cycle database.
+    ``AI_FLOOR_PANEL_STATE=1`` reads one snapshot and does not call the broker.
+    Unset keeps the cycle photo, the cached marks, and the chart feed exactly as on main.
+    """
     import os
     from execution.chart_cache import FLAG as CHART_FLAG
+    from execution.panel_state import FLAG as PANEL_FLAG
+    from execution.panel_state import enabled as panel_enabled
     from ui.exness_present import _flags
-    from ui.liquid.model import apply_chart_feed, build_dashboard
+    from ui.liquid.model import apply_chart_feed, apply_panel_state, build_dashboard
     from ui.liquid.snapshot import latest
     env = os.environ if env is None else env
     now = now or datetime.now(timezone.utc)
     health, errors = _system(now)
+    flags = _flags(env)
+    # ``snapshot={}`` is an explicit empty book. None still reads the cycle database.
+    snap = latest(env) if snapshot is None else snapshot
+    if panel_enabled(env):
+        view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
+                               health=health, errors=errors, curve=curve, snapshot=snap, marks=None)
+        return apply_panel_state(view, flags.get(PANEL_FLAG), now)
     marks = None
     if live_reader is not None:
         try:
             marks = live_reader(env, now)
         except Exception:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
             marks = None
-    flags = _flags(env)
     view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
-                           health=health, errors=errors, curve=curve, snapshot=latest(env), marks=marks)
+                           health=health, errors=errors, curve=curve, snapshot=snap, marks=marks)
     return apply_chart_feed(view, flags.get(CHART_FLAG))
 
 
@@ -109,6 +123,14 @@ def _choice(st, name, fallback, allowed):
 
 def render(st, section):
     """Shell once. Every 20 s only the live numbers are replaced, not the chart or the tab."""
+    try:
+        from execution.account_env import account2_enabled
+        from ui.liquid.accounts_panel import render_enabled
+    except ImportError:
+        account2_enabled = None
+        render_enabled = None
+    if account2_enabled is not None and render_enabled is not None and account2_enabled():
+        return render_enabled(st, section)
     from execution.chart_cache import TIMEFRAMES, chart_symbols
     from ui.liquid.live import panel_marks
     from ui.liquid.render import fragment, live_island
@@ -124,8 +146,24 @@ def render(st, section):
         _draw(st, live_island(load(live_reader=panel_marks)))
 
     # The fragment replaces only the data island. The chart keeps its pair and timeframe.
+    from execution.panel_state import enabled as panel_enabled
+    if panel_enabled():
+        return
     paint = getattr(st, "fragment", None)
     if callable(paint):
         paint(run_every="20s")(_tick)()
     else:
         _tick()
+
+
+def start_numbers_loop(st, tick):
+    """The 20 s island. It does not start when the shared snapshot already polls every 5 s."""
+    from execution.panel_state import enabled as panel_enabled
+    if panel_enabled():
+        return False
+    paint = getattr(st, "fragment", None)
+    if callable(paint):
+        paint(run_every="20s")(tick)()
+    else:
+        tick()
+    return True
