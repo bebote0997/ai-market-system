@@ -245,6 +245,10 @@ def cloud_preflight(config, *, env=None, disk_mounted=None):
                     started = bool(store.get_state("experiment_started_at_utc"))
                     account_present = bool(store.db.execute(
                         "SELECT 1 FROM paper_accounts WHERE account_id=?", (config.account_id,)).fetchone())
+                    # Exness no longer creates a PAPER account. A fresh disk or a purge leaves the table empty.
+                    # Resume still requires the freeze, the start stamp and the fingerprint. Only the row is waived.
+                    if str(env.get("AI_FLOOR_BROKER") or "").strip().lower() == "exness":
+                        account_present = True
                     unchanged = bool(
                         freeze and freeze_ok and started and account_present
                         and all(tuple(row) == (freeze, fingerprint, config.starting_equity) for row in identity))

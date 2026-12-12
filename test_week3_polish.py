@@ -374,6 +374,16 @@ if (tr.childNodes[5].textContent !== "1.09500") process.exit(2);
 if (tr.childNodes[6].textContent !== "1.14000") process.exit(3);
 if (kv.childNodes[1].textContent !== "1.09500") process.exit(4);
 if (kv.childNodes[3].textContent !== "1.14000") process.exit(5);
+var cleared = { positions: [{ ticket: "77", symbol: "EURUSD", sl: null, tp: null }] };
+aifApplyLevels(root, cleared);
+if (tr.childNodes[5].textContent !== "\u2014") process.exit(6);
+if (tr.childNodes[6].textContent !== "\u2014") process.exit(7);
+if (kv.childNodes[1].textContent !== "\u2014") process.exit(8);
+if (kv.childNodes[3].textContent !== "\u2014") process.exit(9);
+var kept = { positions: [{ ticket: "77", symbol: "EURUSD", mark: "1.10500" }] };
+aifApplyLevels(root, kept);
+if (tr.childNodes[5].textContent !== "\u2014") process.exit(10);
+if (kv.childNodes[3].textContent !== "\u2014") process.exit(11);
 """
         run = subprocess.run([node, "-e", script], cwd=Path(__file__).resolve().parent,
                              capture_output=True, text=True, check=False)

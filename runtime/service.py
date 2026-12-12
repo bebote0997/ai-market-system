@@ -1,4 +1,8 @@
-"""One durable PAPER cycle. Explicit dependencies; no network or sample fallback."""
+"""One durable cycle. Explicit dependencies; no network or sample fallback.
+
+``AI_FLOOR_BROKER=exness`` keeps the Exness session, the scheduler tick and the desk
+snapshot, and does not import the PAPER execution engine.
+"""
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import logging
@@ -17,11 +21,6 @@ from core.risk_policy import stamp_fx_order
 from core.rr_contract import POLICY_V2_F3
 from data.macro_news import InMemoryMacroNewsProvider, NoMacroDataProvider
 from data.market_evidence import EvidenceError, MarketEvidenceEngine, bars_from_frame
-from execution.contracts import PaperAccount
-from execution.paper_broker import PaperBroker
-from execution.pending_order_gate import (BLOCKING_FINAL_STATUSES, CurrentCycleGate, PendingGateEvidenceError,
-                                          gate_pending_orders)
-from execution.position_catch_up import CatchUpEvidenceError, catch_up_position
 from execution.trade_duration import entries_blocked
 from execution.trade_manager import TradeManager
 from floor.orchestrator import run as run_floor
@@ -31,7 +30,6 @@ from runtime import health_hooks, symbol_pause
 from runtime.gates import fresh_snapshot, paper_policy
 from runtime.halt import HaltGate, HaltRefused, halt_bookkeeping, startup_halt_check, startup_write
 from runtime.observability import setup_id as audit_setup_id, setup_log_fields
-from runtime.paper_contracts import apply_paper_quantity_increment
 from runtime.scheduler import session_names, slot_at, slot_key
 from storage.codec import parse_utc, utc
 from storage.database import Store
@@ -115,6 +113,8 @@ class OperationalRuntime:
             startup_halt_check(self.config, os.environ)  # read-only; before Store(), recover() or any write
             self.halt_gate = halt_gate if halt_gate is not None else HaltGate()
         self.paper_enabled = bool(paper_enabled)
+        # Exact "exness" is the live broker. That process must not construct the PAPER engine.
+        self._exness_selected = str(os.environ.get("AI_FLOOR_BROKER") or "oanda").strip().lower() == "exness"
         self.diagnostic_outside_session = bool(diagnostic_outside_session) and not self.paper_enabled
         if market_provider is None and self.config.market_provider_mode == "massive":
             from data.massive_provider import MassiveMarketDataProvider
@@ -232,42 +232,46 @@ class OperationalRuntime:
             with startup_write(gate, "genesis_seal_check"):
                 seal_check(self.store, self.sealed_context, at=self.clock(),
                            process_id=None if gate is None else gate.process_id)
-        from execution.opposite_policy import abandon_incomplete
-        if self.store.db.execute("SELECT 1 FROM journal WHERE event_type='DEC14_CLOSE' LIMIT 1").fetchone():
-            with startup_write(gate, "opposite_policy_recovery"):
-                abandon_incomplete(self.store, self.clock())
+        if not self._exness_selected:
+            from execution.opposite_policy import abandon_incomplete
+            if self.store.db.execute("SELECT 1 FROM journal WHERE event_type='DEC14_CLOSE' LIMIT 1").fetchone():
+                with startup_write(gate, "opposite_policy_recovery"):
+                    abandon_incomplete(self.store, self.clock())
         if self.config.v2_opposite_setup_policy_warning:
             with startup_write(gate, "opposite_policy_warning"):
                 self.store.event(self.clock(), None, None, "config", "V2_OPPOSITE_SETUP_POLICY_INVALID", "WARNING")
                 self.store.set_state("opposite_setup_policy_health", "DEGRADED")
-        account, orders, fills = self.store.load_paper(self.config.account_id)
-        if account is None and self.sealed_context is not None:  # I-G17: no creation path in SEALED_RUNTIME
-            from runtime.genesis import GenesisSealError
-            raise GenesisSealError("genesis_sealed_account_missing")
-        if account is None:
-            if orders or self.store.db.execute("SELECT 1 FROM paper_positions LIMIT 1").fetchone():
-                with startup_write(gate, "startup_event"):
-                    self.store.event(self.clock(), None, None, "recovery", "STATE_INCONSISTENCY", "ERROR", {"reason": "paper_account_missing"})
-                self.store.close()
-                raise RuntimeError("paper state without account")
-            account = PaperAccount("1.0", self.config.account_id, self.config.starting_equity,
-                                   self.config.starting_equity, self.config.starting_equity)
-            # B2.3A: create only if still absent; a concurrent creator's account is never overwritten.
-            with startup_write(gate, "account_creation"):  # V2 P4a: no account creation after T_h
-                created = self.store.save_paper(PaperBroker(account),
-                                                expected_state=self.store.paper_state(None, orders, fills))
-            if created is False:
-                account, orders, _ = self.store.load_paper(self.config.account_id)
-                if account is None:
+        if not self._exness_selected:
+            from execution.contracts import PaperAccount
+            from execution.paper_broker import PaperBroker
+            account, orders, fills = self.store.load_paper(self.config.account_id)
+            if account is None and self.sealed_context is not None:  # I-G17: no creation path in SEALED_RUNTIME
+                from runtime.genesis import GenesisSealError
+                raise GenesisSealError("genesis_sealed_account_missing")
+            if account is None:
+                if orders or self.store.db.execute("SELECT 1 FROM paper_positions LIMIT 1").fetchone():
+                    with startup_write(gate, "startup_event"):
+                        self.store.event(self.clock(), None, None, "recovery", "STATE_INCONSISTENCY", "ERROR", {"reason": "paper_account_missing"})
                     self.store.close()
-                    raise RuntimeError("paper account creation raced without an account")
-        for position in account.open_positions.values():
-            origin = orders.get(position.origin_order_id)
-            if origin is None or origin.status != "FILLED" or origin.symbol != position.symbol or origin.quantity != position.quantity:
-                with startup_write(gate, "startup_event"):
-                    self.store.event(self.clock(), position.run_id, position.symbol, "recovery", "STATE_INCONSISTENCY", "ERROR", {"reason": "orphan_position"})
-                self.store.close()
-                raise RuntimeError("inconsistent paper position")
+                    raise RuntimeError("paper state without account")
+                account = PaperAccount("1.0", self.config.account_id, self.config.starting_equity,
+                                       self.config.starting_equity, self.config.starting_equity)
+                # B2.3A: create only if still absent; a concurrent creator's account is never overwritten.
+                with startup_write(gate, "account_creation"):  # V2 P4a: no account creation after T_h
+                    created = self.store.save_paper(PaperBroker(account),
+                                                    expected_state=self.store.paper_state(None, orders, fills))
+                if created is False:
+                    account, orders, _ = self.store.load_paper(self.config.account_id)
+                    if account is None:
+                        self.store.close()
+                        raise RuntimeError("paper account creation raced without an account")
+            for position in account.open_positions.values():
+                origin = orders.get(position.origin_order_id)
+                if origin is None or origin.status != "FILLED" or origin.symbol != position.symbol or origin.quantity != position.quantity:
+                    with startup_write(gate, "startup_event"):
+                        self.store.event(self.clock(), position.run_id, position.symbol, "recovery", "STATE_INCONSISTENCY", "ERROR", {"reason": "orphan_position"})
+                    self.store.close()
+                    raise RuntimeError("inconsistent paper position")
         with startup_write(gate, "startup_state"):
             with self.store.transaction():
                 self.store.set_state("account_id", self.config.account_id)
@@ -315,6 +319,7 @@ class OperationalRuntime:
         return "HALTED"
 
     def _broker(self, symbol):
+        from execution.paper_broker import PaperBroker
         account, orders, fills = self.store.load_paper(self.config.account_id)
         broker = PaperBroker(account, self.instruments.get(symbol))
         if self.config.v2_planner_policy == "V2_F3":
@@ -472,6 +477,7 @@ class OperationalRuntime:
         first, through the accepted B2.1 catch-up (guarded save per bar). Never a newest-bar fallback.
         Returns None, or the reason PAPER economics are blocked for this cycle.
         """
+        from execution.position_catch_up import CatchUpEvidenceError, catch_up_position
         for _ in range(2):  # A STALE result resumes from the durable watermark once.
             try:
                 result = catch_up_position(self.store if store is None else store,
@@ -532,6 +538,7 @@ class OperationalRuntime:
         """B2.3C: pending orders progress only through the accepted B2.2 ``gate_pending_orders`` (P1).
         A STALE result is retried once from fresh durable state. Returns None, or the reason PAPER
         economics are blocked for this cycle."""
+        from execution.pending_order_gate import PendingGateEvidenceError, gate_pending_orders
         for _ in range(2):
             try:
                 result = gate_pending_orders(self.store if store is None else store, self.evidence,
@@ -692,7 +699,7 @@ class OperationalRuntime:
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("component=exness event=MANAGE_FAILED error_type=%s detail=%s", type(exc).__name__, _exness_detail(exc))
         results = {}
-        if not self.paper_enabled:
+        if getattr(self, "_exness_selected", False) or not self.paper_enabled:
             return results
         slot = slot_at(at, self.config.cadence_minutes)
         account, orders, _ = self.store.load_paper(self.config.account_id)
@@ -890,7 +897,7 @@ class OperationalRuntime:
         the Scheduler at the start of each in-session tick (the manage pass does it out of session). Idempotent: a
         flat symbol does nothing. Returns {symbol: outcome} of the symbols acted on; never raises an Exception."""
         results = {}
-        if not self.paper_enabled:
+        if not self.paper_enabled or getattr(self, "_exness_selected", False):
             return results
         slot = slot_at(at, self.config.cadence_minutes)
         for symbol in self.config.enabled_symbols:
@@ -1027,6 +1034,7 @@ class OperationalRuntime:
         self._note_ai_review_health(run_id, symbol, {"reason": MACRO_NO_DATA_REASON, "agent": "macro_ai",
                                                      "status": "NO_DATA", "attempt": 1, "action": "RETRY",
                                                      "final_status": ai.final_status})
+        from runtime.paper_contracts import apply_paper_quantity_increment
         retried = apply_paper_quantity_increment(floor_once(), self.instruments.get(symbol))
         macro = retried.macro_news_report
         if macro is not None and macro.status in {"OK", "PARTIAL"} and macro.evidence and any(
@@ -1101,6 +1109,7 @@ class OperationalRuntime:
         if not self.config.v2_rex:
             return None
         try:
+            from execution.pending_order_gate import BLOCKING_FINAL_STATUSES
             from runtime.rex import RexRecorder, code_sha, rule_identity
             identity = {"rule_identity": rule_identity(
                             extra_files=("execution/pending_order_gate.py",),
@@ -1266,8 +1275,10 @@ class OperationalRuntime:
             commit = os.environ.get("AI_FLOOR_GIT_COMMIT")
             if commit is not None and not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
                 raise ValueError("invalid AI_FLOOR_GIT_COMMIT")
+            starting_equity = (account_for_metadata.starting_equity if account_for_metadata is not None
+                               else self.config.starting_equity)
             self._persist("L", lambda: self.store.save_run_metadata(
-                key, self.config.fingerprint(), account_for_metadata.starting_equity, git_commit=commit))
+                key, self.config.fingerprint(), starting_equity, git_commit=commit))
             session_clock = None  # V2 P3: the same single clock() call as before, kept for REX evidence
             if (not self.diagnostic_outside_session and
                     (not set(session_names(slot)) & set(self.config.sessions) or
@@ -1363,6 +1374,16 @@ class OperationalRuntime:
                    "open": float(last_bar["Open"]), "high": float(last_bar["High"]),
                    "low": float(last_bar["Low"]), "close": float(last_bar["Close"]), "is_closed": True}
 
+            if getattr(self, "_exness_selected", False):
+                # Live Exness orders come from session.manage / on_cycle. This branch does not load the PAPER
+                # broker, the quantity adapter, or pending-order catch-up. The desk snapshot still uses the book
+                # already on the session.
+                self._persist("O", lambda: self.store.save_snapshot(
+                    symbol, self._status_snapshot(symbol, slot, "CURRENT", "exness_cycle", run_id)))
+                if not self._persist("L", lambda: self.store.finish(key, self.clock(), "COMPLETED", "EXNESS")):
+                    return "ERROR"
+                return "EXNESS"
+
             duration_closed = []  # Pre-demo trade-duration rule up to this slot (NY closes, Day-2 structure exit)
             if self.paper_enabled and paper_blocked is None:
                 paper_blocked = self._enforce_trade_duration(symbol, slot, key, snapshot, rex_store,
@@ -1420,6 +1441,7 @@ class OperationalRuntime:
                                     if self.config.v2_planner_policy == "V2_F3" else {}))
             deterministic = floor_once()
             self._rex_note(rex, "ST4", lambda: self._rex_floor(deterministic, symbol, decision_equity))
+            from runtime.paper_contracts import apply_paper_quantity_increment
             deterministic = apply_paper_quantity_increment(deterministic, self.instruments.get(symbol))
             self._rex_note(rex, "F1B", lambda: {
                 "final_status": deterministic.final_status, "risk_decision": deterministic.risk_decision,
@@ -1527,6 +1549,7 @@ class OperationalRuntime:
                     if committed is None:
                         paper_blocked = EVIDENCE_UNAVAILABLE
                     else:
+                        from execution.pending_order_gate import CurrentCycleGate
                         gate = CurrentCycleGate(run_id=run_id, symbol=symbol, bar=committed,
                                                 paper_enabled=self.paper_enabled, execution_fresh=execution_fresh,
                                                 session_open=session_open, ai_healthy=ai_healthy,

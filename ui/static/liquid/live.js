@@ -168,8 +168,12 @@ function aifApplyLevels(root, snap) {
     if (!info || info.ticket == null) return;
     var ticket = String(info.ticket);
     if (!/^[A-Za-z0-9_-]+$/.test(ticket)) return;
-    var sl = info.sl == null ? null : String(info.sl);
-    var tp = info.tp == null ? null : String(info.tp);
+    // A missing key leaves the painted level alone. An explicit null was cleared
+    // on the snapshot, so the old number must not stay until a reload.
+    var sl = Object.prototype.hasOwnProperty.call(info, "sl")
+      ? (info.sl == null ? "—" : String(info.sl)) : null;
+    var tp = Object.prototype.hasOwnProperty.call(info, "tp")
+      ? (info.tp == null ? "—" : String(info.tp)) : null;
     root.querySelectorAll('[data-ticket="' + ticket + '"]').forEach(function (node) {
       if (sl != null) {
         node.querySelectorAll('[data-bind="pos.' + ticket + '.sl"]').forEach(function (el) {

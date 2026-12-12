@@ -2,6 +2,10 @@
 
 **Estado:** STARTED 2026-10-14 08:29 ET (DEC-13.1, opción B).
 
+2026-12-12, A-7 v2 (borrador, sin merge ni deploy): `runtime/paper_contracts.py` queda byte-idéntico a `main`. La pausa de símbolo sigue en el ciclo Exness. El preflight Exness no exige cuenta PAPER. Sin cambio de estrategia, frenos, env ni `render.yaml`.
+
+2026-12-12, A-7 (borrador, sin merge ni deploy): inventario de dependencias PAPER en `docs/a7_paper_removal_inventory.md`. Con el broker Exness el ciclo no carga el motor PAPER. El nombre del servicio en `render.yaml` no se toca. Sin cambio de estrategia, frenos ni env.
+
 2026-12-12, paquete de endurecimiento v2 (borrador, sin merge ni deploy): base diaria desde el balance real en el corte de las 17:00 ET; si los deals fallan, la caída máxima igual aplana. P/L del ciclo desde deals cerrados más flotante, con un refresco vivo aparte del backfill de una sola vez. Libro entre 17:00 y 03:00 ET. Flags `AI_FLOOR_EXNESS_DAILY_BASE`, `AI_FLOOR_CYCLE_PNL_FROM_DEALS` y `AI_FLOOR_OVERNIGHT_BOOK_POLL`, apagadas salvo el valor exacto `1`. Una lectura de 8 páginas que sigue abierta no cuenta como el set completo. Commission y swap se guardan cuando el deal los trae. El match por ticket queda en #134, no aquí. Sin cambio de estrategia ni de env de producción.
 
 2026-12-08, salida del Fix (sin merge ni deploy): si el libro ya muestra el fill, la pata queda `filled` con salida a 30 min y no vuelve a `armed`. Un `_commit` falso deja el motivo. Cada ciclo cierra un `combo-fix-` o `combo-lon-` vencido aunque el flag no esté `filled`, y anota en el historial la posición que ya no está en el libro. El ticket 686858 lleva el texto del cierre manual pedido por el owner. Sin cambio de estrategia, frenos ni env.

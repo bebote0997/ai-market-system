@@ -1,5 +1,31 @@
 # Agent Changelog
 
+## 2026-12-12 — borrador único para el 16/17, con las claves apagadas
+
+- Integra #137 `3f2a647`, #139 `0c31618`, #141 `3203e4e`, #135 `015971c`, #136 `6a995b6`, #138 `ec882a7` y #140 `3aea1b6`.
+- Cada clave nueva sigue apagada si no es exactamente `1`. Apagada, el camino es el de antes: sin GET ni escritura extra.
+- `runtime/paper_contracts.py` no cambia respecto de `main`.
+- Si la instantánea borra el SL o el TP (`null`), `aifApplyLevels` pinta «—» en la tabla y en la tarjeta, sin recargar. Una foto que no trae esa clave no pisa el valor.
+- Sin merge, sin deploy, sin cambio de `render.yaml`.
+
+
+## 2026-12-12 — A-7 v2: paper_contracts intacto, pausa compartida, preflight Exness
+
+- `runtime/paper_contracts.py` vuelve a ser byte-idéntico a `main`. `runtime/instruments.py` es una copia aparte de `paper_instruments` para el runner Exness. `test_phase8_p4b.py` deja de ver un diff de ese archivo desde `979e1e6`.
+- `runtime/symbol_pause.py` queda como helper vivo (scheduler, ciclo, panel). No se puede borrar.
+- Con `AI_FLOOR_BROKER=exness` el preflight de `runtime/cloud.py` no exige una fila en `paper_accounts`. Sin esa clave el resume sigue bloqueado.
+- Un ciclo `COMPLETED` / `EXNESS` entra en el resumen diario y el panel lo muestra como «Exness», sin marcarlo fallido.
+- Sin merge, sin deploy, sin cambio de `render.yaml`, env, estrategia ni frenos.
+
+## 2026-12-12 — inventario A-7 y el ciclo Exness ya no carga el motor PAPER
+
+- Con `AI_FLOOR_BROKER=exness`, importar `runtime.cloud` y `runtime.service`, construir `OperationalRuntime` y dar un tick no carga `execution.paper_broker`, `runtime.paper_contracts`, `execution.pending_order_gate` ni `execution.position_catch_up`. El tick sigue en sesión, reclama el slot y llama a `on_cycle` → `manage`. La instantánea del escritorio se guarda sin pasar por el broker simulado.
+- El arranque Exness no crea cuenta PAPER ni importa `opposite_policy` (esa cadena carga `PaperBroker`). Si el broker no es Exness, el arranque y el ciclo PAPER quedan igual.
+- `paper_instruments()` pasa a `runtime/instruments.py`. `runtime/paper_contracts.py` lo reexporta. `runtime/cloud_runner.py` importa el módulo nuevo.
+- Se borra `execution/paper_broker_adapter.py` y `test_broker_paper_adapter.py`. Nadie del runtime lo importaba. `test_broker_wiring.py` sigue prohibiendo el nombre.
+- `render.yaml` no cambia: el servicio sigue llamándose `ai-market-system-paper` y el disco `paper-state`. Sin merge, sin deploy, sin cambio de env, estrategia, frenos ni órdenes Exness.
+- Inventario: `docs/a7_paper_removal_inventory.md`. Prueba: `test_a7_paper_removed.py`.
+
 ## 2026-12-12 — base diaria, P/L del ciclo y libro de madrugada (v2)
 
 - `AI_FLOOR_EXNESS_DAILY_BASE=1` (apagado por defecto). Si el estado del día está vacío, la base sale del balance real en el corte de las 17:00 ET: balance actual menos el P/L neto de los deals cerrados (profit, commission y swap) menos las transferencias confirmadas desde ese corte. Un reinicio a mitad del día no copia el equity de ese momento. Si la lectura falla, queda truncada a 8 páginas o está en espera de 60 s, no se escribe la base. La caída máxima se evalúa igual contra el equity y aplana si se cruza. Con la flag apagada el freno sigue usando el equity de la primera evaluación y no pide deals.
@@ -157,7 +183,6 @@
 - Con la bandera apagada no se publica señal, no hay selector ni botón, y el POST de cierre responde 404. La ruta de la cuenta 1 responde 403 sin abrir su base.
 - La cuenta 2 pinta Balance, Equity, P/L de hoy, Día del ciclo y Operaciones, y además MODO Manual. «Cerrar ahora» queda desactivado en vuelo y luego muestra precio y P/L, o el error del bróker. El historial añade Motivo (`sl`, `tp`, `time`, `manual`). La comparación cuenta los cierres `manual` y su P/L frente al que sale de escalar ese P/L al precio del cierre del programa, si ese precio existe.
 - Al parar la cuenta 2, la posición abierta se aplana solo si el operador marcó `cuenta2_operator_stop`. Un SIGTERM de deploy no aplana. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` lo impide igual. El hijo usa su propia sesión y su propio fichero. No hay deploy y no se enciende antes del 16 dic 2026.
-
 
 ## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
 
