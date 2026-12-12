@@ -405,6 +405,28 @@ class TransferDetectTests(unittest.TestCase):
         self.assertTrue(status.entry_allowed)
         self.assertFalse(status.flatten)
 
+    def test_late_trade_deal_clears_the_notice_without_a_transfer(self):
+        """A close that hits the balance before its deal must not lock entries once the deal arrives."""
+        for profit, balance in (("80", Decimal("31080")), ("-80", Decimal("30920"))):
+            brakes = _brakes()
+            brakes.note_balance(BASE, _src([], T0), T0)
+            with self.assertLogs("ai_floor.exness", level="INFO") as first:
+                brakes.note_balance(balance, _src([], T0 + timedelta(seconds=5)), T0 + timedelta(seconds=5))
+            self.assertTrue(any("TRANSFER_UNRECONCILED" in line for line in first.output))
+            self.assertEqual(brakes.entry_block_reason(), "balance_unreconciled")
+            late = _deal(T0 + timedelta(seconds=3), profit)
+            late["deal_id"] = f"trade{profit}"
+            with self.assertLogs("ai_floor.exness", level="INFO") as second:
+                found = brakes.note_balance(
+                    balance, _src([late], T0 + timedelta(seconds=10)), T0 + timedelta(seconds=10))
+            self.assertIsNone(found)
+            self.assertTrue(any("TRANSFER_UNRECONCILED_CLEARED" in line for line in second.output))
+            self.assertFalse(any("TRANSFER_RECONCILED" in line for line in second.output))
+            self.assertIsNone(brakes.entry_block_reason())
+            self.assertEqual(brakes._net_transfers(DAY_TRANSFERS_FLAG), Decimal(0))
+            status = brakes.evaluate(balance, "USC", T0 + timedelta(seconds=11))
+            self.assertFalse(status.flatten)
+
 
 if __name__ == "__main__":
     unittest.main()

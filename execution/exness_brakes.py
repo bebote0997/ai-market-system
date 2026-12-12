@@ -474,7 +474,8 @@ class ExnessBrakes:
 
         Only an explicit cash deal is a transfer. A jump with no cash deal stays in P/L,
         raises a notice and blocks new entries. It does not close a position or move SL/TP.
-        A later cash deal for that amount reconciles it. A drop with no cash deal is a loss.
+        A later cash deal for that amount is a transfer. A later trade deal for that
+        amount only clears the notice. A drop with no cash deal is a loss.
         """
         if not transfer_detect_enabled():
             return None
@@ -495,6 +496,10 @@ class ExnessBrakes:
             return None
         trading, cash, ids = _window_sums(source.deals, start, now, set(self._seen_deals()))
         change = balance - previous_balance
+        # The balance already moved. A trade deal that was late explains that jump.
+        if abs(change) <= CASH_TOLERANCE and self._clear_late_trade(source.deals, now):
+            self._close_window(balance, now, ids)
+            return None
         # The book has not caught up with a trading loss yet. Keep the window open.
         if trading < 0 and change > trading and change < TRANSFER_MIN:
             return None
@@ -519,7 +524,7 @@ class ExnessBrakes:
             self._close_window(balance, now, ids)
             return cash
         if abs(moved) >= TRANSFER_MIN:
-            self._note_jump(moved, now)
+            self._note_jump(moved, now, start)
             LOG.info("component=exness event=TRANSFER_UNRECONCILED amount=%s", format(moved, "f"))
             self._close_window(balance, now, ids)
             return None
@@ -572,22 +577,69 @@ class ExnessBrakes:
             credit = Decimal(0)
         return credit, naked
 
-    def _write_notice(self, credit, naked, now):
+    def _notice_since(self):
+        try:
+            raw = self._store.get_flag(NOTICE_FLAG)
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(raw, str) or not raw.startswith("{"):
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        return _stamp(parsed.get("since"))
+
+    def _write_notice(self, credit, naked, now, since=None):
         if credit == 0 and naked == 0:
             self._store.set_flag(NOTICE_FLAG, None)
             return
+        stamp = since if isinstance(since, datetime) else (self._notice_since() or now)
         self._store.set_flag(NOTICE_FLAG, json.dumps(
             {"credit": format(credit, "f"), "naked_loss": format(naked, "f"),
-             "at": now.astimezone(timezone.utc).isoformat()},
+             "at": now.astimezone(timezone.utc).isoformat(),
+             "since": stamp.astimezone(timezone.utc).isoformat()},
             separators=(",", ":")))
 
-    def _note_jump(self, moved, now):
+    def _note_jump(self, moved, now, since):
         credit, naked = self._notice_parts()
         if moved > 0:
             credit += moved
         else:
             naked += abs(moved)
-        self._write_notice(credit, naked, now)
+        self._write_notice(credit, naked, now, since=self._notice_since() or since)
+
+    def _clear_late_trade(self, deals, now):
+        """A trade deal, not a cash deal, explains the open jump. P/L stays trading P/L."""
+        credit, naked = self._notice_parts()
+        since = self._notice_since()
+        if since is None or (credit == 0 and naked == 0):
+            return False
+        seen = set(self._seen_deals())
+        for deal in deals or ():
+            if not isinstance(deal, dict) or _is_cash(deal):
+                continue
+            stamp = _stamp(deal.get("event_time") or deal.get("create_time"))
+            if stamp is None or stamp < since or stamp > now:
+                continue
+            ident = _deal_id(deal)
+            if ident in seen:
+                continue
+            amount = _leg(deal, "profit") + _leg(deal, "swap") + _leg(deal, "commission")
+            if credit > 0 and abs(amount - credit) <= CASH_TOLERANCE:
+                credit = Decimal(0)
+            elif naked > 0 and abs(amount + naked) <= CASH_TOLERANCE:
+                naked = Decimal(0)
+            else:
+                continue
+            self._remember_deals([ident])
+            self._write_notice(credit, naked, now)
+            LOG.info("component=exness event=TRANSFER_UNRECONCILED_CLEARED reason=late_trade amount=%s",
+                     format(amount, "f"))
+            return True
+        return False
 
     def _cash_explains_notice(self, cash):
         credit, naked = self._notice_parts()
