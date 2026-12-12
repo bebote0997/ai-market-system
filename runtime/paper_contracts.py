@@ -1,19 +1,15 @@
-"""User-approved internal PAPER units; these are not real broker contracts."""
+"""User-approved internal PAPER units; these are not real broker contracts.
+
+``paper_instruments`` lives in ``runtime.instruments`` so the Exness runner can build
+the same specs without importing this module.
+"""
 from dataclasses import replace
 from decimal import Decimal, ROUND_FLOOR
 import math
 
-from core.contracts import InstrumentSpec
+from runtime.instruments import paper_instruments
 
-
-def paper_instruments():
-    """Prices remain observed USD/unit; quantities never convert to lots."""
-    return {
-        'XAUUSD': InstrumentSpec('XAUUSD', 'metals', 'XAU/USD', 'UTC',
-                                 .01, .001, 1.0, ('1h', '15m', '5m')),
-        'EURUSD': InstrumentSpec('EURUSD', 'forex', 'EUR/USD', 'UTC',
-                                 .00001, 1.0, 1.0, ('1h', '15m', '5m')),
-    }
+__all__ = ("paper_instruments", "apply_paper_quantity_increment")
 
 
 def apply_paper_quantity_increment(report, instrument):
