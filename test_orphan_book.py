@@ -8,11 +8,9 @@ import tempfile
 import unittest
 
 from execution.exness_transport import Position
-from execution.live_book import live_open_positions
 from execution.manual_close import drain_one, open_tickets
 from execution.session_combo import FIX_HOLD, fix_key
 from test_session_combo import bar, lon, world
-from ui.liquid.close_feed import decide
 
 
 def _unknown(lots="0.96"):
@@ -21,6 +19,12 @@ def _unknown(lots="0.96"):
 
 def _closes(fake):
     return [command.position_ref for command in fake.commands if command.kind == "CLOSE"]
+
+
+def _on(broker, close=False):
+    broker._env["AI_FLOOR_ORPHAN_RECONCILE"] = "1"
+    if close:
+        broker._env["AI_FLOOR_ORPHAN_AUTOCLOSE"] = "1"
 
 
 class _Row:
@@ -53,7 +57,8 @@ class OrphanBookTests(unittest.TestCase):
             bar(at.replace(hour=15, minute=45), "1.25200", "1.25220", "1.24780", "1.25000", "GBPUSD"),
             bar(at.replace(hour=15, minute=55), "1.25000", "1.25000", "1.24780", "1.24800", "GBPUSD"),
         ]
-        clock, fake, _broker, combo = world(at)
+        clock, fake, broker, combo = world(at)
+        _on(broker)
         fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
 
         def send(_day, symbol, side, entry, stop, target, _client_id):
@@ -91,7 +96,8 @@ class OrphanBookTests(unittest.TestCase):
 
     def test_orphan_without_comment_is_adopted_when_safe_and_closed_when_unmatchable(self):
         at = lon(2026, 12, 10, 16, 2)
-        clock, fake, _broker, combo = world(at)
+        clock, fake, broker, combo = world(at)
+        _on(broker)
         fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
         fake.set_flag(fix_key(at.date()), json.dumps({
             "status": "cancelled", "exited": False, "symbol": "GBPUSD", "side": "LONG",
@@ -114,38 +120,12 @@ class OrphanBookTests(unittest.TestCase):
         self.assertEqual(_closes(fake), ["730507"])
         self.assertEqual(fake.positions, [])
 
-        clock, fake, broker, combo = world(at)
-        alerts = []
-        broker._on_alert = lambda kind, detail: alerts.append(
-            (kind, detail.get("severity"), detail.get("reason"), detail.get("ticket")))
-        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
-        fake.set_flag(fix_key(at.date()), json.dumps({
-            "status": "submitted", "exited": False, "symbol": "GBPUSD", "side": "LONG",
-            "client_id": "combo-fix-2026-12-10-GBPUSD", "volume": "0.96", "position_id": None,
-            "opened_at": at.isoformat(), "exit_at": (at + FIX_HOLD).isoformat()}))
-        fake.positions = [
-            Position("730599", "GBPUSD", "LONG", Decimal("0.10"), Decimal("1.24800"),
-                     comment="", opened_at=at),
-            Position("730600", "GBPUSD", "LONG", Decimal("0.10"), Decimal("1.24800"),
-                     comment="desk-note", opened_at=at),
-        ]
-        with self.assertLogs("ai_floor.session_combo", level=logging.INFO) as logs:
-            combo.tick(at, [])
-        self.assertEqual(_closes(fake), ["730599"])
-        self.assertEqual([row.ticket for row in fake.positions], ["730600"])
-        self.assertIn(("EXNESS_ORPHAN_POSITION", "HIGH", "unlinked", "730599"), alerts)
-        self.assertIn("event=EXNESS_ORPHAN_POSITION", "\n".join(logs.output))
-        self.assertEqual(json.loads(fake.get_flag(fix_key(at.date())))["status"], "submitted")
-        combo.tick(at, [])
-        self.assertEqual(alerts.count(("EXNESS_ORPHAN_POSITION", "HIGH", "unlinked", "730599")), 1)
-        self.assertEqual(_closes(fake), ["730599"])
-        self.assertEqual([row.ticket for row in fake.positions], ["730600"])
-
     def test_enter_shared_adopts_and_closes_ack_unconfirmed_orphan(self):
         """Cuenta 2 uses enter_shared. A later done flag does not hide the live ticket."""
         at = lon(2026, 12, 10, 16, 2)
         opened = at - timedelta(seconds=12)
-        clock, fake, _broker, combo = world(at)
+        clock, fake, broker, combo = world(at)
+        _on(broker)
         fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
         combo._send = lambda *_args: _unknown()
         signal = {"action": "enter", "kind": "fix", "symbol": "GBPUSD", "side": "LONG",
@@ -176,34 +156,224 @@ class OrphanBookTests(unittest.TestCase):
         self.assertEqual(fake.positions, [])
         self.assertEqual(json.loads(fake.get_flag(fix_key(at.date())))["status"], "done")
 
-    def test_open_tickets_lists_exness_book_without_combo_flag_and_closes_only_that_ticket(self):
+    def test_manual_010_lot_is_not_closed(self):
+        """A 0.10 lot manual GBPUSD 30s after the 0.96 leg is not the fill."""
+        at = lon(2026, 12, 10, 16, 2)
+        later = at + timedelta(seconds=30)
+        clock, fake, broker, combo = world(at)
+        _on(broker, close=True)
+        alerts = []
+        broker._on_alert = lambda kind, detail: alerts.append(kind)
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), later, symbol="GBPUSD")
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), later)
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "submitted", "exited": False, "symbol": "GBPUSD", "side": "LONG",
+            "client_id": "combo-fix-2026-12-10-GBPUSD", "volume": "0.96", "position_id": None,
+            "opened_at": at.isoformat(), "exit_at": (at + FIX_HOLD).isoformat()}))
+        manual = Position("730599", "GBPUSD", "LONG", Decimal("0.10"), Decimal("1.24800"),
+                          comment="", opened_at=later)
+        desk = Position("730600", "GBPUSD", "LONG", Decimal("0.10"), Decimal("1.24800"),
+                        comment="desk-note", opened_at=later)
+        fake.positions = [manual, desk]
+        clock.at = later
+        combo.tick(clock.at, [])
+        self.assertEqual(_closes(fake), [])
+        self.assertEqual([row.ticket for row in fake.positions], ["730599", "730600"])
+        self.assertEqual(manual.volume, Decimal("0.10"))
+        self.assertNotIn("EXNESS_ORPHAN_POSITION", alerts)
+        self.assertEqual(json.loads(fake.get_flag(fix_key(at.date())))["status"], "submitted")
+
+    def test_ambiguous_twins_alert_and_close_nothing(self):
+        at = lon(2026, 12, 10, 16, 2)
+        _clock, fake, broker, combo = world(at)
+        _on(broker, close=True)
+        alerts = []
+        broker._on_alert = lambda kind, detail: alerts.append(
+            (kind, detail.get("severity"), detail.get("reason")))
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "submitted", "exited": False, "symbol": "GBPUSD", "side": "LONG",
+            "client_id": "combo-fix-2026-12-10-GBPUSD", "volume": "0.96", "position_id": None,
+            "opened_at": at.isoformat(), "exit_at": (at + FIX_HOLD).isoformat()}))
+        fake.positions = [
+            Position("730507", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                     comment="", opened_at=at),
+            Position("730508", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                     comment="", opened_at=at),
+        ]
+        with self.assertLogs("ai_floor.session_combo", level=logging.INFO) as logs:
+            combo.tick(at, [])
+        self.assertEqual(_closes(fake), [])
+        self.assertEqual([row.ticket for row in fake.positions], ["730507", "730508"])
+        self.assertIn(("EXNESS_ORPHAN_POSITION", "HIGH", "ambiguous"), alerts)
+        self.assertIn("event=EXNESS_ORPHAN_POSITION", "\n".join(logs.output))
+        self.assertEqual(json.loads(fake.get_flag(fix_key(at.date())))["status"], "submitted")
+        combo.tick(at, [])
+        self.assertEqual(alerts.count(("EXNESS_ORPHAN_POSITION", "HIGH", "ambiguous")), 1)
+        self.assertEqual(_closes(fake), [])
+
+    def test_orphan_flags_off_do_not_auto_close(self):
+        at = lon(2026, 12, 10, 16, 2)
+        _clock, fake, broker, combo = world(at)
+        self.assertNotIn("AI_FLOOR_ORPHAN_AUTOCLOSE", broker._env)
+        self.assertNotIn("AI_FLOOR_ORPHAN_RECONCILE", broker._env)
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "submitted", "exited": False, "symbol": "GBPUSD", "side": "LONG",
+            "volume": "0.96", "position_id": "111", "opened_at": at.isoformat(),
+            "exit_at": (at + FIX_HOLD).isoformat()}))
+        fake.positions = [
+            Position("111", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                     comment="combo-fix-2026-12-10-GBPUSD", opened_at=at),
+            Position("222", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                     comment="", opened_at=at),
+            Position("730599", "GBPUSD", "LONG", Decimal("0.10"), Decimal("1.24800"),
+                     comment="", opened_at=at),
+        ]
+        combo.tick(at, [])
+        self.assertEqual(_closes(fake), [])
+        self.assertEqual({row.ticket for row in fake.positions}, {"111", "222", "730599"})
+
+    def test_close_unlinked_stops_after_three_attempts(self):
+        from execution.exness_transport import CommandResult, FakeExnessTransport
+        at = lon(2026, 12, 10, 16, 2)
+
+        class RejectClose(FakeExnessTransport):
+            def submit(self, command):
+                if command.kind == "CLOSE":
+                    self.commands.append(command)
+                    return CommandResult("REJECTED", command.idempotency_key, None, "rejected")
+                return super().submit(command)
+
+        clock, fake, broker, combo = world(at, transport=RejectClose())
+        _on(broker, close=True)
+        alerts = []
+        broker._on_alert = lambda kind, detail: alerts.append(detail.get("reason"))
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "submitted", "exited": False, "symbol": "GBPUSD", "side": "LONG",
+            "volume": "0.96", "position_id": "111", "opened_at": at.isoformat(),
+            "exit_at": (at + FIX_HOLD).isoformat()}))
+        fake.positions = [
+            Position("111", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                     comment="combo-fix-2026-12-10-GBPUSD", opened_at=at),
+            Position("222", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+                     comment="", opened_at=at),
+        ]
+        for _step in range(4):
+            combo.tick(at, [])
+        self.assertEqual(_closes(fake), ["222", "222", "222"])
+        self.assertIn("close_exhausted", alerts)
+        self.assertEqual({row.ticket for row in fake.positions}, {"111", "222"})
+
+    def test_truncated_combo_comment_is_adopted_when_the_book_matches(self):
+        at = lon(2026, 12, 10, 16, 2)
+        _clock, fake, broker, combo = world(at)
+        _on(broker)
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
+        fake.set_flag(fix_key(at.date()), json.dumps({
+            "status": "submitted", "exited": False, "symbol": "GBPUSD", "side": "LONG",
+            "client_id": "combo-fix-2026-12-10-GBPUSD", "volume": "0.96", "position_id": None,
+            "opened_at": at.isoformat(), "exit_at": (at + FIX_HOLD).isoformat(),
+            "stop": "1.24500", "target": "1.25400"}))
+        fake.positions = [Position(
+            "730507", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"),
+            Decimal("1.24500"), Decimal("1.25400"), comment="combo-fi", opened_at=at)]
+        combo.tick(at, [])
+        saved = json.loads(fake.get_flag(fix_key(at.date())))
+        self.assertEqual(saved["status"], "filled")
+        self.assertEqual(saved["position_id"], "730507")
+        self.assertEqual(_closes(fake), [])
+
+    def test_middleware_accepts_published_book_without_source(self):
+        """The ASGI route reads the published tickets. No ``source=`` is passed."""
+        import asyncio
+        import os
+        import time
+        from unittest.mock import patch
+        from execution.exness_brakes import SqliteFlags
+        from execution.live_book import publish_open_tickets
+        from ui.auth import REMEMBER_COOKIE, issue_remember_token
+        from ui.liquid.close_feed import CloseFeedMiddleware
+
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "cuenta2.db"
+            cuenta1 = Path(folder) / "cuenta1.db"
+            cuenta2 = Path(folder) / "cuenta2.db"
+            store1 = SqliteFlags(cuenta1)
+            store2 = SqliteFlags(cuenta2)
+            self.assertTrue(publish_open_tickets(store1, [_Row("730507")]))
+            self.assertFalse(publish_open_tickets(store1, [_Row("730507")]))
+            self.assertTrue(publish_open_tickets(store2, [_Row("730508"), _Row("730510")]))
             env = {
-                "AI_FLOOR_ACCOUNT_ROLE": "cuenta2",
                 "AI_FLOOR_ACCOUNT_2_ENABLED": "1",
-                "AI_FLOOR_EXNESS_STATE_DB_PATH": str(path),
+                "AI_FLOOR_EXNESS_STATE_DB_PATH": str(cuenta1),
+                "AI_FLOOR_EXNESS_STATE_DB_PATH_2": str(cuenta2),
                 "AI_FLOOR_DASHBOARD_PASSWORD": "fixture-password-ok",
             }
-            book = _Book([_Row("730507", "GBPUSD", "LONG"), _Row("730508", "EURUSD", "SHORT")])
-            self.assertEqual(live_open_positions(book), book.positions)
-            self.assertEqual(open_tickets(env), set())
-            self.assertEqual(open_tickets(env, book), {"730507", "730508"})
-            import time
-            from ui.auth import REMEMBER_COOKIE, issue_remember_token
             token = issue_remember_token("fixture-password-ok", int(time.time()))
             headers = [(b"cookie", f"{REMEMBER_COOKIE}={token}".encode()), (b"x-floor-action", b"cerrar")]
-            body = json.dumps({"confirm": "CERRAR", "ticket": "730507", "request_id": "a" * 32}).encode()
-            status, payload = decide("POST", "/cuentas/cuenta2/cierres", body, env, headers, source=book)
+
+            def post(path, ticket, request_id):
+                body = json.dumps({"confirm": "CERRAR", "ticket": ticket, "request_id": request_id}).encode()
+
+                async def receive():
+                    return {"type": "http.request", "body": body, "more_body": False}
+
+                sent = []
+
+                async def send(message):
+                    sent.append(message)
+
+                async def app(_scope, _receive, _send):
+                    raise AssertionError("the close route must not fall through")
+
+                scope = {"type": "http", "method": "POST", "path": path, "headers": headers,
+                         "query_string": b""}
+                with patch.dict(os.environ, env, clear=False):
+                    asyncio.run(CloseFeedMiddleware(app)(scope, receive, send))
+                raw = sent[-1]["body"]
+                return sent[0]["status"], json.loads(raw.decode("utf-8"))
+
+            status, payload = post("/cuentas/cuenta2/cierres", "730508", "a" * 32)
             self.assertEqual((status, payload["status"]), (202, "queued"))
-            other = json.dumps({"confirm": "CERRAR", "ticket": "730509", "request_id": "b" * 32}).encode()
-            missing, detail = decide("POST", "/cuentas/cuenta2/cierres", other, env, headers, source=book)
+            missing, detail = post("/cuentas/cuenta2/cierres", "730509", "b" * 32)
             self.assertEqual((missing, detail["error"]), (404, "ticket_not_open"))
-            closed = drain_one(env, book)
+            one, one_body = post("/cuentas/cuenta1/cierres", "730507", "c" * 32)
+            self.assertEqual((one, one_body["status"]), (202, "queued"))
+            crossed, crossed_body = post("/cuentas/cuenta1/cierres", "730508", "d" * 32)
+            self.assertEqual((crossed, crossed_body["error"]), (404, "ticket_not_open"))
+            book = _Book([_Row("730508"), _Row("730510")])
+            closed = drain_one(env, book, cuenta="cuenta2")
             self.assertEqual(closed["status"], "closed")
-            self.assertEqual(book.closed, ["730507"])
-            self.assertEqual([row.ticket for row in book.open_trades()], ["730508"])
-            self.assertEqual(open_tickets(env, book), {"730508"})
+            self.assertEqual(book.closed, ["730508"])
+            self.assertEqual([row.ticket for row in book.open_trades()], ["730510"])
+            self.assertTrue(publish_open_tickets(store2, book.open_trades()))
+            self.assertFalse(publish_open_tickets(store2, book.open_trades()))
+            self.assertEqual(open_tickets(env, cuenta="cuenta2"), {"730510"})
+            self.assertEqual(open_tickets(env, cuenta="cuenta1"), {"730507"})
+
+
+    def test_manage_publishes_tickets_once_per_change(self):
+        from test_exness_m5 import armed, session
+        at = lon(2026, 12, 10, 12, 0)
+        clock, fake, live = session(at, armed(**{"AI_FLOOR_EXNESS_M5_FEED": "0"}))
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), at, symbol="GBPUSD")
+        fake.positions = [Position("730507", "GBPUSD", "LONG", Decimal("0.96"), Decimal("1.24800"), comment="")]
+        live.manage(at)
+        self.assertEqual(json.loads(fake.get_flag("exness_open_tickets")), ["730507"])
+        writes = []
+        original = fake.set_flag
+
+        def counted(key, value):
+            if key == "exness_open_tickets":
+                writes.append(value)
+            return original(key, value)
+
+        fake.set_flag = counted
+        clock.at = at + timedelta(seconds=31)
+        fake.push_tick(Decimal("1.24790"), Decimal("1.24800"), clock.at, symbol="GBPUSD")
+        live.manage(clock.at)
+        self.assertEqual(writes, [])
 
 
 def datetime_from(value):

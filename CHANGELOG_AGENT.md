@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-12 — el libro publicado entra al HTTP, y el cierre huérfano queda apagado
+
+- Cada cuenta copia sus tickets abiertos a `exness_open_tickets` solo cuando el conjunto cambia. El POST de cierre lee esa copia, sin un broker en el panel. Cuenta 1 y cuenta 2 usan cada una su fichero. Un ticket que no está publicado responde 404. El cierre es solo el ticket pedido.
+- `AI_FLOOR_ORPHAN_RECONCILE` y `AI_FLOOR_ORPHAN_AUTOCLOSE` están apagados salvo que valgan exactamente `1`. Apagados no hay cierre automático de huérfanas. Encendido, hace falta el mismo volumen (medio paso de lote): un 0.10 no se toca si la pata es 0.96. Dos candidatos iguales avisan y no cierran ninguno. Un comentario `combo-f` / `combo-fi` no se trata como ajeno. El cierre automático para a los tres intentos.
+- Sin merge y sin deploy.
+
+
 ## 2026-12-12 — el libro de Exness adopta la posición huérfana y «Cerrar ahora» la ve
 
 - Cada ciclo lee el libro abierto de Exness. Una posición se liga a la pata por símbolo, lado, volumen y hora, aunque no haya comentario y aunque la pata haya quedado `submitted` (`ack_unconfirmed`), `done`, `skipped` o `cancelled` dentro de su ventana. `submitted` no cierra la salida. La cuenta 2 (`enter_shared`) usa el mismo camino.

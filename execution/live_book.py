@@ -2,8 +2,18 @@
 
 The book is the source of truth. Combo flags and order comments are not.
 ``live_open_positions`` is the only reader the session reconciler and the
-manual-close list share.
+manual-close list share. The runner publishes the open ticket ids into the
+account flag store; the HTTP panel reads that copy and does not call the broker.
 """
+from decimal import Decimal
+import json
+import re
+
+
+OPEN_BOOK_FLAG = "exness_open_tickets"
+LOT_STEP = Decimal("0.01")
+_TICKET = re.compile(r"^[0-9]{1,20}$")
+_COMBO_IDS = ("combo-fix-", "combo-lon-")
 
 
 def row_field(row, name):
@@ -23,16 +33,83 @@ def position_ticket(row):
     return str(raw).strip()
 
 
+def combo_comment(text):
+    """True for a combo client id, including one truncated to ``combo-f`` or ``combo-fi``.
+
+    A blank comment is not a combo id. ``desk-note`` is not one either.
+    """
+    text = str(text or "").strip()
+    if not text.startswith("combo-"):
+        return False
+    for full in _COMBO_IDS:
+        if text.startswith(full) or full.startswith(text):
+            return True
+    return False
+
+
 def explicit_non_combo(row):
     """True when the comment names something other than a combo client id.
 
     A blank comment is not this exclusion: the 10 Dec fill had none.
-    ``desk-note``, ``manual`` and ``other-desk`` are. Those positions stay.
+    A truncated ``combo-f`` / ``combo-fi`` stays eligible for a symbol, side,
+    volume and time match. ``desk-note``, ``manual`` and ``other-desk`` stay out.
     """
     text = str(row_field(row, "comment") or "").strip()
     if not text:
         return False
-    return not (text.startswith("combo-fix-") or text.startswith("combo-lon-"))
+    return not combo_comment(text)
+
+
+def volumes_match(wanted, have, step=None):
+    """Same lot size, allowing at most half a volume step of rounding.
+
+    ``0.96`` does not match ``0.10``. The default step is one FX lot step.
+    """
+    if not isinstance(wanted, Decimal) or not isinstance(have, Decimal):
+        return False
+    if not wanted.is_finite() or not have.is_finite():
+        return False
+    size = step if isinstance(step, Decimal) and step.is_finite() and step > 0 else LOT_STEP
+    return abs(wanted - have) <= size / 2
+
+
+def publish_open_tickets(store, rows):
+    """Store the open ticket ids. No write when the set is unchanged.
+
+    Returns True only when the flag value changed. A failed store is False.
+    """
+    if store is None:
+        return False
+    found = []
+    for row in rows or ():
+        ticket = position_ticket(row)
+        if _TICKET.fullmatch(ticket):
+            found.append(ticket)
+    payload = json.dumps(sorted(set(found)), separators=(",", ":"))
+    try:
+        prior = store.get_flag(OPEN_BOOK_FLAG)
+    except Exception:  # noqa: BLE001
+        return False
+    if prior == payload:
+        return False
+    try:
+        store.set_flag(OPEN_BOOK_FLAG, payload)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def tickets_from_published(raw):
+    """Ticket ids previously published by ``publish_open_tickets``. Digits only."""
+    if not isinstance(raw, str) or not raw.startswith("["):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if _TICKET.fullmatch(str(item or ""))]
 
 
 def live_open_positions(source):

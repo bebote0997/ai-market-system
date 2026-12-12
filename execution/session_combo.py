@@ -20,14 +20,16 @@ the lesser of 1% and $5 at that distance, the trade is not sent.
 
 An HTTP 200/202 from Exness is ``UNKNOWN`` (the body is an ack, not a fill). That ack is not a skip: the
 position is read again until it is visible, and only then is the leg ``filled``. Until that read confirms
-it, the leg stays ``submitted`` and nothing is logged as ``SIZE_SKIP`` or unfilled. ``submitted`` after
-``ack_unconfirmed`` is not terminal for exits: every tick reads the live book again until the position
-is adopted or the book shows it gone. If the book already shows that fill, the leg stays ``filled`` with
-its id and exit time: it is not put back to ``armed``. A match is symbol, side, volume and open time.
-The comment is not required. A ``done`` / ``skipped`` / ``cancelled`` leg inside its session window can
-still take that fill. A position with a non-combo comment (``desk-note``, ``manual``, ``other-desk``) is
-left alone. An empty-comment position that cannot be linked to the unconfirmed attempt is closed and
-alerted. A ``False`` return from ``_commit`` always logs ``COMMIT_ABORTED`` and a reason. A position that
+it, the leg stays ``submitted`` and nothing is logged as ``SIZE_SKIP`` or unfilled. With
+``AI_FLOOR_ORPHAN_RECONCILE`` exactly ``1``, ``submitted`` after ``ack_unconfirmed`` is not terminal
+for exits: the live book is read again and a single symbol, side, volume and open-time match is adopted,
+including a ``done`` / ``skipped`` / ``cancelled`` leg inside its session window. Volume must agree
+within half a lot step. Two matches alert and close nothing. A non-combo comment is left alone. A
+truncated ``combo-f`` / ``combo-fi`` can still match. ``AI_FLOOR_ORPHAN_AUTOCLOSE`` exactly ``1`` may
+close one unlinked ticket that does match the volume, at most three times. Both flags are off otherwise,
+and then this path sends no close. If the book already shows that fill, the leg stays ``filled`` with
+its id and exit time: it is not put back to ``armed``. A ``False`` return from ``_commit`` always logs
+``COMMIT_ABORTED`` and a reason. A position that
 is open still gets an ``sltp`` order when its stop (and take-profit, when the leg has one) is missing,
 even if the position id was not stored. The 11:00 ET exit closes the live ticket, including when
 ``combo_lon`` has no id. If that path did not close, ``_close_london_by_book`` reads the broker book and
@@ -42,7 +44,7 @@ import time as time_mod
 from zoneinfo import ZoneInfo
 
 from execution.exness_sizing import RISK_FRACTION_CAP, account_risk_cap, capped_lots
-from execution.live_book import explicit_non_combo, live_open_positions, position_ticket, row_field
+from execution.live_book import explicit_non_combo, live_open_positions, position_ticket, row_field, volumes_match
 
 
 LOG = logging.getLogger("ai_floor.session_combo")
@@ -50,6 +52,10 @@ NY = ZoneInfo("America/New_York")
 LONDON = ZoneInfo("Europe/London")
 FLAG = "AI_FLOOR_SESSION_COMBO"
 BROKER_FLAG = "AI_FLOOR_BROKER"
+# Both off unless the value is exactly ``1``. Off keeps the pre-reconcile book path.
+ORPHAN_RECONCILE_FLAG = "AI_FLOOR_ORPHAN_RECONCILE"
+ORPHAN_AUTOCLOSE_FLAG = "AI_FLOOR_ORPHAN_AUTOCLOSE"
+_ORPHAN_CLOSE_CAP = 3
 FIX_PIPS = Decimal("15")
 FIX_SL_PIPS = Decimal("30")
 FIX_HOLD = timedelta(minutes=30)
@@ -74,6 +80,16 @@ MIN_RANGE_BARS = 3
 
 def combo_enabled(env):
     return env.get(FLAG) == "1" and str(env.get(BROKER_FLAG) or "").strip().lower() == "exness"
+
+
+def orphan_reconcile_enabled(env):
+    """Exact ``1`` links a live book position onto a leg. Anything else is off."""
+    return isinstance(env, dict) and env.get(ORPHAN_RECONCILE_FLAG) == "1"
+
+
+def orphan_autoclose_enabled(env):
+    """Exact ``1`` may close one unlinked ticket. Off never sends that close."""
+    return isinstance(env, dict) and env.get(ORPHAN_AUTOCLOSE_FLAG) == "1"
 
 
 def entry_window(at):
@@ -413,11 +429,11 @@ def _combo_binding(comment, row, state=None):
 
 
 def _volume_equal(state, row):
-    """True when both sides have a volume and they are the same lot size."""
+    """True when both sides have a volume and they agree within half a lot step."""
     wanted = _as_decimal(state.get("volume") if isinstance(state, dict) else None)
     raw = row_field(row, "volume")
     have = raw if isinstance(raw, Decimal) else _as_decimal(raw)
-    return wanted is not None and have is not None and have == wanted
+    return volumes_match(wanted, have)
 
 
 def _near_leg_time(state, row):
@@ -493,6 +509,7 @@ class SessionCombo:
         self._overdue_track = {}
         self._exit_unknown_seen = set()
         self._orphan_alerted = set()
+        self._orphan_attempts = {}
         self._sleep = time_mod.sleep if sleep is None else sleep
 
     def tick(self, at, bars):
@@ -846,8 +863,15 @@ class SessionCombo:
         _log("COMMIT_ABORTED", reason=reason, symbol=symbol)
         return False
 
+    def _orphan_env(self):
+        env = getattr(self._broker, "_env", None)
+        return env if isinstance(env, dict) else {}
+
     def _held_on_book(self, state):
-        """The live book, not the comment. One symbol/side/volume/time match, or the client id."""
+        """Comment match, then one symbol/side/volume/time match when reconcile is on.
+
+        Two economic matches are not a link. The flag off leaves only the comment.
+        """
         trades = live_open_positions(self._broker)
         if not trades:
             return None
@@ -856,6 +880,8 @@ class SessionCombo:
             for row in trades:
                 if str(row_field(row, "comment") or "") == client:
                     return row
+        if not orphan_reconcile_enabled(self._orphan_env()):
+            return None
         matches = [row for row in trades if _position_matches_leg(state, row)]
         if len(matches) == 1:
             return matches[0]
@@ -1270,13 +1296,18 @@ class SessionCombo:
             _log("DESK_REFRESH", reason="failed")
 
     def _reconcile_live_book(self, at):
-        """Every tick: link or close what the Exness book actually holds.
+        """Link or close from the live book. Both switches are off unless exactly ``1``.
 
-        Independent of the leg status and of the comment. A non-combo comment
-        is the existing exclusion and is not touched. ``submitted`` after an
-        unconfirmed ack stays open to this read.
+        Off does not read the book for this path and does not send a close.
+        A non-combo comment is left alone. Two volume matches alert and close nothing.
+        A different lot size is not a match.
         """
         if not _aware(at):
+            return
+        env = self._orphan_env()
+        adopt = orphan_reconcile_enabled(env)
+        close = orphan_autoclose_enabled(env)
+        if not adopt and not close:
             return
         try:
             rows = live_open_positions(self._broker)
@@ -1292,29 +1323,43 @@ class SessionCombo:
             if not ticket or ticket in linked or explicit_non_combo(row):
                 continue
             pending.append(row)
-        # Copied before any adopt. Closing still sees the unconfirmed attempt after the fill is linked.
-        submitted = []
+        tracked = []
         for state in self._phase.values():
-            if isinstance(state, dict) and state.get("status") == "submitted" and not state.get("exited"):
-                submitted.append({
-                    "symbol": state.get("symbol"), "side": state.get("side"),
-                    "opened_at": state.get("opened_at"),
-                })
+            if not isinstance(state, dict) or state.get("exited"):
+                continue
+            if state.get("status") not in ("submitted", "filled"):
+                continue
+            tracked.append({
+                "symbol": state.get("symbol"), "side": state.get("side"),
+                "opened_at": state.get("opened_at"), "volume": state.get("volume"),
+            })
         claimed = set()
+        ambiguous = set()
+        if adopt:
+            for row in pending:
+                ticket = position_ticket(row)
+                if ticket in claimed or ticket in ambiguous:
+                    continue
+                leg = self._sole_live_leg(row)
+                if leg is None:
+                    continue
+                mates = [item for item in pending if _position_matches_leg(leg[1], item)]
+                if len(mates) == 1:
+                    self._adopt_live_leg(leg[0], leg[1], mates[0])
+                    claimed.add(position_ticket(mates[0]))
+                elif len(mates) > 1:
+                    for item in mates:
+                        ambiguous.add(position_ticket(item))
+                    self._alert_ambiguous(leg[0], leg[1])
+        if not close:
+            return
         for row in pending:
             ticket = position_ticket(row)
-            if ticket in claimed:
+            if ticket in claimed or ticket in ambiguous:
                 continue
-            leg = self._sole_live_leg(row)
-            mates = [] if leg is None else [item for item in pending if _position_matches_leg(leg[1], item)]
-            if leg is not None and len(mates) == 1:
-                self._adopt_live_leg(leg[0], leg[1], mates[0])
-                claimed.add(position_ticket(mates[0]))
-        for row in pending:
-            ticket = position_ticket(row)
-            if ticket in claimed:
+            if self._mark_ambiguous(row, pending, tracked):
                 continue
-            if self._unlinked_should_close(row, submitted):
+            if self._unlinked_should_close(row, tracked):
                 self._close_unlinked(row)
 
     def _sole_live_leg(self, row):
@@ -1384,34 +1429,61 @@ class SessionCombo:
         except Exception:  # noqa: BLE001
             _log("COMMIT_BOOKKEEPING", reason="flag_write_failed", symbol=state.get("symbol"))
 
-    def _unlinked_should_close(self, row, submitted):
-        """Empty comment, same symbol, side and open time as an unconfirmed attempt, and not a safe link.
+    def _attempt_matches(self, state, row):
+        if state.get("symbol") != row_field(row, "symbol") or state.get("side") != row_field(row, "side"):
+            return False
+        return _near_leg_time(state, row) and _volume_equal(state, row)
 
-        A combo comment stays on the overdue path. A non-combo comment was already excluded.
-        ``submitted`` is a copy taken before this pass adopts anything.
+    def _mark_ambiguous(self, row, pending, submitted):
+        """Two or more volume matches: one alert, and this ticket is not closed."""
+        ticket = position_ticket(row)
+        for state in submitted:
+            mates = [item for item in pending if self._attempt_matches(state, item)]
+            if len(mates) > 1 and any(position_ticket(item) == ticket for item in mates):
+                self._alert_ambiguous(state.get("symbol"), state)
+                return True
+        return False
+
+    def _alert_ambiguous(self, key, state):
+        token = f"ambiguous:{key}"
+        if token in self._orphan_alerted:
+            return
+        self._orphan_alerted.add(token)
+        symbol = state.get("symbol") if isinstance(state, dict) else None
+        self._high_alert("EXNESS_ORPHAN_POSITION", "ambiguous", symbol)
+
+    def _unlinked_should_close(self, row, submitted):
+        """Volume, symbol, side and open time all match one unconfirmed attempt.
+
+        A different lot size is not closed. A combo comment stays on the overdue path.
+        A non-combo comment was already excluded. Two matches are handled earlier.
         """
         comment = str(row_field(row, "comment") or "").strip()
         if comment.startswith("combo-fix-") or comment.startswith("combo-lon-") or explicit_non_combo(row):
             return False
         if comment:
             return False
-        for state in submitted:
-            if state.get("symbol") != row_field(row, "symbol") or state.get("side") != row_field(row, "side"):
-                continue
-            if _near_leg_time(state, row):
-                return True
-        return False
+        mates = [state for state in submitted if self._attempt_matches(state, row)]
+        return len(mates) == 1
 
     def _close_unlinked(self, row):
-        """Close one ticket that the book holds and no leg can own. Alert once per ticket."""
+        """Close one ticket, at most ``_ORPHAN_CLOSE_CAP`` times. Then one exhausted alert."""
         ticket = position_ticket(row)
         if not ticket:
             return
+        attempts = self._orphan_attempts.get(ticket, 0)
+        if attempts >= _ORPHAN_CLOSE_CAP:
+            return
+        self._orphan_attempts[ticket] = attempts + 1
         symbol = row_field(row, "symbol")
         if ticket not in self._orphan_alerted:
             self._orphan_alerted.add(ticket)
             self._high_alert("EXNESS_ORPHAN_POSITION", "unlinked", symbol, ticket)
-        self._finish_close(ticket, "orphan_unlinked", f"orphan-{ticket}", symbol, set())
+        if self._finish_close(ticket, "orphan_unlinked", f"orphan-{ticket}", symbol, set()):
+            self._orphan_attempts[ticket] = _ORPHAN_CLOSE_CAP
+            return
+        if self._orphan_attempts[ticket] >= _ORPHAN_CLOSE_CAP:
+            self._high_alert("EXNESS_ORPHAN_POSITION", "close_exhausted", symbol, ticket)
 
     def _adopt_open_combo(self):
         """A visible combo position is ``filled`` with its exit. An armed flag does not clear that."""
