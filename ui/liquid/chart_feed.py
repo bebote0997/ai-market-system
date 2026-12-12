@@ -21,7 +21,8 @@ from ui.auth import REMEMBER_COOKIE, password_strong_enough, remember_token_vali
 
 
 _PATH = re.compile(r"^/chart/([A-Za-z]{6})\.json$")
-_ASSET_PATH = re.compile(r"^/liquid-assets/(lightweight-charts|chart)\.js$")
+_ASSET_PATH = re.compile(r"^/liquid-assets/(lightweight-charts|chart|live)\.js$")
+_PANEL_PATH = "/panel/snapshot.json"
 _ASSET_ROOT = Path(__file__).resolve().parents[1] / "static" / "liquid"
 _CANDLE_KEYS = ("time", "open", "high", "low", "close")
 _POSITION_KEYS = ("entry", "stop", "target", "side", "floating")
@@ -152,6 +153,9 @@ def _clean_view(symbol, row, timeframe=DEFAULT_TIMEFRAME):
 
 
 def _query_value(query, name):
+    """Chart and panel share one reader. ASGI passes bytes; the value is lowercased."""
+    if isinstance(query, (bytes, bytearray)):
+        query = query.decode("ascii", "ignore")
     parsed = parse_qs(str(query or ""), keep_blank_values=False)
     raw = (parsed.get(name) or [""])[0]
     return str(raw).strip().lower()
@@ -208,6 +212,101 @@ def asset_answer(method, path):
     return 200, target.read_bytes(), "application/javascript; charset=utf-8"
 
 
+def _etag(seq):
+    return f'"{seq}"'.encode("ascii")
+
+
+def _match_etag(header, seq):
+    if header is None:
+        return False
+    text = header.decode("latin-1", "ignore") if isinstance(header, (bytes, bytearray)) else str(header)
+    wanted = str(seq)
+    for part in text.split(","):
+        token = part.strip().strip('"').strip("W/").strip().strip('"')
+        if token == wanted:
+            return True
+    return False
+
+
+def _header_value(headers, name):
+    target = name.lower()
+    for key, value in _header_items(headers):
+        label = key.decode("latin-1", "ignore") if isinstance(key, (bytes, bytearray)) else str(key)
+        if label.lower() == target:
+            return value
+    return None
+
+
+def _panel_env(env, query):
+    """``?cuenta=cuenta2`` reads that account's flag file. Anything else stays on cuenta 1.
+
+    Without the cuenta 2 module, the query does not fall through to cuenta 1's database.
+    """
+    if _query_value(query, "cuenta") != "cuenta2":
+        return env
+    try:
+        from execution.account_env import account2_enabled, account2_state_path
+    except ImportError:
+        return None
+    if not account2_enabled(env):
+        return None
+    path = account2_state_path(env)
+    if not path:
+        return None
+    out = dict(env)
+    out["AI_FLOOR_EXNESS_STATE_DB_PATH"] = path
+    out.pop("AI_FLOOR_DB_PATH", None)
+    return out
+
+
+def panel_answer(method, path, headers, env, *, now=None, query=""):
+    """``(status, body, extra_headers)`` for ``GET /panel/snapshot.json``, or None for other paths.
+
+    Same password as the chart. GET only. ``If-None-Match`` returns 304. The body is not stored
+    and does not write a flag. No account id, host, or key. ``?cuenta=cuenta2`` selects that book.
+    """
+    raw_path = str(path or "")
+    if "?" in raw_path and not query:
+        raw_path, query = raw_path.split("?", 1)
+    raw_path = raw_path.split("?", 1)[0]
+    if raw_path != _PANEL_PATH:
+        return None
+    if str(method or "").upper() != "GET":
+        return 405, _body({"error": "method_not_allowed"}), [(b"allow", b"GET")]
+    if not authorized(headers, env, now):
+        return 401, _body({"error": "unauthorized"}), []
+    chosen = _panel_env(env, query)
+    if chosen is None:
+        return 404, _body({"error": "cuenta2_sin_estado"}), []
+    env = chosen
+    from execution.panel_state import FLAG, empty_state
+    from ui.exness_present import _flags
+    from ui.liquid.model import panel_payload
+    from datetime import datetime, timezone
+    if isinstance(now, datetime):
+        stamp = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    elif isinstance(now, (int, float)) and not isinstance(now, bool):
+        stamp = datetime.fromtimestamp(now, timezone.utc)
+    else:
+        stamp = datetime.now(timezone.utc)
+    raw = _flags(env).get(FLAG)
+    snap = None
+    if isinstance(raw, str) and raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("v") == 1:
+            snap = parsed
+    if snap is None:
+        snap = empty_state(stamp, 0)
+    seq = snap.get("seq") if isinstance(snap.get("seq"), int) else 0
+    if _match_etag(_header_value(headers, "if-none-match"), seq):
+        return 304, b"", [(b"etag", _etag(seq))]
+    body = panel_payload(snap, stamp)
+    return 200, _body(body), [(b"etag", _etag(seq))]
+
+
 def answer(method, path, headers, env, *, now=None, cache=None, query=""):
     """``(status, body_bytes)`` for ``/chart/...``, or None when the path is not the chart."""
     raw = str(path or "")
@@ -257,6 +356,19 @@ class ChartFeedMiddleware:
                 (b"allow", b"GET"),
                 (b"x-content-type-options", b"nosniff"),
             ]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        if path.split("?", 1)[0] == "/panel/snapshot.json":
+            status, body, extra = panel_answer(
+                method, path, scope.get("headers") or (), os.environ,
+                query=scope.get("query_string") or b"")
+            headers = [
+                (b"content-type", b"application/json; charset=utf-8"),
+                (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+            ]
+            headers.extend(extra)
+            await send({"type": "http.response.start", "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": body})
             return
         if not path.startswith("/chart/"):

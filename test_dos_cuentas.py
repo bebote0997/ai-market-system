@@ -1234,5 +1234,124 @@ def _headers():
     return [(b"cookie", f"{REMEMBER_COOKIE}={token}".encode()), (b"x-floor-action", b"cerrar")]
 
 
+class A3IntegrationTests(unittest.TestCase):
+    """Cuenta 2 keeps one clock, and a cuenta2 query never paints cuenta 1."""
+
+    def _restore(self, saved):
+        import os
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def test_cuenta2_render_has_one_clock_and_skips_cuenta1_snapshot(self):
+        import os
+        import ui.liquid.snapshot as snapmod
+        from ui.liquid.page import render
+
+        keys = (
+            "AI_FLOOR_ACCOUNT_2_ENABLED", "AI_FLOOR_PANEL_STATE",
+            "AI_FLOOR_EXNESS_STATE_DB_PATH", "AI_FLOOR_EXNESS_STATE_DB_PATH_2",
+        )
+        saved = {key: os.environ.get(key) for key in keys}
+
+        class St:
+            def __init__(self, cuenta="cuenta1"):
+                self.session_state = {}
+                self.query_params = {} if cuenta == "cuenta1" else {"cuenta": cuenta}
+                self.fragments = []
+                self.drawn = []
+
+            def markdown(self, body, **kwargs):
+                self.drawn.append(body)
+
+            def html(self, body, **kwargs):
+                self.drawn.append(body)
+
+            def fragment(self, **kwargs):
+                self.fragments.append(kwargs.get("run_every"))
+
+                def wrap(fn):
+                    def inner():
+                        fn()
+                    return inner
+                return wrap
+
+        original = snapmod.latest
+
+        def boom(_env):
+            raise AssertionError("cuenta 2 must not read cuenta 1")
+
+        try:
+            os.environ["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            os.environ.pop("AI_FLOOR_PANEL_STATE", None)
+            cuenta1 = St()
+            render(cuenta1, "Inicio")
+            self.assertEqual(cuenta1.fragments, ["20s"])
+
+            os.environ["AI_FLOOR_ACCOUNT_2_ENABLED"] = "1"
+            os.environ["AI_FLOOR_EXNESS_STATE_DB_PATH"] = "/tmp/a3-cuenta1.db"
+            os.environ["AI_FLOOR_EXNESS_STATE_DB_PATH_2"] = "/tmp/a3-cuenta2.db"
+            snapmod.latest = boom
+            open_book = St("cuenta2")
+            render(open_book, "Inicio")
+            self.assertEqual(open_book.fragments, ["20s"])
+
+            os.environ["AI_FLOOR_PANEL_STATE"] = "1"
+            polling = St("cuenta2")
+            render(polling, "Inicio")
+            self.assertEqual(polling.fragments, [])
+
+            os.environ.pop("AI_FLOOR_PANEL_STATE", None)
+            os.environ.pop("AI_FLOOR_EXNESS_STATE_DB_PATH_2", None)
+            closed = St("cuenta2")
+            render(closed, "Inicio")
+            self.assertEqual(closed.fragments, ["20s"])
+            self.assertTrue(any('data-cuenta2="closed"' in piece for piece in closed.drawn))
+        finally:
+            snapmod.latest = original
+            self._restore(saved)
+
+    def test_cuenta2_bytes_query_does_not_return_cuenta1(self):
+        import sqlite3
+        from ui.liquid.chart_feed import _panel_env, _query_value, panel_answer
+        self.assertEqual(_query_value(b"cuenta=Cuenta2", "cuenta"), "cuenta2")
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "cuenta1.db")
+            other = str(Path(folder) / "cuenta2.db")
+            payload = json.dumps({
+                "v": 1, "seq": 7, "at": "2026-12-12T00:00:00+00:00",
+                "account": {"balance": "919191.91", "currency": "USC"},
+            })
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            con.execute("INSERT INTO flags(key, value) VALUES('panel_state', ?)", (payload,))
+            con.commit()
+            con.close()
+            other_db = sqlite3.connect(other)
+            other_db.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            other_db.commit()
+            other_db.close()
+            env = _auth_env({"AI_FLOOR_EXNESS_STATE_DB_PATH": path, "AI_FLOOR_BROKER": "exness"})
+            env["AI_FLOOR_ACCOUNT_2_ENABLED"] = "0"
+            status, body, _extra = panel_answer(
+                "GET", "/panel/snapshot.json", _headers(), env, now=1_700_000_000,
+                query=b"cuenta=cuenta2")
+            text = body.decode("utf-8")
+            self.assertEqual(status, 404)
+            self.assertEqual(json.loads(text)["error"], "cuenta2_sin_estado")
+            self.assertNotIn("919191.91", text)
+            self.assertIsNone(_panel_env(env, b"cuenta=CUENTA2"))
+            env["AI_FLOOR_ACCOUNT_2_ENABLED"] = "1"
+            env["AI_FLOOR_EXNESS_STATE_DB_PATH_2"] = other
+            status, body, _extra = panel_answer(
+                "GET", "/panel/snapshot.json", _headers(), env, now=1_700_000_000,
+                query=b"cuenta=cuenta2")
+            text = body.decode("utf-8")
+            self.assertEqual(status, 200)
+            self.assertNotIn("919191.91", text)
+
+
 if __name__ == "__main__":
     unittest.main()

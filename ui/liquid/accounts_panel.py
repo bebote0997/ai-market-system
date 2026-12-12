@@ -203,14 +203,15 @@ def render_enabled(st, section):
     _draw(st, body)
 
     def _tick():
+        # Closed cuenta 2 has no book. Refreshing here would read the process env (cuenta 1).
+        if closed:
+            return
         _draw(st, live_island(load(env=env, live_reader=None if cuenta != "cuenta1" else panel_marks,
                                    snapshot=snapshot)))
 
-    paint = getattr(st, "fragment", None)
-    if callable(paint):
-        paint(run_every="20s")(_tick)()
-    else:
-        _tick()
+    # One numbers loop. The 20 s island stays off while the shared snapshot polls.
+    from ui.liquid.page import start_numbers_loop
+    start_numbers_loop(st, _tick)
 
 
 def comparison_html(left_view, right_view):

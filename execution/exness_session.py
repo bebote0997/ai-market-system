@@ -157,6 +157,7 @@ class ExnessSession:
         """
         from execution.chart_cache import ChartCache, chart_cache_enabled
         if not chart_cache_enabled(self._env):
+            self._publish_panel_state(at)
             return None
         cache = getattr(self, "_chart_cache", None)
         if cache is None:
@@ -176,6 +177,7 @@ class ExnessSession:
         except Exception as exc:  # noqa: BLE001 - a chart read must not stop the poll
             LOG.warning("component=exness event=CHART_CACHE_FAILED error_type=%s detail=%s",
                         type(exc).__name__, safe_detail(exc))
+            self._publish_panel_state(at)
             return None
         store = getattr(getattr(self.broker, "_brakes", None), "_store", None)
         if store is not None and hasattr(store, "set_flag"):
@@ -184,7 +186,20 @@ class ExnessSession:
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("component=exness event=CHART_PUBLISH_FAILED error_type=%s detail=%s",
                             type(exc).__name__, safe_detail(exc))
+        self._publish_panel_state(at)
         return cache
+
+    def _publish_panel_state(self, at):
+        """One snapshot for the panel, about as often as this poll. No extra broker call.
+
+        Runs on the same clock as the chart poll, including the hours with no cycle.
+        ``AI_FLOOR_PANEL_STATE`` unset does not write.
+        """
+        try:
+            from execution.panel_state import publish_panel_state
+            publish_panel_state(self, at)
+        except Exception as exc:  # noqa: BLE001 - the snapshot must not stop the poll
+            LOG.warning("component=exness event=PANEL_STATE_FAILED error_type=%s", type(exc).__name__)
 
     def refresh_account_desk(self, at):
         """One fresh book for the chart and the panel, at most every 30 seconds.
