@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-12 — v2 del borrador: el mismo depósito no cuenta dos veces
+
+- Con `AI_FLOOR_TRANSFER_DETECT` y `AI_FLOOR_EXNESS_DAILY_BASE` las dos en `1`, la base del día guarda los ids de los deals de caja y deja el marca del balance en esa lectura. `note_balance` no vuelve a sumar ese mismo deal, ni si corre antes ni si corre después. Un +100 no dispara la pérdida diaria. Un −200 con una pérdida real de 250 sí aplana cuando el tope diario es 100.
+- `AI_FLOOR_TRANSFER_DETECT`, `AI_FLOOR_ACCOUNT_2_ENABLED` y `AI_FLOOR_SESSION_COMBO_2` comparan con `== "1"`. Un `1 ` con espacio queda apagado. La cuenta 2 sigue aceptando `exits` exacto.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
+
 ## 2026-12-12 — borrador único para el 16/17, con las claves apagadas
 
 - Integra #137 `3f2a647`, #139 `0c31618`, #141 `3203e4e`, #135 `015971c`, #136 `6a995b6`, #138 `ec882a7` y #140 `3aea1b6`.

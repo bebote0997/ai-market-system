@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import os
 from types import SimpleNamespace
 import unittest
 
@@ -11,8 +12,8 @@ from execution.broker_port import BrokerBalance
 from execution.combo_history import (
     DEALS_AT_FLAG, DEALS_INCOMPLETE_FLAG, _json_deals, fetch_deals)
 from execution.exness_brakes import (
-    DAILY_BASE_ENV, DAY_EQUITY_FLAG, DAY_FLAG, DAY_TRANSFERS_FLAG, START_FLAG, BrakeStatus,
-    ExnessBrakes, MemoryFlags, reconstruct_daily_base)
+    DAILY_BASE_ENV, DAY_EQUITY_FLAG, DAY_FLAG, DAY_TRANSFERS_FLAG, DETECT_ENV, START_FLAG,
+    BrakeStatus, DealSource, ExnessBrakes, MemoryFlags, reconstruct_daily_base, transfer_detect_enabled)
 from execution.exness_broker import ExnessBroker
 from execution.exness_session import ExnessSession
 from execution.exness_transport import FakeExnessTransport
@@ -459,6 +460,113 @@ class LiveCycleDealsTests(unittest.TestCase):
         cached = store.get_flag("exness_closed_deals") or ""
         self.assertNotIn("41", cached)
         self.assertIsNone(store.get_flag(DEALS_AT_FLAG))
+
+
+T_MARK = datetime(2026, 12, 9, 22, 5, tzinfo=timezone.utc)  # 17:05 ET
+T_DEAL = T_MARK + timedelta(minutes=10)
+T_READ = T_DEAL + timedelta(minutes=5)
+BOOK = Decimal("10000")
+
+
+def _cash(deal_id, amount, when, kind):
+    return {"type": kind, "profit": str(amount), "event_time": when.isoformat(),
+            "deal_id": deal_id, "position_id": None}
+
+
+def _loss_close(when, profit):
+    return {"type": "close", "profit": str(profit), "event_time": when.isoformat(),
+            "deal_id": "close-250", "position_id": "9"}
+
+
+class BothFlagsTransferTests(unittest.TestCase):
+    """Daily base and transfer detection must count each cash deal once, in either order."""
+
+    def setUp(self):
+        self._saved = os.environ.get(DETECT_ENV)
+        os.environ[DETECT_ENV] = "1"
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop(DETECT_ENV, None)
+        else:
+            os.environ[DETECT_ENV] = self._saved
+
+    def brakes(self):
+        store = MemoryFlags()
+        brakes = ExnessBrakes(store, daily_usd=Decimal("100"), drawdown_usd=Decimal("5000"))
+        env = _on({DAILY_BASE_ENV: "1", DETECT_ENV: "1"})
+        return brakes, store, env
+
+    def _mark(self, brakes):
+        self.assertIsNone(brakes.note_balance(BOOK, DealSource([], T_MARK, live=True, complete=True), T_MARK))
+
+    def _later(self, brakes, balance, deals):
+        when = T_READ + timedelta(seconds=30)
+        brakes.note_balance(balance, DealSource(deals, when, live=True, complete=True), when)
+
+    def test_spaced_detect_flag_stays_off(self):
+        os.environ[DETECT_ENV] = "1 "
+        self.assertFalse(transfer_detect_enabled())
+        self.assertFalse(transfer_detect_enabled(os.environ))
+
+    def test_deposit_evaluate_then_note_balance_counts_once(self):
+        brakes, store, env = self.brakes()
+        self._mark(brakes)
+        deal = _cash("dep-100", "100", T_DEAL, "deposit")
+        status = brakes.evaluate(BOOK + Decimal("100"), "USD", T_READ, env=env,
+                                 balance=BOOK + Decimal("100"), closed_pnl=Decimal("0"),
+                                 transfers=Decimal("100"), transfer_ids=["dep-100"])
+        self._later(brakes, BOOK + Decimal("100"), [deal])
+        self.assertEqual(Decimal(store.get_flag(DAY_TRANSFERS_FLAG)), Decimal("100"))
+        self.assertTrue(status.entry_allowed)
+        self.assertFalse(status.flatten)
+        again = brakes.evaluate(BOOK + Decimal("100"), "USD", T_READ + timedelta(minutes=1), env=env)
+        self.assertTrue(again.entry_allowed)
+        self.assertFalse(again.flatten)
+
+    def test_deposit_note_balance_then_evaluate_counts_once(self):
+        brakes, store, env = self.brakes()
+        self._mark(brakes)
+        deal = _cash("dep-100", "100", T_DEAL, "deposit")
+        when = T_READ
+        brakes.note_balance(BOOK + Decimal("100"), DealSource([deal], when, live=True, complete=True), when)
+        status = brakes.evaluate(BOOK + Decimal("100"), "USD", when, env=env,
+                                 balance=BOOK + Decimal("100"), closed_pnl=Decimal("0"),
+                                 transfers=Decimal("100"), transfer_ids=["dep-100"])
+        self._later(brakes, BOOK + Decimal("100"), [deal])
+        self.assertEqual(Decimal(store.get_flag(DAY_TRANSFERS_FLAG)), Decimal("100"))
+        self.assertTrue(status.entry_allowed)
+        self.assertFalse(status.flatten)
+
+    def test_withdrawal_and_loss_evaluate_then_note_balance_still_flattens(self):
+        brakes, store, env = self.brakes()
+        self._mark(brakes)
+        equity = BOOK - Decimal("450")
+        deals = [_loss_close(T_DEAL, "-250"), _cash("wd-200", "-200", T_DEAL + timedelta(seconds=20), "withdrawal")]
+        status = brakes.evaluate(equity, "USD", T_READ, env=env, balance=equity,
+                                 closed_pnl=Decimal("-250"), transfers=Decimal("-200"),
+                                 transfer_ids=["wd-200"])
+        self._later(brakes, equity, deals)
+        self.assertEqual(Decimal(store.get_flag(DAY_TRANSFERS_FLAG)), Decimal("-200"))
+        self.assertFalse(status.entry_allowed)
+        self.assertTrue(status.flatten)
+        self.assertEqual(status.reason, "daily_loss")
+
+    def test_withdrawal_and_loss_note_balance_then_evaluate_still_flattens(self):
+        brakes, store, env = self.brakes()
+        self._mark(brakes)
+        equity = BOOK - Decimal("450")
+        deals = [_loss_close(T_DEAL, "-250"), _cash("wd-200", "-200", T_DEAL + timedelta(seconds=20), "withdrawal")]
+        when = T_READ
+        brakes.note_balance(equity, DealSource(deals, when, live=True, complete=True), when)
+        status = brakes.evaluate(equity, "USD", when, env=env, balance=equity,
+                                 closed_pnl=Decimal("-250"), transfers=Decimal("-200"),
+                                 transfer_ids=["wd-200"])
+        self._later(brakes, equity, deals)
+        self.assertEqual(Decimal(store.get_flag(DAY_TRANSFERS_FLAG)), Decimal("-200"))
+        self.assertFalse(status.entry_allowed)
+        self.assertTrue(status.flatten)
+        self.assertEqual(status.reason, "daily_loss")
 
 
 if __name__ == "__main__":

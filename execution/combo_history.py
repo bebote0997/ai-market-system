@@ -312,7 +312,7 @@ def fetch_transfer_deals(client, start, end, *, get_json=None):
     base = "/v1/history/accounts/%s/deals?" % account
     query = {"from": frm, "to": to, "limit": 200}
     rows, pages, cursor = [], 0, None
-    while pages < 8:
+    while pages < _DEAL_PAGES:
         path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
         if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
             raise RuntimeError("blocked_non_history_get")

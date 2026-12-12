@@ -88,12 +88,17 @@ class _Broker:
 
 class FlagOffTests(unittest.TestCase):
     def test_anything_but_the_two_values_is_off(self):
-        for value in (None, "", "0", "true", "yes", "2"):
+        for value in (None, "", "0", "true", "yes", "2", "1 ", " 1", "exits "):
             env = {} if value is None else {"AI_FLOOR_ACCOUNT_2_ENABLED": value}
             self.assertEqual(account2_mode(env), "off")
             self.assertFalse(account2_enabled(env))
             self.assertIsNone(child_environ(env))
             self.assertIsNone(slot_for(env, popen=lambda *a, **k: (_ for _ in ()).throw(AssertionError("spawn"))))
+
+    def test_session_combo_2_must_be_exact_1(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(child_environ(_env(folder, AI_FLOOR_SESSION_COMBO_2="1 ")))
+            self.assertIsNone(child_environ(_env(folder, AI_FLOOR_SESSION_COMBO_2=" 1")))
 
     def test_publish_does_not_create_a_file_when_off(self):
         with tempfile.TemporaryDirectory() as folder:

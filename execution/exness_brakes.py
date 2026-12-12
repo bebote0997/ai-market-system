@@ -51,7 +51,6 @@ MAX_DRAWDOWN_PCT = Decimal("50")
 # Percentage anchor. Never written into START_FLAG, so toggling the flag cannot move the fixed base.
 PCT_START_FLAG = "exness_brake_pct_start"
 BLOCK_FLAG = "exness_brake_block"
-DAY_TRANSFERS_FLAG = "exness_brake_day_transfers"
 START_TRANSFERS_FLAG = "exness_brake_transfers"
 TRANSFER_IDS_FLAG = "exness_brake_transfer_ids"
 BALANCE_MARK_FLAG = "exness_brake_balance_mark"
@@ -134,10 +133,8 @@ def _money(value):
 
 
 def transfer_detect_enabled(env=None):
-    """Exactly ``AI_FLOOR_TRANSFER_DETECT=1``. Unset is off. Off writes nothing."""
-    source = os.environ if env is None else env
-    raw = source.get(DETECT_ENV) if hasattr(source, "get") else None
-    return str(raw or "").strip() == "1"
+    """Exactly ``AI_FLOOR_TRANSFER_DETECT=1``. Unset, or any other value, is off. Off writes nothing."""
+    return flag_is_on(env, DETECT_ENV)
 
 
 def transfer_identity(start, previous_balance, balance, amount):
@@ -337,11 +334,11 @@ def close_deal_net(deal):
 
 
 def summarize_day_flows(deals, since):
-    """``(closed_net, transfers)`` at or after ``since``, or None when a row in range is incomplete.
+    """``(closed_net, transfers, cash_ids)`` at or after ``since``, or None when a row is incomplete.
 
     Closed net is profit + commission + swap. Confirmed cash transfers are not P/L.
-    An empty list is ``(0, 0)``: the read happened and nothing moved. ``None`` means do not
-    invent a daily base from the current equity.
+    ``cash_ids`` are the deal ids included in ``transfers``. An empty list is ``(0, 0, [])``:
+    the read happened and nothing moved. ``None`` means do not invent a daily base from equity.
     """
     if not isinstance(since, datetime) or since.tzinfo is None or since.utcoffset() is None:
         return None
@@ -350,6 +347,7 @@ def summarize_day_flows(deals, since):
     since = since.astimezone(timezone.utc)
     closed = Decimal(0)
     transfers = Decimal(0)
+    cash_ids = []
     try:
         rows = list(deals)
     except TypeError:
@@ -369,6 +367,7 @@ def summarize_day_flows(deals, since):
             if amount is None:
                 return None
             transfers += amount
+            cash_ids.append(_deal_id(deal))
             continue
         if kind != "close":
             continue
@@ -376,7 +375,7 @@ def summarize_day_flows(deals, since):
         if net is None:
             return None
         closed += net
-    return closed, transfers
+    return closed, transfers, cash_ids
 
 
 def reconstruct_daily_base(balance, closed_pnl, transfers):
@@ -572,7 +571,7 @@ class ExnessBrakes:
         self._store.set_flag(REASON_FLAG, reason)
 
     def evaluate(self, equity, currency, now, *, confirmed_deposit=None, env=None,
-                 balance=None, closed_pnl=None, transfers=None):
+                 balance=None, closed_pnl=None, transfers=None, transfer_ids=None):
         if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
             return BrakeStatus(False, self.halted(), "invalid_time")
         if self.halted():
@@ -604,7 +603,7 @@ class ExnessBrakes:
             key = day_key(now.astimezone(timezone.utc))
         except (ValueError, OverflowError):
             return BrakeStatus(False, False, "invalid_time")
-        detect = transfer_detect_enabled()
+        detect = transfer_detect_enabled(env)
         daily_base_on = flag_is_on(env, DAILY_BASE_ENV)
         defer_daily = False
         day_transfers = Decimal(0)
@@ -621,6 +620,9 @@ class ExnessBrakes:
                     day_transfers = None
                 else:
                     day_transfers = _money(transfers)
+                    if detect:
+                        day_transfers = self._seed_reconstructed_transfers(
+                            day_transfers, balance, now, transfer_ids)
                     self._store.set_flag(DAY_FLAG, key)
                     self._store.set_flag(DAY_EQUITY_FLAG, format(base, "f"))
                     self._store.set_flag(DAY_TRANSFERS_FLAG, format(day_transfers, "f"))
@@ -709,6 +711,33 @@ class ExnessBrakes:
             self._halt("drawdown")
             return BrakeStatus(False, True, "drawdown")
         return BrakeStatus(True, False, None)
+
+    def _seed_reconstructed_transfers(self, reconstructed, balance, now, transfer_ids):
+        """Cash already inside the 17:00 base is applied once, in either order.
+
+        The deal ids go into ``DEAL_IDS_FLAG`` and the balance mark moves to this
+        reading, so a later ``note_balance`` does not call ``record_transfer`` for
+        the same deals. If ``note_balance`` already recorded them, the stored day
+        total is kept instead of adding the reconstruction on top.
+        """
+        ids = [item for item in (transfer_ids or ()) if isinstance(item, str) and item]
+        seen = set(self._seen_deals())
+        fresh = [item for item in ids if item not in seen]
+        try:
+            stored_raw = self._store.get_flag(DAY_TRANSFERS_FLAG)
+        except Exception:  # noqa: BLE001 - an unreadable flag is treated as empty
+            stored_raw = None
+        stored = self._net_transfers(DAY_TRANSFERS_FLAG)
+        amount = Decimal(0) if reconstructed is None else reconstructed
+        if ids and not fresh and stored_raw not in (None, "") and stored is not None:
+            amount = stored
+        self._remember_deals(ids)
+        bal = _money(balance)
+        if bal is not None and isinstance(now, datetime) and now.tzinfo is not None and now.utcoffset() is not None:
+            previous = _balance_mark(self._store)
+            if previous is None or previous[0] <= now:
+                _write_mark(self._store, bal, now)
+        return amount
 
     def _remember_pct_base(self, start):
         stored = _money(self._store.get_flag(PCT_START_FLAG))

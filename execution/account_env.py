@@ -50,9 +50,18 @@ def _text(env, name):
     return raw.strip() if isinstance(raw, str) else ""
 
 
+def _exact(env, name):
+    """The raw string. Spaces are not ``1`` and not ``exits``."""
+    try:
+        raw = env.get(name)
+    except Exception:  # noqa: BLE001 - a broken mapping is off
+        return None
+    return raw if isinstance(raw, str) else None
+
+
 def account2_mode(env):
     """``full``, ``exits`` or ``off``. Anything other than the two exact values is off."""
-    value = _text(env, FLAG)
+    value = _exact(env, FLAG)
     if value == "1":
         return "full"
     if value == "exits":
@@ -118,7 +127,7 @@ def child_environ(base):
     for name in REQUIRED:
         if not _text(base, name):
             return None
-    if _text(base, "AI_FLOOR_SESSION_COMBO_2") != "1":
+    if _exact(base, "AI_FLOOR_SESSION_COMBO_2") != "1":
         return None
     state = account2_state_path(base)
     if state is None:
