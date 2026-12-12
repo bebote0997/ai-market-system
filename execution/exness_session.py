@@ -231,6 +231,34 @@ class ExnessSession:
         self._stamp_marks(desk, book)
         self.desk = desk
         self._chart_book = book
+        self._publish_overnight_book(desk, at)
+
+    def _publish_overnight_book(self, desk, at):
+        """Copy the book already read into the panel flag. No new GET. Off unless the flag is exactly ``1``."""
+        from runtime.overnight_book import DESK_FLAG, enabled, in_window
+        if not enabled(self._env) or not in_window(at):
+            return
+        store = getattr(getattr(self.broker, "_brakes", None), "_store", None)
+        if store is None or not hasattr(store, "set_flag") or not isinstance(desk, dict):
+            return
+        account = desk.get("account_state") if isinstance(desk.get("account_state"), dict) else {}
+        positions = desk.get("positions") if isinstance(desk.get("positions"), list) else []
+        orders = desk.get("orders") if isinstance(desk.get("orders"), list) else []
+        body = {
+            "at": at.astimezone(timezone.utc).isoformat() if hasattr(at, "astimezone") else None,
+            "balance": account.get("balance"),
+            "equity": account.get("equity"),
+            "currency": account.get("currency"),
+            "positions": positions,
+            "orders": orders,
+        }
+        if not body["at"]:
+            return
+        try:
+            import json
+            store.set_flag(DESK_FLAG, json.dumps(body, separators=(",", ":"), ensure_ascii=True))
+        except Exception as exc:  # noqa: BLE001 - the panel keeps the previous snapshot
+            LOG.warning("component=exness event=OVERNIGHT_BOOK_FAILED error_type=%s", type(exc).__name__)
 
     def _publish_state(self, at):
         """BRAKE_STATE, enlace y marcas, a partir del libro que este ciclo ya leyó. Sin otra llamada al broker."""
@@ -283,6 +311,27 @@ class ExnessSession:
                          "profit": None if profit is None else format(profit, "f")})
         return rows
 
+    def _refresh_cycle_deals(self, at):
+        """Live closed-deal cache for cycle P/L. Off unless the flag is exactly ``1``.
+
+        This does not clear ``_history_backfill_done``. A new close after that latch
+        still reaches the panel. At most one GET per 60 seconds.
+        """
+        from execution.exness_brakes import flag_is_on
+        if not flag_is_on(self._env, "AI_FLOOR_CYCLE_PNL_FROM_DEALS"):
+            return
+        if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
+            return
+        last = getattr(self, "_cycle_deals_at", None)
+        if isinstance(last, datetime) and last.tzinfo is not None and 0 <= (at - last).total_seconds() < 60:
+            return
+        self._cycle_deals_at = at
+        try:
+            from execution.combo_history import refresh_cycle_deals
+            refresh_cycle_deals(self.broker, at)
+        except Exception as exc:  # noqa: BLE001 - the panel keeps the previous cache
+            LOG.warning("component=session_combo event=CYCLE_DEALS_FAILED error_type=%s", type(exc).__name__)
+
     def _backfill_history(self):
         """GET-only fill of missing historial fields. A failure does not stop the session."""
         if self._combo is None or self._history_backfill_done:
@@ -299,6 +348,7 @@ class ExnessSession:
     def _manage(self, at, bars):
         try:
             self._backfill_history()
+            self._refresh_cycle_deals(at)
             if bars is None:
                 bars = self._bars(at)
             fresh = self.broker.note_link()
