@@ -261,12 +261,22 @@ class ExnessSession:
         currency = None if money is None else money.currency
         limit = _stale_seconds(self._env)
         fresh = bool(limit) and book.quotes.fresh(at, limit)
-        limits = brakes._limits(currency)
-        daily = None if limits is None else limits[0]
         logged = self._brake_logged
         do_log = logged is None or (at - logged).total_seconds() >= 30
-        publish_runtime_state(store, equity=equity, currency=currency, fresh=fresh, at=at,
-                              marks=self._mark_rows(book), daily_limit=daily, log=do_log)
+        marks = self._mark_rows(book)
+        if getattr(brakes, "_pct_brakes", False):
+            limits = brakes.effective_limits(currency)
+            block = None if limits is not None else "start_base_unconfirmed"
+            daily = None if limits is None else limits[0]
+            drawdown = None if limits is None else limits[1]
+            publish_runtime_state(store, equity=equity, currency=currency, fresh=fresh, at=at,
+                                  marks=marks, daily_limit=daily, drawdown_limit=drawdown,
+                                  block_reason=block, log=do_log)
+        else:
+            limits = brakes._limits(currency)
+            daily = None if limits is None else limits[0]
+            publish_runtime_state(store, equity=equity, currency=currency, fresh=fresh, at=at,
+                                  marks=marks, daily_limit=daily, log=do_log)
         if do_log:
             self._brake_logged = at
 

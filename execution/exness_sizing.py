@@ -30,12 +30,25 @@ def unified_sizing_enabled(env=None):
     return raw == "1"
 
 
-def _unified_on(unified):
+def _unified_on(unified, env=None):
+    """``True`` / ``False`` win. A passed mapping is next. Otherwise the process environment."""
     if unified is True:
         return True
     if unified is False:
         return False
+    if env is not None:
+        return unified_sizing_enabled(env)
     return unified_sizing_enabled()
+
+
+def unified_lots(equity, balance, entry, stop, spec, fraction=RISK_FRACTION_CAP, risk_cap=None):
+    """One size for every call site when unified sizing is on.
+
+    Budget is the lesser of ``fraction`` of equity, of balance, and ``risk_cap``
+    (``AI_FLOOR_EXNESS_RISK_CAP``, else 5 USD or 100 USC). Lots are floored to ``volume_step``,
+    never raised to ``volume_min``, and never left above ``volume_max``.
+    """
+    return _one_path(equity, balance, entry, stop, spec, fraction, risk_cap)
 
 
 def _pos(value):
@@ -99,14 +112,26 @@ def _one_path(equity, balance, entry, stop, spec, fraction, usd_cap):
     return lots, None
 
 
-def size_lots(balance, risk_fraction, entry, stop, spec, *, unified=None):
-    """``(lots, reason)``. Lots are floored to ``volume_step`` and never raised to ``volume_min``."""
-    if _unified_on(unified):
-        fraction = _pos(risk_fraction) if not isinstance(risk_fraction, bool) else None
-        balance_ok = _pos(balance)
-        if fraction is None or balance_ok is None:
-            return Decimal(0), "sizing_invalid"
-        return _one_path(balance_ok, balance_ok, entry, stop, spec, fraction, balance_ok * fraction)
+def size_lots(balance, risk_fraction, entry, stop, spec, *, unified=None, equity=None, currency=None, env=None,
+              risk_cap=None):
+    """``(lots, reason)``. Lots are floored to ``volume_step`` and never raised to ``volume_min``.
+
+    With unified sizing on, this is ``unified_lots``: the account risk cap and the symbol volume limits.
+    ``unified=False`` keeps the formula below even if the flag is set. A missing cap and currency keeps
+    the previous unified path (the fraction of balance is the money cap) so an older caller still sizes.
+    """
+    if _unified_on(unified, env):
+        used_equity = balance if equity is None else equity
+        cap = risk_cap
+        if cap is None and currency is not None:
+            cap = account_risk_cap(currency, env)
+        if cap is None:
+            balance_ok = _pos(balance)
+            fraction = _pos(risk_fraction) if not isinstance(risk_fraction, bool) else None
+            if balance_ok is None or fraction is None:
+                return Decimal(0), "sizing_invalid"
+            cap = balance_ok * fraction
+        return unified_lots(used_equity, balance, entry, stop, spec, risk_fraction, cap)
     if not isinstance(spec, InstrumentSpec):
         return Decimal(0), "symbol_spec_missing"
     balance, entry, stop = _pos(balance), _pos(entry), _pos(stop)
@@ -124,15 +149,16 @@ def size_lots(balance, risk_fraction, entry, stop, spec, *, unified=None):
 
 
 def capped_lots(equity, balance, entry, stop, spec, fraction=RISK_FRACTION_CAP, usd_cap=USD_RISK_CAP, *,
-                unified=None):
+                unified=None, currency=None, env=None):
     """``(lots, reason)``. Budget is the lesser of ``fraction`` of equity, of balance, and ``usd_cap``.
 
     Lots are floored to ``volume_step`` and never raised to ``volume_min``. ``entry`` and ``stop`` are the
     prices the order will actually use. ``unified=True`` (or ``AI_FLOOR_UNIFIED_SIZING=1``) also applies
-    ``volume_max``. The default leaves this function byte-identical to the live path.
+    ``volume_max`` through ``unified_lots``. ``unified=False`` leaves this function byte-identical to the
+    live path, including ignoring ``volume_max``.
     """
-    if _unified_on(unified):
-        return _one_path(equity, balance, entry, stop, spec, fraction, usd_cap)
+    if _unified_on(unified, env):
+        return unified_lots(equity, balance, entry, stop, spec, fraction, usd_cap)
     if not isinstance(spec, InstrumentSpec):
         return Decimal(0), "symbol_spec_missing"
     equity, balance = _pos(equity), _pos(balance)
