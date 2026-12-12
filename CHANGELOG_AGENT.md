@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-12 — A-7 v2: paper_contracts intacto, pausa compartida, preflight Exness
+
+- `runtime/paper_contracts.py` vuelve a ser byte-idéntico a `main`. `runtime/instruments.py` es una copia aparte de `paper_instruments` para el runner Exness. `test_phase8_p4b.py` deja de ver un diff de ese archivo desde `979e1e6`.
+- `runtime/symbol_pause.py` queda como helper vivo (scheduler, ciclo, panel). No se puede borrar.
+- Con `AI_FLOOR_BROKER=exness` el preflight de `runtime/cloud.py` no exige una fila en `paper_accounts`. Sin esa clave el resume sigue bloqueado.
+- Un ciclo `COMPLETED` / `EXNESS` entra en el resumen diario y el panel lo muestra como «Exness», sin marcarlo fallido.
+- Sin merge, sin deploy, sin cambio de `render.yaml`, env, estrategia ni frenos.
+
 ## 2026-12-12 — inventario A-7 y el ciclo Exness ya no carga el motor PAPER
 
 - Con `AI_FLOOR_BROKER=exness`, importar `runtime.cloud` y `runtime.service`, construir `OperationalRuntime` y dar un tick no carga `execution.paper_broker`, `runtime.paper_contracts`, `execution.pending_order_gate` ni `execution.position_catch_up`. El tick sigue en sesión, reclama el slot y llama a `on_cycle` → `manage`. La instantánea del escritorio se guarda sin pasar por el broker simulado.

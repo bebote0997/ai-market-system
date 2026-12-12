@@ -153,12 +153,57 @@ class PaperEngineUnloadedTests(unittest.TestCase):
 
     def test_shared_instrument_specs_match(self):
         from runtime.instruments import paper_instruments as shared
-        from runtime.paper_contracts import paper_instruments as reexport
-        left, right = shared(), reexport()
-        self.assertEqual(set(left), {"XAUUSD", "EURUSD"})
-        self.assertEqual(
-            [(spec.symbol, spec.price_increment, spec.quantity_increment) for spec in left.values()],
-            [(spec.symbol, spec.price_increment, spec.quantity_increment) for spec in right.values()])
+        from runtime.paper_contracts import paper_instruments as frozen
+        self.assertEqual(shared(), frozen())
+        self.assertNotIn("runtime.instruments", (ROOT / "runtime" / "paper_contracts.py").read_text(encoding="utf-8"))
+
+    def test_exness_final_status_does_not_break_summary_or_panel(self):
+        from datetime import datetime, timedelta, timezone
+        from storage.database import Store
+        from storage.daily_summary import build_daily_summary
+        from runtime.health import health
+        from runtime.notifications import paper_summary_text
+        from ui.i18n_es import status_text
+        from ui.liquid.model import build_dashboard
+        from ui.views.system import health_rows
+        import tempfile
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "trading.db"
+        at = datetime(2026, 9, 19, tzinfo=timezone.utc)
+        run_at = at - timedelta(hours=4)
+        store = Store(path)
+        self.addCleanup(store.close)
+        store.set_state("enabled_symbols", '["EURUSD"]')
+        store.set_state("scheduler", "RUNNING")
+        store.set_state("heartbeat", run_at.isoformat())
+        store.set_state("market_data_provider", "CURRENT")
+        store.db.execute(
+            "INSERT INTO runs(slot_key,run_id,symbol,as_of,started_at,completed_at,status,final_status) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("eur-exness", "eur-exness", "EURUSD", run_at.isoformat(), run_at.isoformat(),
+             run_at.isoformat(), "COMPLETED", "EXNESS"))
+        store.save_snapshot("EURUSD", {"schema_version": "1.0", "symbol": "EURUSD", "as_of": run_at.isoformat(),
+                                        "state": "CURRENT", "freshness": "CURRENT"})
+        store.db.commit()
+        summary = build_daily_summary(store, at)
+        text = paper_summary_text(summary)
+        self.assertEqual(summary["cycles"], 1)
+        self.assertEqual(summary["last_cycle_status"], "COMPLETED")
+        self.assertEqual(summary["last_cycle_final_status"], "EXNESS")
+        self.assertEqual(summary["realized_pnl_day"], 0)
+        self.assertIn("last_cycle_final_status: EXNESS", text)
+        report = health(store, now=run_at)
+        self.assertEqual(report["last_cycle_status"], "EXNESS")
+        self.assertEqual(report["status"], "ONLINE")
+        labels = dict(health_rows(report))
+        self.assertEqual(labels["Estado del último ciclo"], "EXNESS")
+        self.assertNotIn(labels["Estado del último ciclo"], {"ERROR", "CRITICAL", "FAILED", "Fallido", "Error"})
+        self.assertEqual(status_text("EXNESS"), "EXNESS")
+        view = build_dashboard(env={"AI_FLOOR_BROKER": "exness"}, now=run_at, flags={}, health=report, errors=[])
+        self.assertEqual(view["system"]["last_cycle"], "Exness")
+        self.assertEqual(view["system"]["state"], "ok")
+        self.assertNotIn("Último ciclo", view["unavailable"])
 
 
 if __name__ == "__main__":

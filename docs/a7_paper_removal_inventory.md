@@ -12,7 +12,7 @@ Módulos que simulan órdenes, fills o el tamaño PAPER. Con el broker Exness no
 |---|---|---|
 | `execution/paper_broker.py` | `PaperBroker`: submit, fill, `save_paper` | Sigue en el árbol. Solo se importa dentro de `_broker` y del arranque que no es Exness. |
 | `execution/paper_broker_adapter.py` | Envoltorio `BrokerPort` sin cablear | **Borrado**, con `test_broker_paper_adapter.py`. |
-| `runtime/paper_contracts.py` | `apply_paper_quantity_increment` | No se importa en el camino Exness. Reexporta `paper_instruments`. |
+| `runtime/paper_contracts.py` | `apply_paper_quantity_increment` y `paper_instruments` | **Byte-idéntico a `main`.** `test_phase8_p4b.py:611` rechaza cualquier diff de este archivo desde `979e1e6`. El runner Exness no lo importa: usa `runtime/instruments.py`. |
 | `execution/pending_order_gate.py` | Evaluación de órdenes PENDING vía `PaperBroker` | Import perezoso. El tick Exness vuelve antes. |
 | `execution/position_catch_up.py` | Catch-up de posiciones PAPER | Igual. |
 | `execution/risk_reservation.py` | Reserva que construye `PaperBroker` | Solo entra por `opposite_policy` → `conflict_path`. El arranque Exness ya no importa esa cadena. |
@@ -27,7 +27,7 @@ Módulos que simulan órdenes, fills o el tamaño PAPER. Con el broker Exness no
 | Arranque, otro broker | Igual que antes: crea `PaperAccount` con `PaperBroker` si falta, y comprueba posiciones huérfanas. | (a) se conserva para la suite |
 | `_broker` | Import perezoso de `PaperBroker`. | (a) |
 | `manage_trade_duration` | Primero `exness_session.manage`. Si el broker es Exness, no entra al bucle PAPER. | Exness (b); bucle PAPER (a) |
-| `close_paused_symbols` | Con Exness no llama a `_broker` (el aplanado XAUUSD es PAPER). | (a) apartado |
+| `close_paused_symbols` | Con Exness no llama a `_broker`. La pregunta `symbol_pause.is_paused` sí corre en el scheduler y en el ciclo: XAUUSD no entra. El aplanado simulado es PAPER. | predicado (b); escritura PAPER (a), saltada en Exness |
 | `_run_cycle`, datos frescos, broker Exness | Guarda instantánea de escritorio (`_with_desk`) y termina `EXNESS`. Luego `run_cycle` llama a `on_cycle` → `manage`. No llama a `apply_paper_quantity_increment`, al catch-up ni a `submit_plan`. | (b) el manage Exness; (a) el resto del ciclo PAPER |
 | `_run_cycle`, otro broker | Ciclo PAPER completo, imports perezosos en el mismo sitio de siempre. | (a) se conserva |
 | `pace_exness`, `refresh_exness_link`, `refresh_chart_cache` | Cadencia, enlace y gráfica. No usan `PaperBroker`. | (b) |
@@ -46,10 +46,11 @@ Motor y apoyo directo:
 - `execution/pending_order_gate.py`
 - `execution/position_catch_up.py`
 - `execution/risk_reservation.py`
-- `runtime/paper_contracts.py` (`apply_paper_quantity_increment`; el reexport de specs puede quedarse o moverse del todo a `runtime/instruments.py`)
-- `execution/opposite_policy.py` y `execution/conflict_path.py` en la parte que solo existe para cerrar una operación PAPER
-- `runtime/symbol_pause.py` (pausa XAUUSD del motor PAPER)
-- `runtime/genesis_prepare.py` (cuenta génesis PAPER)
+- `runtime/paper_contracts.py` (`apply_paper_quantity_increment` y la copia congelada de `paper_instruments`). No se borra y no se edita: tiene que seguir byte-idéntico a `main`.
+- `execution/opposite_policy.py` y `execution/conflict_path.py` en la parte que solo cierra una operación PAPER. El arranque Exness no los importa (`runtime/service.py` solo entra ahí si el broker no es Exness). Ningún módulo `exness_*`, el scheduler ni el panel los importan.
+- `runtime/genesis_prepare.py` (cuenta génesis PAPER; comando aparte, no el ciclo vivo)
+
+`runtime/symbol_pause.py` **no** está en esta lista. Exness lo usa en vivo. Ver (b).
 
 Pruebas y replay que importan `PaperBroker` o `apply_paper_quantity_increment` (no las de Exness):
 
@@ -68,17 +69,18 @@ Pruebas y replay que importan `PaperBroker` o `apply_paper_quantity_increment` (
 
 ## (b) Helper compartido — Exness lo sigue necesitando
 
-Hay que conservarlo, o sacarlo de un módulo `paper_*` sin cambiar el comportamiento Exness. Este PR hace la extracción del único helper que el runner vivo importaba desde `paper_contracts`.
+Hay que conservarlo. `paper_instruments` del runner es una copia en `runtime/instruments.py`; `runtime/paper_contracts.py` no se toca.
 
 | Helper | Dónde queda | Por qué Exness lo usa |
 |---|---|---|
-| `paper_instruments()` | `runtime/instruments.py` (nuevo). `runtime/paper_contracts.py` lo reexporta. `runtime/cloud_runner.py` importa el módulo nuevo. | Mismos incrementos que ya recibía `DemoRunner`. |
+| `paper_instruments()` | `runtime/instruments.py`, copia independiente. `runtime/paper_contracts.py` no lo importa y no cambia. `runtime/cloud_runner.py` importa el módulo nuevo. | Mismos incrementos que ya recibía `DemoRunner`, sin cargar el adaptador de cantidad. |
+| `runtime.symbol_pause.is_paused` | `runtime/symbol_pause.py` | El tick vivo no abre ciclo de XAUUSD. `runtime/scheduler.py:6,59-60`, `runtime/service.py:29,704,866,885,1212`, `ui/state.py:53`, `ui/floor_payload.py:684`, `ui/i18n_es.py:687`, `ui/views/luxury.py:712`. El aplanado PAPER de esa pausa no corre cuando el broker es Exness. |
 | `entries_blocked` | `execution/trade_duration.py` | `ExnessSession.manage` (viernes). |
 | `fresh_snapshot` | `runtime/gates.py` | El ciclo sigue leyendo frescura antes de la vuelta Exness. |
 | Tipos `PaperAccount` / órdenes | `execution/contracts.py`, `storage/codec.py` | Filas ya escritas. El arranque Exness no crea una cuenta nueva. |
 | Tablas `paper_*` | `storage/database.py` | `runtime/exness_purge.py` las vacía con confirmación. El tick Exness no llama a `save_paper`. |
 | Sesión, combo, frenos, panel | `execution/exness_*.py`, `execution/session_combo.py`, `ui/` | El tick llama a `manage`. La instantánea lleva el escritorio que la sesión ya tenía. |
-| `runtime/cloud.py` | Sin cambios de lógica | Sigue siendo el entrypoint. No importa el motor PAPER. |
+| `runtime/cloud.py` | El preflight Exness no exige una fila en `paper_accounts` (`runtime/cloud.py:246-251`). El resto del preflight no cambia. | Un disco nuevo o una purga dejarían la tabla vacía y el resume fallaría. |
 
 El panel (`ui/views/luxury.py`, `ui/i18n_es.py`, `ui/exness_present.py`, `test_ui_no_paper_label.py`, `test_exness_dashboard.py`) se queda. Parte del texto dice PAPER como histórico o como etiqueta de seguridad. No es el motor.
 
@@ -102,7 +104,7 @@ Tampoco se tocan variables de entorno vivas, reglas del session combo ni el esta
 ## Qué hace el tick Exness después de este corte
 
 1. `Scheduler.tick` en sesión no aplana XAUUSD por el broker PAPER.
-2. `run_cycle` reclama el slot, exige datos frescos y, si el broker es Exness, guarda la instantánea y devuelve `EXNESS`.
+2. `run_cycle` reclama el slot, exige datos frescos y, si el broker es Exness, guarda la instantánea y termina el run con `status=COMPLETED` y `final_status=EXNESS` (`runtime/service.py:1339-1347`, `store.finish`). `last_cycle_final_status` del resumen diario es esa cadena y el ciclo cuenta (no es `SESSION_SKIPPED`). El panel de salud deja el texto `EXNESS` (`ui/i18n_es.status_text`: un código sin `_` no se reescribe). Liquid lo muestra como «Exness» (`ui/liquid/model._status_text`). No entra en `{ERROR, CRITICAL, FAILED}`. `last_success` sí se escribe, porque `EXNESS` no está en la lista que `Store.finish` excluye (`storage/database.py:270`).
 3. `run_cycle` llama a `session.on_cycle`, que llama a `manage` (combo, frenos, viernes). Un plan del motor no se convierte en orden Exness (`session_combo_only`), igual que antes.
 4. Fuera de sesión, `manage_trade_duration` llama a `manage` y no recorre órdenes PAPER.
 
@@ -116,4 +118,6 @@ Las órdenes del combo salen de `ExnessSession.manage`, no de `PaperBroker.submi
 - el tick devuelve `EXNESS` y `manage` corre una vez;
 - `runtime/service.py` no importa el motor en el tope del archivo;
 - no queda ningún import de `execution.paper_broker_adapter`;
-- `paper_instruments()` del módulo nuevo y el reexport coinciden.
+- `runtime/instruments.paper_instruments()` coincide con el de `runtime/paper_contracts.py`, y ese archivo no importa `runtime.instruments`;
+- el preflight Exness resume sin fila en `paper_accounts` (`test_cloud_resume.py`);
+- un run `COMPLETED` / `EXNESS` no rompe el resumen diario ni el panel.
