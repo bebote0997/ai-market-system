@@ -222,6 +222,10 @@ def _reason(text):
         return "pérdida diaria"
     if text == "drawdown":
         return "caída máxima"
+    if text == "start_base_unconfirmed":
+        return "base de inicio sin confirmar"
+    if text == "pct_config_invalid":
+        return "porcentaje de freno inválido"
     if text in (None, "", "none"):
         return "ninguno"
     if isinstance(text, str) and text.isascii() and text.replace("_", "").isalnum() and len(text) <= 32:
@@ -234,23 +238,45 @@ def brake_view(env=None, flags=None):
     env = os.environ if env is None else env
     found = _flags(env) if flags is None else dict(flags)
     from execution.exness_brakes import (
-        DAILY_ENV, DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, DAY_UNRECONCILED_FLAG, DRAWDOWN_ENV,
+        BLOCK_FLAG, DAILY_ENV, DAY_EQUITY_FLAG, DAY_TRANSFERS_FLAG, DAY_UNRECONCILED_FLAG, DRAWDOWN_ENV,
         HALT_FLAG, REASON_FLAG, START_FLAG, START_TRANSFERS_FLAG, START_UNRECONCILED_FLAG,
-        USC_DAILY, USC_DRAWDOWN, _env_amount, _stored)
+        USC_DAILY, USC_DRAWDOWN, ExnessBrakes, _env_amount, _stored, pct_brakes_enabled)
     from execution.exness_sizing import account_risk_cap
     store = _FlagMap(found)
+    blocked = None
+    if pct_brakes_enabled(env):
+        brakes = ExnessBrakes.from_env(store, env)
+        limits = None if brakes is None else brakes.effective_limits("USC")
+        if brakes is None:
+            daily, drawdown = None, None
+            blocked = "pct_config_invalid"
+        elif limits is None:
+            daily, drawdown = None, None
+            blocked = _stored(store, BLOCK_FLAG)
+            if blocked in (None, "none"):
+                blocked = "start_base_unconfirmed"
+        else:
+            daily, drawdown = limits
+    else:
+        daily = _env_amount(env.get(DAILY_ENV), USC_DAILY)
+        drawdown = _env_amount(env.get(DRAWDOWN_ENV), USC_DRAWDOWN)
+    halt = _stored(store, HALT_FLAG) == "1"
+    reason = _stored(store, REASON_FLAG)
+    if blocked and not halt:
+        reason = blocked
     return {
         "cap": account_risk_cap("USC", env),
-        "daily": _env_amount(env.get(DAILY_ENV), USC_DAILY),
-        "drawdown": _env_amount(env.get(DRAWDOWN_ENV), USC_DRAWDOWN),
+        "daily": daily,
+        "drawdown": drawdown,
+        "blocked_reason": blocked,
         "brake_start": _stored(store, START_FLAG),
         "day_base": _stored(store, DAY_EQUITY_FLAG),
         "day_transfers": _stored(store, DAY_TRANSFERS_FLAG),
         "cycle_transfers": _stored(store, START_TRANSFERS_FLAG),
         "day_unreconciled": _stored(store, DAY_UNRECONCILED_FLAG),
         "cycle_unreconciled": _stored(store, START_UNRECONCILED_FLAG),
-        "halt": _stored(store, HALT_FLAG) == "1",
-        "halt_reason": _stored(store, REASON_FLAG),
+        "halt": halt,
+        "halt_reason": reason,
     }
 
 

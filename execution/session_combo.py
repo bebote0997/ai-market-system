@@ -231,11 +231,15 @@ def fix_signal(bars, symbol, at):
 
 
 def size_for_cap(equity, balance, entry, stop, spec, currency="USD", env=None):
-    """Budget is the lesser of 1% of equity, 1% of balance, and the currency cap. ``entry`` is the fill."""
+    """Budget is the lesser of 1% of equity, 1% of balance, and the currency cap. ``entry`` is the fill.
+
+    ``AI_FLOOR_UNIFIED_SIZING`` exact ``1`` on ``env`` also clamps to ``volume_max``. Any other value keeps
+    the formula below.
+    """
     cap = account_risk_cap(currency, env)
     if cap is None:
         return Decimal(0), "currency_unsupported"
-    return capped_lots(equity, balance, entry, stop, spec, usd_cap=cap)
+    return capped_lots(equity, balance, entry, stop, spec, usd_cap=cap, currency=currency, env=env)
 
 
 def _log(event, **detail):
