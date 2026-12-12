@@ -171,10 +171,8 @@ class ExnessSession:
             # ``manage`` turns the broker's read cache off when it ends, so outside it
             # ``_read_cache`` is always None. The book ``manage`` last read is kept for the
             # re-pricing between cycles. No broker call beyond the 30 s desk read above.
-            from execution.exness_brakes import flag_is_on
             cache.refresh(at, client=client, quotes=quotes, desk=getattr(self, "desk", None),
-                          book=getattr(self, "_chart_book", None),
-                          ticket_match=flag_is_on(self._env, "AI_FLOOR_TICKET_MATCH"))
+                          book=getattr(self, "_chart_book", None))
         except Exception as exc:  # noqa: BLE001 - a chart read must not stop the poll
             LOG.warning("component=exness event=CHART_CACHE_FAILED error_type=%s detail=%s",
                         type(exc).__name__, safe_detail(exc))
@@ -313,6 +311,27 @@ class ExnessSession:
                          "profit": None if profit is None else format(profit, "f")})
         return rows
 
+    def _refresh_cycle_deals(self, at):
+        """Live closed-deal cache for cycle P/L. Off unless the flag is exactly ``1``.
+
+        This does not clear ``_history_backfill_done``. A new close after that latch
+        still reaches the panel. At most one GET per 60 seconds.
+        """
+        from execution.exness_brakes import flag_is_on
+        if not flag_is_on(self._env, "AI_FLOOR_CYCLE_PNL_FROM_DEALS"):
+            return
+        if not isinstance(at, datetime) or at.tzinfo is None or at.utcoffset() is None:
+            return
+        last = getattr(self, "_cycle_deals_at", None)
+        if isinstance(last, datetime) and last.tzinfo is not None and 0 <= (at - last).total_seconds() < 60:
+            return
+        self._cycle_deals_at = at
+        try:
+            from execution.combo_history import refresh_cycle_deals
+            refresh_cycle_deals(self.broker, at)
+        except Exception as exc:  # noqa: BLE001 - the panel keeps the previous cache
+            LOG.warning("component=session_combo event=CYCLE_DEALS_FAILED error_type=%s", type(exc).__name__)
+
     def _backfill_history(self):
         """GET-only fill of missing historial fields. A failure does not stop the session."""
         if self._combo is None or self._history_backfill_done:
@@ -329,6 +348,7 @@ class ExnessSession:
     def _manage(self, at, bars):
         try:
             self._backfill_history()
+            self._refresh_cycle_deals(at)
             if bars is None:
                 bars = self._bars(at)
             fresh = self.broker.note_link()

@@ -323,17 +323,21 @@ class ExnessBrakes:
             return BrakeStatus(False, False, "invalid_time")
         daily_base_on = flag_is_on(env, DAILY_BASE_ENV)
         day_transfers = None
+        day_open = None
+        defer_daily = False
         if self._store.get_flag(DAY_FLAG) != key or _money(self._store.get_flag(DAY_EQUITY_FLAG)) is None:
             if daily_base_on:
                 # Empty or restarted state. Never copy the current equity: that hides today's loss.
+                # A missing deal read defers only this daily base. Drawdown still runs below.
                 base = reconstruct_daily_base(balance, closed_pnl, transfers)
                 if base is None:
-                    return BrakeStatus(False, False, "equity_unavailable")
-                day_transfers = _money(transfers)
-                self._store.set_flag(DAY_FLAG, key)
-                self._store.set_flag(DAY_EQUITY_FLAG, format(base, "f"))
-                self._store.set_flag(DAY_TRANSFERS_FLAG, format(day_transfers, "f"))
-                day_open = base
+                    defer_daily = True
+                else:
+                    day_transfers = _money(transfers)
+                    self._store.set_flag(DAY_FLAG, key)
+                    self._store.set_flag(DAY_EQUITY_FLAG, format(base, "f"))
+                    self._store.set_flag(DAY_TRANSFERS_FLAG, format(day_transfers, "f"))
+                    day_open = base
             else:
                 self._store.set_flag(DAY_FLAG, key)
                 self._store.set_flag(DAY_EQUITY_FLAG, format(equity, "f"))
@@ -346,19 +350,24 @@ class ExnessBrakes:
         if start is None:
             start = self._configured_start if self._configured_start is not None else equity
             self._store.set_flag(START_FLAG, format(start, "f"))
-        if day_open is None or start is None or day_open <= 0 or start <= 0:
+        if start is None or start <= 0:
             return BrakeStatus(False, False, "equity_unavailable")
-        loss = day_open - equity
-        if daily_base_on:
-            # Transfers since 17:00 are in both the balance and the equity. Adding them back
-            # keeps a deposit from hiding the loss that the reconstructed base already removed.
-            loss += Decimal(0) if day_transfers is None else day_transfers
-        if loss >= daily_limit:
-            self._halt("daily_loss")
-            return BrakeStatus(False, True, "daily_loss")
+        if not defer_daily:
+            if day_open is None or day_open <= 0:
+                return BrakeStatus(False, False, "equity_unavailable")
+            loss = day_open - equity
+            if daily_base_on:
+                # Transfers since 17:00 are in both the balance and the equity. Adding them back
+                # keeps a deposit from hiding the loss that the reconstructed base already removed.
+                loss += Decimal(0) if day_transfers is None else day_transfers
+            if loss >= daily_limit:
+                self._halt("daily_loss")
+                return BrakeStatus(False, True, "daily_loss")
         if start - equity >= drawdown_limit:
             self._halt("drawdown")
             return BrakeStatus(False, True, "drawdown")
+        if defer_daily:
+            return BrakeStatus(False, False, "equity_unavailable")
         return BrakeStatus(True, False, None)
 
 

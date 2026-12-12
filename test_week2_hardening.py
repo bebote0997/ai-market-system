@@ -1,4 +1,4 @@
-"""Week 2 hardening: daily base, cycle P/L, overnight book, ticket match. All flags default off."""
+"""Week 2 hardening: daily base, cycle P/L, overnight book. All flags default off."""
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -8,19 +8,19 @@ from types import SimpleNamespace
 import unittest
 
 from execution.broker_port import BrokerBalance
-from execution.chart_cache import ChartCache, positions_from_desk
+from execution.combo_history import (
+    DEALS_AT_FLAG, DEALS_INCOMPLETE_FLAG, _json_deals, fetch_deals)
 from execution.exness_brakes import (
-    DAILY_BASE_ENV, DAY_EQUITY_FLAG, DAY_FLAG, DAY_TRANSFERS_FLAG, ExnessBrakes, MemoryFlags,
-    reconstruct_daily_base)
+    DAILY_BASE_ENV, DAY_EQUITY_FLAG, DAY_FLAG, DAY_TRANSFERS_FLAG, START_FLAG, BrakeStatus,
+    ExnessBrakes, MemoryFlags, reconstruct_daily_base)
 from execution.exness_broker import ExnessBroker
 from execution.exness_session import ExnessSession
-from execution.exness_sizing import InstrumentSpec, floating_pnl
-from execution.exness_stream import QuoteBook
-from execution.exness_transport import FakeExnessTransport, Position
+from execution.exness_transport import FakeExnessTransport
 from runtime.overnight_book import DESK_FLAG, FLAG as OVERNIGHT_ENV, in_window
 from runtime.scheduler import Scheduler
 from runtime.service import OperationalRuntime
-from ui.liquid.model import CYCLE_PNL_ENV, MISSING, apply_chart_feed, build_dashboard
+from test_combo_history import FakeBroker, FakeHistoryClient
+from ui.liquid.model import CYCLE_PNL_ENV, MISSING, build_dashboard
 from ui.liquid.render import fragment
 
 
@@ -85,6 +85,16 @@ class DailyBaseTests(unittest.TestCase):
         self.assertEqual(Decimal(store.get_flag(DAY_EQUITY_FLAG)), Decimal("10000"))
         self.assertEqual(Decimal(store.get_flag(DAY_TRANSFERS_FLAG)), Decimal("500"))
         self.assertEqual(status.reason, "daily_loss")
+
+    def test_extreme_drawdown_still_flattens_when_deals_fail(self):
+        brakes, store = self.brakes("250")
+        store.set_flag(START_FLAG, "10000")
+        status = brakes.evaluate(Decimal("100"), "USD", NOW, env=_on({DAILY_BASE_ENV: "1"}),
+                                 balance=Decimal("100"), closed_pnl=None, transfers=None)
+        self.assertTrue(status.flatten)
+        self.assertEqual(status.reason, "drawdown")
+        self.assertIsNone(store.get_flag(DAY_EQUITY_FLAG))
+        self.assertIsNone(store.get_flag(DAY_FLAG))
 
     def test_incomplete_deals_do_not_rebase_onto_current_equity(self):
         brakes, store = self.brakes()
@@ -322,80 +332,133 @@ class OvernightTests(unittest.TestCase):
         self.assertEqual(seen, [AT_0230])
 
 
-class TicketMatchTests(unittest.TestCase):
-    def spec(self):
-        return InstrumentSpec(Decimal("0.01"), Decimal("0.01"), 5, Decimal("1000"), Decimal("100"))
+def _close_row(ticket, profit, when, commission="-1", swap="-0.5"):
+    return {"deal": {"type": "close", "position_id": ticket, "profit": {"amount": profit},
+                     "commission": commission, "swap": swap, "instrument": "EURUSD",
+                     "create_time": when},
+            "event_time": when}
 
-    def book(self, quotes, *rows):
-        return SimpleNamespace(positions=rows, specs={"EURUSD": self.spec()}, quotes=quotes)
 
-    def test_two_positions_on_one_symbol_keep_distinct_floating_pnl(self):
-        quotes = QuoteBook()
-        at = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
-        quotes.note_tick(Decimal("1.08100"), Decimal("1.08120"), at, symbol="EURUSD")
-        first = Position("1", "EURUSD", "LONG", Decimal("0.01"), Decimal("1.08000"))
-        second = Position("2", "EURUSD", "LONG", Decimal("0.01"), Decimal("1.07000"))
-        desk = {"positions": [
-            {"position_id": "1", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",
-             "open_price": "1.08000", "profit": "9"},
-            {"position_id": "2", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",
-             "open_price": "1.07000", "profit": "8"},
-        ], "orders": []}
-        listed = positions_from_desk("EURUSD", desk)
-        self.assertEqual([row["ticket"] for row in listed], ["1", "2"])
-        self.assertNotEqual(listed[0]["floating"], listed[1]["floating"])
-        cache = ChartCache()
-        cache.refresh(at, quotes=quotes, desk=desk, book=self.book(quotes, first, second), ticket_match=True)
-        rows = cache.view("EURUSD")["positions"]
-        expect_first = format(floating_pnl("LONG", Decimal("1.08000"), Decimal("1.08100"),
-                                            Decimal("0.01"), self.spec()), "f")
-        expect_second = format(floating_pnl("LONG", Decimal("1.07000"), Decimal("1.08100"),
-                                             Decimal("0.01"), self.spec()), "f")
-        self.assertNotEqual(expect_first, expect_second)
-        self.assertEqual([row["ticket"] for row in rows], ["1", "2"])
-        self.assertEqual(rows[0]["floating"], expect_first)
-        self.assertEqual(rows[1]["floating"], expect_second)
-        panel = {"currency": "USC", "positions": {"state": "rows", "rows": [
-            {"symbol": "EURUSD", "ticket": "1", "floating": "0", "floating_tone": ""},
-            {"symbol": "EURUSD", "ticket": "2", "floating": "0", "floating_tone": ""},
-        ]}}
-        raw = json.dumps({"symbols": {"EURUSD": {"positions": rows}}})
-        fed = apply_chart_feed(panel, raw, env=_on({"AI_FLOOR_TICKET_MATCH": "1"}))
-        left = fed["positions"]["rows"][0]["floating"]
-        right = fed["positions"]["rows"][1]["floating"]
-        self.assertNotEqual(left, right)
-        self.assertIn("1.00 USC", left)
-        self.assertNotIn("11.00", left)
-        self.assertIn("11.00 USC", right)
+class _Pages:
+    def __init__(self):
+        self.account_id = "99"
+        self.n = 0
 
-    def test_flag_off_still_copies_the_single_symbol_position(self):
-        quotes = QuoteBook()
-        at = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
-        quotes.note_tick(Decimal("1.08100"), Decimal("1.08120"), at, symbol="EURUSD")
-        first = Position("1", "EURUSD", "LONG", Decimal("0.01"), Decimal("1.08000"))
-        second = Position("2", "EURUSD", "LONG", Decimal("0.01"), Decimal("1.07000"))
-        desk = {"positions": [
-            {"position_id": "1", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",
-             "open_price": "1.08000", "profit": "9"},
-            {"position_id": "2", "instrument": "EURUSD", "side": "LONG", "volume": "0.01",
-             "open_price": "1.07000", "profit": "8"},
-        ], "orders": []}
-        cache = ChartCache()
-        cache.refresh(at, quotes=quotes, desk=desk, book=self.book(quotes, first, second))
-        view = cache.view("EURUSD")
-        self.assertNotIn("positions", view)
-        expect_first = format(floating_pnl("LONG", Decimal("1.08000"), Decimal("1.08100"),
-                                            Decimal("0.01"), self.spec()), "f")
-        self.assertEqual(view["position"]["floating"], expect_first)
-        panel = {"currency": "USC", "positions": {"state": "rows", "rows": [
-            {"symbol": "EURUSD", "ticket": "1", "floating": "0", "floating_tone": ""},
-            {"symbol": "EURUSD", "ticket": "2", "floating": "0", "floating_tone": ""},
-        ]}}
-        raw = json.dumps({"symbols": {"EURUSD": {"position": view["position"]}}})
-        fed = apply_chart_feed(panel, raw, env=_on())
-        self.assertEqual(fed["positions"]["rows"][0]["floating"], fed["positions"]["rows"][1]["floating"])
-        self.assertIn("1.00 USC", fed["positions"]["rows"][0]["floating"])
-        self.assertNotIn("11.00", fed["positions"]["rows"][0]["floating"])
+    def get_json(self, path):
+        self.n += 1
+        return {"items": [{"deal": {"type": "close", "position_id": str(self.n),
+                                    "profit": {"amount": "-1"},
+                                    "create_time": "2026-12-09T15:00:00+00:00"},
+                           "event_time": "2026-12-09T15:00:00+00:00"}],
+                "has_more": True, "next_cursor": "p%s" % self.n}
+
+
+class DealCacheTests(unittest.TestCase):
+    def test_json_deals_keep_commission_and_swap_when_present(self):
+        kept = _json_deals([{"type": "close", "position_id": "40", "profit": {"amount": "-50"},
+                             "commission": "-2", "swap": "-1"}])
+        self.assertEqual(kept[0]["commission"], "-2")
+        self.assertEqual(kept[0]["swap"], "-1")
+        plain = _json_deals([{"type": "close", "position_id": "41", "profit": {"amount": "0"}}])
+        self.assertNotIn("commission", plain[0])
+        self.assertNotIn("swap", plain[0])
+
+    def test_eight_pages_still_open_are_incomplete(self):
+        client = _Pages()
+        start = datetime(2026, 12, 8, 22, 0, tzinfo=timezone.utc)
+        self.assertIsNone(fetch_deals(client, start, NOW, strict=True))
+        self.assertEqual(client.n, 8)
+        again = _Pages()
+        rows = fetch_deals(again, start, NOW)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(again.n, 8)
+
+    def test_truncated_pages_do_not_set_the_daily_base_and_back_off(self):
+        history = _Pages()
+        adapter, fake, history = BrokerDailyBaseTests().world("1", history)
+        status = adapter.evaluate_brakes(NOW)
+        self.assertEqual(status.reason, "equity_unavailable")
+        self.assertFalse(status.flatten)
+        self.assertIsNone(fake.get_flag(DAY_EQUITY_FLAG))
+        self.assertEqual(history.n, 8)
+        adapter.evaluate_brakes(NOW + timedelta(seconds=30))
+        self.assertEqual(history.n, 8)
+
+    def test_a_truncated_cycle_read_is_not_used_as_cycle_pnl(self):
+        from execution.combo_history import refresh_cycle_deals
+        store = MemoryFlags()
+        store.set_flag("exness_closed_deals", json.dumps([{
+            "type": "close", "position_id": "1", "profit": {"amount": "-10"},
+            "event_time": "2026-12-09T16:00:00+00:00"}]))
+        broker = FakeBroker(store, _Pages())
+        self.assertFalse(refresh_cycle_deals(broker, NOW))
+        self.assertEqual(store.get_flag(DEALS_INCOMPLETE_FLAG), "1")
+        self.assertTrue(store.get_flag(DEALS_AT_FLAG))
+        snapshot = {"as_of": NOW.isoformat(),
+                    "account_state": {"balance": "10000", "equity": "10457", "currency": "USC"},
+                    "positions": [], "orders": []}
+        flags = {"exness_brake_start": "10000",
+                 "exness_closed_deals": store.get_flag("exness_closed_deals"),
+                 DEALS_INCOMPLETE_FLAG: store.get_flag(DEALS_INCOMPLETE_FLAG)}
+        view = build_dashboard(env=_on({CYCLE_PNL_ENV: "1"}), now=NOW, flags=flags, snapshot=snapshot)
+        self.assertEqual(view["kpis"]["total"]["text"], MISSING)
+        self.assertNotIn("457", view["kpis"]["total"]["text"])
+
+
+class LiveCycleDealsTests(unittest.TestCase):
+    def session(self, env, client):
+        store = MemoryFlags()
+        broker = FakeBroker(store, client, clock=lambda: NOW)
+        broker.note_link = lambda: True
+        broker.evaluate_brakes = lambda at: BrakeStatus(True, False, None)
+        session = ExnessSession.__new__(ExnessSession)
+        session.broker = broker
+        session._env = env
+        session._clock = lambda: NOW
+        session._history_backfill_done = False
+        session._combo = SimpleNamespace(tick=lambda at, bars: None)
+        session._store = store
+        return session, store, client
+
+    def test_a_close_after_the_backfill_latch_enters_cycle_pnl_without_restart(self):
+        first = _close_row("40", "-10", "2026-12-09T16:00:00+00:00")
+        session, store, client = self.session(_on({CYCLE_PNL_ENV: "1"}), FakeHistoryClient([first]))
+        session._manage(NOW, bars=[])
+        self.assertTrue(session._history_backfill_done)
+        after_latch = len(client.paths)
+        self.assertGreater(after_latch, 0)
+        later = NOW + timedelta(minutes=30)
+        session._clock = lambda: later
+        client.deals.append(_close_row("41", "-5", "2026-12-09T16:30:00+00:00", swap="0"))
+        session._manage(later, bars=[])
+        self.assertTrue(session._history_backfill_done)
+        self.assertIs(session._combo is not None, True)
+        self.assertGreater(len(client.paths), after_latch)
+        self.assertIn("41", store.get_flag("exness_closed_deals"))
+        self.assertTrue(store.get_flag(DEALS_AT_FLAG))
+        self.assertIsNone(store.get_flag(DEALS_INCOMPLETE_FLAG))
+        snapshot = {"as_of": later.isoformat(),
+                    "account_state": {"balance": "10000", "equity": "10000", "currency": "USC"},
+                    "positions": [], "orders": []}
+        flags = {"exness_brake_start": "10000",
+                 "exness_closed_deals": store.get_flag("exness_closed_deals"),
+                 DEALS_AT_FLAG: store.get_flag(DEALS_AT_FLAG)}
+        view = build_dashboard(env=session._env, now=later, flags=flags, snapshot=snapshot)
+        # -10-1-0.5 and -5-1+0 = -17.5. The same process, after the latch, picked up ticket 41.
+        self.assertEqual(view["kpis"]["total"]["tone"], "neg")
+        self.assertIn("17.50 USC", view["kpis"]["total"]["text"])
+
+    def test_flag_off_does_not_refresh_deals_after_the_latch(self):
+        client = FakeHistoryClient([_close_row("40", "-10", "2026-12-09T16:00:00+00:00")])
+        session, store, client = self.session(_on(), client)
+        session._manage(NOW, bars=[])
+        after_latch = len(client.paths)
+        client.deals.append(_close_row("41", "-5", "2026-12-09T16:30:00+00:00"))
+        session._manage(NOW + timedelta(minutes=30), bars=[])
+        self.assertEqual(len(client.paths), after_latch)
+        cached = store.get_flag("exness_closed_deals") or ""
+        self.assertNotIn("41", cached)
+        self.assertIsNone(store.get_flag(DEALS_AT_FLAG))
 
 
 if __name__ == "__main__":

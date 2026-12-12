@@ -359,10 +359,16 @@ class ExnessBroker:
                                      closed_pnl=closed, transfers=transfers)
 
     def _flows_since_rollover(self, now):
-        """Closed net and confirmed transfers since 17:00 ET. None when the read is incomplete."""
+        """Closed net and confirmed transfers since 17:00 ET. None when the read is incomplete.
+
+        A failed or 8-page truncated read backs off for 60s. That partial page set is not a base.
+        """
         from execution.combo_history import fetch_deals, history_client
         from execution.daily_loss_limit import day_key
         from execution.exness_brakes import summarize_day_flows
+        hold = getattr(self, "_deal_backoff_until", None)
+        if isinstance(hold, datetime) and hold.tzinfo is not None and now < hold:
+            return None
         try:
             since = datetime.fromisoformat(day_key(now.astimezone(timezone.utc)))
         except (TypeError, ValueError, OverflowError):
@@ -376,9 +382,12 @@ class ExnessBroker:
             rows = fetch_deals(client, since, now + timedelta(seconds=1), keep_cash=True, strict=True)
         except Exception as exc:  # noqa: BLE001 - the host stays out of the log; the base is not invented
             LOG.warning("component=exness event=DAILY_BASE_DEALS_FAILED error_type=%s", type(exc).__name__)
+            self._deal_backoff_until = now + timedelta(seconds=60)
             return None
         if rows is None:
+            self._deal_backoff_until = now + timedelta(seconds=60)
             return None
+        self._deal_backoff_until = None
         return summarize_day_flows(rows, since)
 
     def _entry_blocked(self, plan, book, now):

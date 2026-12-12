@@ -775,26 +775,7 @@ def _brake_state_line(flags, brakes, equity, currency):
     return f"equity {shown} · límite diario {money_line(brakes.get('daily'), 'USC')} · freno {halt}"
 
 
-def _held_for_ticket(block, row):
-    """The chart position whose ticket is this row. A symbol match is not used."""
-    if not isinstance(block, dict):
-        return None
-    ticket = str(row.get("ticket") or "").strip()
-    if not ticket or ticket == MISSING:
-        return None
-    listed = block.get("positions")
-    if isinstance(listed, list):
-        for item in listed:
-            if isinstance(item, dict) and str(item.get("ticket") or "").strip() == ticket:
-                return item
-        return None
-    held = block.get("position")
-    if isinstance(held, dict) and str(held.get("ticket") or "").strip() == ticket:
-        return held
-    return None
-
-
-def apply_chart_feed(view, raw, env=None):
+def apply_chart_feed(view, raw):
     """Put the chart cache's recomputed floating P/L on the panel rows. No broker read."""
     if not isinstance(view, dict):
         return view
@@ -814,14 +795,10 @@ def apply_chart_feed(view, raw, env=None):
     profits = []
     rows = positions.get("rows") or []
     priced = 0
-    ticket_match = flag_is_on(env, "AI_FLOOR_TICKET_MATCH")
     for row in rows:
         symbol = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
         block = symbols.get(symbol)
-        if ticket_match:
-            held = _held_for_ticket(block, row)
-        else:
-            held = block.get("position") if isinstance(block, dict) else None
+        held = block.get("position") if isinstance(block, dict) else None
         if not isinstance(held, dict):
             continue
         amount = _money(held.get("floating"))
@@ -988,7 +965,9 @@ def cycle_closed_pnl(flags):
         return None
     if not isinstance(deals, list):
         return None
-    from execution.combo_history import HISTORY_START
+    from execution.combo_history import DEALS_INCOMPLETE_FLAG, HISTORY_START
+    if flags.get(DEALS_INCOMPLETE_FLAG) == "1":
+        return None
     start = _aware(flags.get("exness_launch_start"))
     floor = datetime(HISTORY_START.year, HISTORY_START.month, HISTORY_START.day, tzinfo=NY)
     if start is None or start < floor:
