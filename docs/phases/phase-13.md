@@ -2,6 +2,8 @@
 
 **Estado:** STARTED 2026-10-14 08:29 ET (DEC-13.1, opción B).
 
+2026-12-12, paquete de endurecimiento (borrador, sin merge ni deploy): base diaria desde el balance real en el corte de las 17:00 ET, P/L del ciclo desde deals cerrados más flotante (sin transferencias), refresco del libro entre 17:00 y 03:00 ET, y P/L por ticket cuando hay dos posiciones del mismo par. Flags `AI_FLOOR_EXNESS_DAILY_BASE`, `AI_FLOOR_CYCLE_PNL_FROM_DEALS`, `AI_FLOOR_OVERNIGHT_BOOK_POLL` y `AI_FLOOR_TICKET_MATCH`, apagadas salvo el valor exacto `1`. Sin ellas el ciclo no pide deals de más y el panel no cambia. Sin cambio de estrategia ni de env de producción.
+
 2026-12-08, salida del Fix (sin merge ni deploy): si el libro ya muestra el fill, la pata queda `filled` con salida a 30 min y no vuelve a `armed`. Un `_commit` falso deja el motivo. Cada ciclo cierra un `combo-fix-` o `combo-lon-` vencido aunque el flag no esté `filled`, y anota en el historial la posición que ya no está en el libro. El ticket 686858 lleva el texto del cierre manual pedido por el owner. Sin cambio de estrategia, frenos ni env.
 
 2026-11-27, pata Londres atascada en `filled` (sin merge ni deploy): si el broker ya no tiene la posición, el backfill del ciclo la marca `exited`, guarda el id y el P/L cuando el deal se cruza, y `london_book_count` no repite la alerta ni cuenta un `open_time` vacío.

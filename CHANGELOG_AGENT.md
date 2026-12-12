@@ -1,5 +1,14 @@
 # Agent Changelog
 
+## 2026-12-12 — base diaria, P/L del ciclo, libro de madrugada y P/L por ticket
+
+- `AI_FLOOR_EXNESS_DAILY_BASE=1` (apagado por defecto). Si el estado del día está vacío, la base sale del balance real en el corte de las 17:00 ET: balance actual menos el P/L neto de los deals cerrados (profit, commission y swap) menos las transferencias confirmadas desde ese corte. Un reinicio a mitad del día no copia el equity de ese momento. Si la lectura de deals falla o está incompleta, no se escribe la base. Con la flag apagada el freno sigue usando el equity de la primera evaluación y no pide deals.
+- `AI_FLOOR_CYCLE_PNL_FROM_DEALS=1` (apagado por defecto). El P/L del ciclo del panel es la suma de los cierres de Exness más el flotante abierto. Un depósito o un retiro no entra. Un cierre sin profit deja «sin datos» en lugar de `equity - brake_start`. Con la flag apagada el número sigue siendo `equity - brake_start`.
+- `AI_FLOOR_OVERNIGHT_BOOK_POLL=1` (apagado por defecto). Entre las 17:00 y las 03:00 ET el scheduler pide el libro que el ciclo ya sabe leer, y el panel usa esa copia si es más nueva que la foto de las 16:45. Una posición abierta a las 02:30 ET se lista con el equity de esa lectura. Con la flag apagada no hay esa llamada ni esa escritura.
+- `AI_FLOOR_TICKET_MATCH=1` (apagado por defecto). El escritorio del gráfico y el panel cruzan el P/L flotante por ticket. Dos posiciones del mismo par no comparten un solo número. Con la flag apagada se sigue el primer match por símbolo, igual que en `main`.
+- Sin cambio de estrategia, de env de producción, de frenos por defecto, de órdenes ni de secretos. Sin merge y sin deploy.
+
+
 ## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
 
 - Si el broker ya muestra la posición, `_commit` la deja `filled` con `position_id` y `exit_at` (fix: apertura + 30 min). No vuelve a `armed` ni borra la salida. Un fallo al anotar el fill no deshace eso. Cada `False` deja `COMMIT_ABORTED` con el motivo.

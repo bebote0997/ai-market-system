@@ -56,7 +56,7 @@ def load(env=None, now=None, book=None, account_reader=None, curve=None, live_re
     flags = _flags(env)
     view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
                            health=health, errors=errors, curve=curve, snapshot=latest(env), marks=marks)
-    return apply_chart_feed(view, flags.get(CHART_FLAG))
+    return apply_chart_feed(view, flags.get(CHART_FLAG), env=env)
 
 
 _CHROME = """<style>

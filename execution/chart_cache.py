@@ -162,6 +162,45 @@ def position_from_desk(symbol, desk):
     return None
 
 
+def positions_from_desk(symbol, desk):
+    """Every open position on ``symbol``, each with its own ticket and floating P/L.
+
+    ``position_from_desk`` still returns only the first one. Callers that match by ticket
+    use this list so two positions on the same symbol do not share one P/L.
+    """
+    if not isinstance(desk, dict):
+        return []
+    orders = desk.get("orders") if isinstance(desk.get("orders"), list) else []
+    found = []
+    for item in desk.get("positions") or []:
+        if not isinstance(item, dict) or str(item.get("instrument") or "").strip() != symbol:
+            continue
+        stop = target = None
+        for order in orders:
+            if not isinstance(order, dict):
+                continue
+            if str(order.get("type") or "").strip().lower() != "sltp":
+                continue
+            if not _same_id(order.get("position_id"), item.get("position_id")):
+                continue
+            found_stop = _number_text(order.get("stop_loss_price"), positive=True)
+            found_target = _number_text(order.get("take_profit_price"), positive=True)
+            if found_stop is not None:
+                stop = found_stop
+            if found_target is not None:
+                target = found_target
+        side = item.get("side") if item.get("side") in ("LONG", "SHORT") else None
+        found.append({
+            "entry": _number_text(item.get("open_price"), positive=True),
+            "stop": stop,
+            "target": target,
+            "side": side,
+            "floating": _number_text(item.get("profit")),
+            "ticket": str(item.get("position_id") or "").strip(),
+        })
+    return found
+
+
 def _candle_room(client):
     """False when this process already holds the 2/s candle window. Never sleeps."""
     recent = getattr(client, "_recent", None)
@@ -359,6 +398,8 @@ class ChartCache:
         self._bid = {}
         self._ask = {}
         self._position = {}
+        self._positions = {}
+        self._ticket_match = False
         self._last_update = {}
         self._stale = {}
         self._last_get = None
@@ -397,7 +438,7 @@ class ChartCache:
             else:
                 candles = aggregate_m5(self._series(symbol), timeframe)
             position = self._position.get(symbol)
-            return {
+            body = {
                 "symbol": symbol,
                 "timeframe": timeframe,
                 "candles": candles,
@@ -407,6 +448,16 @@ class ChartCache:
                 "last_update": self._last_update.get(symbol),
                 "stale": bool(self._stale.get(symbol, True)),
             }
+            if self._ticket_match:
+                listed = []
+                for item in self._positions.get(symbol) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    row = {key: item.get(key) for key in _POSITION_KEYS}
+                    row["ticket"] = item.get("ticket")
+                    listed.append(row)
+                body["positions"] = listed
+            return body
 
     def publish(self, store):
         symbols = {}
@@ -417,14 +468,17 @@ class ChartCache:
         body = {"symbols": symbols}
         store.set_flag(FLAG, json.dumps(body, separators=(",", ":"), ensure_ascii=True))
 
-    def refresh(self, at, *, client=None, quotes=None, desk=None, book=None):
+    def refresh(self, at, *, client=None, quotes=None, desk=None, book=None, ticket_match=False):
         if not _aware(at):
             return
         with self._lock:
+            self._ticket_match = ticket_match is True
             self._observe(at, quotes)
             if isinstance(desk, dict):
                 for symbol in chart_symbols():
                     self._position[symbol] = position_from_desk(symbol, desk)
+                    if self._ticket_match:
+                        self._positions[symbol] = positions_from_desk(symbol, desk)
                     self._reprice(symbol, book)
             self._pull(at, client)
 
@@ -434,6 +488,9 @@ class ChartCache:
         LONG uses the bid and SHORT the ask, the same way ``floating_pnl`` does.
         A stale or missing quote leaves the desk profit in place.
         """
+        if self._ticket_match:
+            self._reprice_each_ticket(symbol, book)
+            return
         position = self._position.get(symbol)
         if position is None or book is None or self._stale.get(symbol, True):
             return
@@ -456,6 +513,40 @@ class ChartCache:
         if profit is None:
             return
         position["floating"] = format(profit, "f")
+
+    def _reprice_each_ticket(self, symbol, book):
+        """One floating P/L per ticket. The first row's mark is not copied onto the second."""
+        positions = self._positions.get(symbol) or []
+        if not positions or book is None or self._stale.get(symbol, True):
+            return
+        bid, ask = self._bid.get(symbol), self._ask.get(symbol)
+        if bid is None or ask is None:
+            return
+        by_ticket = {}
+        for item in getattr(book, "positions", ()) or ():
+            ticket = str(getattr(item, "ticket", "") or "").strip()
+            if ticket and ticket not in by_ticket:
+                by_ticket[ticket] = item
+        specs = getattr(book, "specs", None)
+        spec = specs.get(symbol) if isinstance(specs, dict) else None
+        from execution.exness_sizing import floating_pnl
+        for held in positions:
+            row = by_ticket.get(str(held.get("ticket") or "").strip())
+            if row is None:
+                continue
+            side = getattr(row, "side", None)
+            try:
+                mark = Decimal(bid) if side == "LONG" else Decimal(ask) if side == "SHORT" else None
+            except (ArithmeticError, ValueError):
+                continue
+            profit = floating_pnl(side, getattr(row, "price", None), mark,
+                                  getattr(row, "volume", None), spec)
+            if profit is None:
+                continue
+            held["floating"] = format(profit, "f")
+        single = self._position.get(symbol)
+        if isinstance(single, dict) and positions:
+            single["floating"] = positions[0].get("floating")
 
     def _observe(self, at, quotes):
         boundary = floor_m5_utc(at)

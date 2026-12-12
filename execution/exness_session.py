@@ -171,8 +171,10 @@ class ExnessSession:
             # ``manage`` turns the broker's read cache off when it ends, so outside it
             # ``_read_cache`` is always None. The book ``manage`` last read is kept for the
             # re-pricing between cycles. No broker call beyond the 30 s desk read above.
+            from execution.exness_brakes import flag_is_on
             cache.refresh(at, client=client, quotes=quotes, desk=getattr(self, "desk", None),
-                          book=getattr(self, "_chart_book", None))
+                          book=getattr(self, "_chart_book", None),
+                          ticket_match=flag_is_on(self._env, "AI_FLOOR_TICKET_MATCH"))
         except Exception as exc:  # noqa: BLE001 - a chart read must not stop the poll
             LOG.warning("component=exness event=CHART_CACHE_FAILED error_type=%s detail=%s",
                         type(exc).__name__, safe_detail(exc))
@@ -231,6 +233,34 @@ class ExnessSession:
         self._stamp_marks(desk, book)
         self.desk = desk
         self._chart_book = book
+        self._publish_overnight_book(desk, at)
+
+    def _publish_overnight_book(self, desk, at):
+        """Copy the book already read into the panel flag. No new GET. Off unless the flag is exactly ``1``."""
+        from runtime.overnight_book import DESK_FLAG, enabled, in_window
+        if not enabled(self._env) or not in_window(at):
+            return
+        store = getattr(getattr(self.broker, "_brakes", None), "_store", None)
+        if store is None or not hasattr(store, "set_flag") or not isinstance(desk, dict):
+            return
+        account = desk.get("account_state") if isinstance(desk.get("account_state"), dict) else {}
+        positions = desk.get("positions") if isinstance(desk.get("positions"), list) else []
+        orders = desk.get("orders") if isinstance(desk.get("orders"), list) else []
+        body = {
+            "at": at.astimezone(timezone.utc).isoformat() if hasattr(at, "astimezone") else None,
+            "balance": account.get("balance"),
+            "equity": account.get("equity"),
+            "currency": account.get("currency"),
+            "positions": positions,
+            "orders": orders,
+        }
+        if not body["at"]:
+            return
+        try:
+            import json
+            store.set_flag(DESK_FLAG, json.dumps(body, separators=(",", ":"), ensure_ascii=True))
+        except Exception as exc:  # noqa: BLE001 - the panel keeps the previous snapshot
+            LOG.warning("component=exness event=OVERNIGHT_BOOK_FAILED error_type=%s", type(exc).__name__)
 
     def _publish_state(self, at):
         """BRAKE_STATE, enlace y marcas, a partir del libro que este ciclo ya leyó. Sin otra llamada al broker."""

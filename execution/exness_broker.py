@@ -337,8 +337,49 @@ class ExnessBroker:
         now = self._now() if now is None else now
         book = self._read()
         balance = book.balance
-        return self._brakes.evaluate(None if balance is None else balance.equity,
-                                     None if balance is None else balance.currency, now)
+        return self._evaluate_saved(None if balance is None else balance.equity,
+                                    None if balance is None else balance.currency, now,
+                                    None if balance is None else balance.balance)
+
+    def _evaluate_saved(self, equity, currency, now, balance_amount):
+        """Same three-argument evaluate unless the daily-base flag is exactly ``1``.
+
+        The deals GET runs only then, and only when this trading day has no stored base.
+        """
+        from execution.exness_brakes import DAILY_BASE_ENV, day_base_missing, flag_is_on
+        if not flag_is_on(self._env, DAILY_BASE_ENV):
+            return self._brakes.evaluate(equity, currency, now)
+        if not day_base_missing(self._brakes._store, now):
+            return self._brakes.evaluate(equity, currency, now, env=self._env)
+        flows = self._flows_since_rollover(now)
+        closed = transfers = None
+        if flows is not None:
+            closed, transfers = flows
+        return self._brakes.evaluate(equity, currency, now, env=self._env, balance=balance_amount,
+                                     closed_pnl=closed, transfers=transfers)
+
+    def _flows_since_rollover(self, now):
+        """Closed net and confirmed transfers since 17:00 ET. None when the read is incomplete."""
+        from execution.combo_history import fetch_deals, history_client
+        from execution.daily_loss_limit import day_key
+        from execution.exness_brakes import summarize_day_flows
+        try:
+            since = datetime.fromisoformat(day_key(now.astimezone(timezone.utc)))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if since.tzinfo is None or since.utcoffset() is None or now < since:
+            return None
+        client = history_client(self)
+        if client is None:
+            return None
+        try:
+            rows = fetch_deals(client, since, now + timedelta(seconds=1), keep_cash=True, strict=True)
+        except Exception as exc:  # noqa: BLE001 - the host stays out of the log; the base is not invented
+            LOG.warning("component=exness event=DAILY_BASE_DEALS_FAILED error_type=%s", type(exc).__name__)
+            return None
+        if rows is None:
+            return None
+        return summarize_day_flows(rows, since)
 
     def _entry_blocked(self, plan, book, now):
         if plan.symbol not in ALLOWED or plan.symbol not in book.instruments:
@@ -362,8 +403,9 @@ class ExnessBroker:
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return "friday_close_window"
-        brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
-                                      again.balance.currency if again.balance else None, now)
+        brake = self._evaluate_saved(again.balance.equity if again.balance else None,
+                                     again.balance.currency if again.balance else None, now,
+                                     again.balance.balance if again.balance else None)
         if not brake.entry_allowed:
             if brake.flatten:
                 self._alert("EXNESS_BRAKE_HALT", {"reason": brake.reason})
@@ -477,8 +519,9 @@ class ExnessBroker:
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return self._refuse(client_id, "friday_close_window")
-        brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
-                                      again.balance.currency if again.balance else None, now)
+        brake = self._evaluate_saved(again.balance.equity if again.balance else None,
+                                     again.balance.currency if again.balance else None, now,
+                                     again.balance.balance if again.balance else None)
         if not brake.entry_allowed:
             if brake.flatten:
                 self._alert("EXNESS_BRAKE_HALT", {"reason": brake.reason})

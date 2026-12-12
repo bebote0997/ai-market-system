@@ -137,6 +137,9 @@ def _deal_node(item):
         row["event_time"] = item.get("event_time")
     row["position_id"] = str(row.get("position_id") or "").strip() or None
     row["type"] = str(row.get("type") or "").strip().lower() or None
+    for name in ("commission", "swap"):
+        if name in node and node.get(name) not in (None, ""):
+            row[name] = node.get(name)
     for name in _DEAL_EXTRA:
         value = node.get(name)
         if value in (None, "") and item is not node:
@@ -146,8 +149,13 @@ def _deal_node(item):
     return row
 
 
-def fetch_deals(client, start, end, *, get_json=None):
-    """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path."""
+def fetch_deals(client, start, end, *, get_json=None, keep_cash=False, strict=False):
+    """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path.
+
+    ``keep_cash`` also returns rows with no position id (deposits and withdrawals).
+    ``strict`` returns None when a page is not a list, instead of treating it as empty.
+    Both default off, and the rows returned for the history backfill stay the same.
+    """
     if client is None:
         return []
     reader = get_json or getattr(client, "get_json", None)
@@ -173,10 +181,12 @@ def fetch_deals(client, start, end, *, get_json=None):
         pages += 1
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
+            if strict:
+                return None
             break
         for item in items:
             row = _deal_node(item)
-            if row is not None and row.get("position_id"):
+            if row is not None and (row.get("position_id") or keep_cash):
                 rows.append(row)
         cursor = payload.get("next_cursor") if payload.get("has_more") else None
         if not cursor:
