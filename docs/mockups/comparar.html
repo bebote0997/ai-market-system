@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ejemplo · Comparar</title>
+<link rel="stylesheet" href="../../ui/static/liquid/glass.css">
+<link rel="stylesheet" href="mock.css">
+</head>
+<body style="margin:0">
+<div class="lg" data-theme="light">
+<div class="example-banner">EJEMPLO · cifras ficticias · no es una cuenta real</div>
+<div class="shell">
+<aside class="side">
+  <div class="logo"><img class="mark" src="../../ui/static/liquid/logo_1_blanco.png" alt="Jt Trading Floor"></div>
+  <nav aria-label="Secciones"><button type="button" aria-current="page"><i aria-hidden="true">⌂</i><span>Inicio</span></button><button type="button"><i aria-hidden="true">▤</i><span>Posiciones</span></button><button type="button"><i aria-hidden="true">◷</i><span>Historial</span></button><button type="button"><i aria-hidden="true">⛨</i><span>Riesgo</span></button><button type="button"><i aria-hidden="true">⚙</i><span>Sistema</span></button></nav>
+  <div class="foot"><b>JT GROUP HOLDINGS</b><span>Maqueta · v2</span></div>
+</aside>
+<div class="main">
+<header class="mob-bar">
+  <button type="button" class="burger" aria-label="Menú">☰</button>
+  <img class="mark" src="../../ui/static/liquid/logo_1_blanco.png" alt="">
+  <div class="tools"><div class="acct" role="group" aria-label="Cuenta"><button type="button">Cuenta 1</button><button type="button">Cuenta 2</button><button type="button" aria-current="true">Comparar</button></div><span class="live">En vivo · ejemplo</span></div>
+</header>
+<header class="desk-head">
+  <div class="brand-row">
+    <img class="mark on-light" src="../../ui/static/liquid/logo_1_transparente.png" alt="Jt Trading Floor">
+    <div>
+      <h1>Comparar</h1>
+      <p>mié 16 dic 2026 · 07:40 ET <span class="fresh">Datos de ejemplo</span></p>
+    </div>
+  </div>
+  <div class="tools"><div class="acct" role="group" aria-label="Cuenta"><button type="button">Cuenta 1</button><button type="button">Cuenta 2</button><button type="button" aria-current="true">Comparar</button></div><span class="live">En vivo · ejemplo</span></div>
+</header>
+<article class="card"><h2>Misma base</h2><p>Las dos cuentas del ejemplo arrancan en <b>31,000.00 USC</b> el 16 dic 2026. El P/L en USC y el % se miden desde la base de cada una. Las curvas salen del mismo punto.</p>
+<svg class="equity" viewBox="0 0 640 220" role="img" aria-label="Curvas superpuestas de ejemplo">
+  <line x1="48" y1="20" x2="48" y2="180" stroke="#4d6478" stroke-width="1"/>
+  <line x1="48" y1="180" x2="620" y2="180" stroke="#4d6478" stroke-width="1"/>
+  <text class="axis" x="8" y="28">31 300</text>
+  <text class="axis" x="8" y="100">31 000</text>
+  <text class="axis" x="8" y="176">30 800</text>
+  <text class="axis" x="48" y="204">16 dic</text>
+  <text class="axis" x="560" y="204">24 dic</text>
+  <polyline fill="none" stroke="#2563eb" stroke-width="3"
+    points="48,108 120,100 190,112 260,78 330,68 400,84 480,46 560,36 610,28"/>
+  <polyline fill="none" stroke="#0f766e" stroke-width="3"
+    points="48,108 120,100 190,112 260,132 330,150 400,138 480,144 560,140 610,142"/>
+  <circle cx="48" cy="108" r="4" fill="#13294B"/>
+</svg>
+<div class="legend"><span><i class="swatch" style="background:#2563eb"></i>Cuenta 1</span><span><i class="swatch" style="background:#0f766e"></i>Cuenta 2</span><span>El punto negro es la base común de ejemplo.</span></div></article><div class="compare"><article class="card"><h2>Cuenta 1</h2><div class="label">Base de inicio</div><div class="value">31,000.00 <span class="unit">USC</span></div><p class="base-note">16 dic 2026 · ejemplo. El % sale de esta base.</p><div class="kv" style="margin-top:12px"><span>Equity</span><b>31,240.00 USC</b><span>P/L</span><b class="pos">+240.00 USC</b><span>P/L %</span><b class="pos">+0.77%</b></div><p class="hint">USDJPY SHORT · misma señal · 02:15 ET. Solo programa. Sin botón de cierre.</p></article><article class="card"><h2>Cuenta 2</h2><div class="label">Base de inicio</div><div class="value">31,000.00 <span class="unit">USC</span></div><p class="base-note">16 dic 2026 · ejemplo. El % sale de esta base.</p><div class="kv" style="margin-top:12px"><span>Equity</span><b>30,910.00 USC</b><span>P/L</span><b class="neg">−90.00 USC</b><span>P/L %</span><b class="neg">−0.29%</b></div><p class="hint">USDJPY SHORT · misma señal · 02:15 ET. La curva se separa después: en el ejemplo solo esta cuenta tiene un cierre distinto.</p></article></div><p class="hint">Cifras inventadas para la maqueta. No son el saldo de ninguna cuenta.</p>
+</div>
+</div>
+<nav class="tabs" aria-label="Secciones"><button type="button" aria-current="page"><i aria-hidden="true">⌂</i><span>Inicio</span></button><button type="button"><i aria-hidden="true">▤</i><span>Posiciones</span></button><button type="button"><i aria-hidden="true">◷</i><span>Historial</span></button><button type="button"><i aria-hidden="true">⛨</i><span>Riesgo</span></button><button type="button"><i aria-hidden="true">⚙</i><span>Sistema</span></button></nav>
+</div>
+</body>
+</html>

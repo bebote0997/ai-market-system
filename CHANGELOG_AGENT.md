@@ -1,5 +1,204 @@
 # Agent Changelog
 
+## 2026-12-12 — v3 del borrador: el día nuevo no hereda el bucket de ayer
+
+- Con las dos claves en `1`, `DAY_TRANSFERS` del día es el total reconstruido de hoy. El valor guardado de ayer no se reutiliza aunque `note_balance` haya corrido antes del primer `evaluate`.
+- Cada deal de caja que `evaluate` ve por primera vez suma su importe al bucket del ciclo, igual que `record_transfer`, sin volver a tocar el bucket del día. Si ese id ya estaba en `DEAL_IDS`, no se suma otra vez. El marca del balance avanza cuando no es posterior.
+- Un retiro de 200 con los frenos en % no aplana por drawdown. Una pérdida real de 150, con tope 100, sí aplana por pérdida diaria aunque ayer el bucket fuera −300.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
+
+## 2026-12-12 — v2 del borrador: el mismo depósito no cuenta dos veces
+
+- Con `AI_FLOOR_TRANSFER_DETECT` y `AI_FLOOR_EXNESS_DAILY_BASE` las dos en `1`, la base del día guarda los ids de los deals de caja y deja el marca del balance en esa lectura. `note_balance` no vuelve a sumar ese mismo deal, ni si corre antes ni si corre después. Un +100 no dispara la pérdida diaria. Un −200 con una pérdida real de 250 sí aplana cuando el tope diario es 100.
+- `AI_FLOOR_TRANSFER_DETECT`, `AI_FLOOR_ACCOUNT_2_ENABLED` y `AI_FLOOR_SESSION_COMBO_2` comparan con `== "1"`. Un `1 ` con espacio queda apagado. La cuenta 2 sigue aceptando `exits` exacto.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
+
+## 2026-12-12 — borrador único para el 16/17, con las claves apagadas
+
+- Integra #137 `3f2a647`, #139 `0c31618`, #141 `3203e4e`, #135 `015971c`, #136 `6a995b6`, #138 `ec882a7` y #140 `3aea1b6`.
+- Cada clave nueva sigue apagada si no es exactamente `1`. Apagada, el camino es el de antes: sin GET ni escritura extra.
+- `runtime/paper_contracts.py` no cambia respecto de `main`.
+- Si la instantánea borra el SL o el TP (`null`), `aifApplyLevels` pinta «—» en la tabla y en la tarjeta, sin recargar. Una foto que no trae esa clave no pisa el valor.
+- Sin merge, sin deploy, sin cambio de `render.yaml`.
+
+
+## 2026-12-12 — A-7 v2: paper_contracts intacto, pausa compartida, preflight Exness
+
+- `runtime/paper_contracts.py` vuelve a ser byte-idéntico a `main`. `runtime/instruments.py` es una copia aparte de `paper_instruments` para el runner Exness. `test_phase8_p4b.py` deja de ver un diff de ese archivo desde `979e1e6`.
+- `runtime/symbol_pause.py` queda como helper vivo (scheduler, ciclo, panel). No se puede borrar.
+- Con `AI_FLOOR_BROKER=exness` el preflight de `runtime/cloud.py` no exige una fila en `paper_accounts`. Sin esa clave el resume sigue bloqueado.
+- Un ciclo `COMPLETED` / `EXNESS` entra en el resumen diario y el panel lo muestra como «Exness», sin marcarlo fallido.
+- Sin merge, sin deploy, sin cambio de `render.yaml`, env, estrategia ni frenos.
+
+## 2026-12-12 — inventario A-7 y el ciclo Exness ya no carga el motor PAPER
+
+- Con `AI_FLOOR_BROKER=exness`, importar `runtime.cloud` y `runtime.service`, construir `OperationalRuntime` y dar un tick no carga `execution.paper_broker`, `runtime.paper_contracts`, `execution.pending_order_gate` ni `execution.position_catch_up`. El tick sigue en sesión, reclama el slot y llama a `on_cycle` → `manage`. La instantánea del escritorio se guarda sin pasar por el broker simulado.
+- El arranque Exness no crea cuenta PAPER ni importa `opposite_policy` (esa cadena carga `PaperBroker`). Si el broker no es Exness, el arranque y el ciclo PAPER quedan igual.
+- `paper_instruments()` pasa a `runtime/instruments.py`. `runtime/paper_contracts.py` lo reexporta. `runtime/cloud_runner.py` importa el módulo nuevo.
+- Se borra `execution/paper_broker_adapter.py` y `test_broker_paper_adapter.py`. Nadie del runtime lo importaba. `test_broker_wiring.py` sigue prohibiendo el nombre.
+- `render.yaml` no cambia: el servicio sigue llamándose `ai-market-system-paper` y el disco `paper-state`. Sin merge, sin deploy, sin cambio de env, estrategia, frenos ni órdenes Exness.
+- Inventario: `docs/a7_paper_removal_inventory.md`. Prueba: `test_a7_paper_removed.py`.
+
+## 2026-12-12 — base diaria, P/L del ciclo y libro de madrugada (v2)
+
+- `AI_FLOOR_EXNESS_DAILY_BASE=1` (apagado por defecto). Si el estado del día está vacío, la base sale del balance real en el corte de las 17:00 ET: balance actual menos el P/L neto de los deals cerrados (profit, commission y swap) menos las transferencias confirmadas desde ese corte. Un reinicio a mitad del día no copia el equity de ese momento. Si la lectura falla, queda truncada a 8 páginas o está en espera de 60 s, no se escribe la base. La caída máxima se evalúa igual contra el equity y aplana si se cruza. Con la flag apagada el freno sigue usando el equity de la primera evaluación y no pide deals.
+- `AI_FLOOR_CYCLE_PNL_FROM_DEALS=1` (apagado por defecto). El P/L del ciclo del panel es la suma de los cierres de Exness más el flotante abierto. Un depósito o un retiro no entra. Un cierre sin profit, o una lectura marcada incompleta, deja «sin datos» en lugar de `equity - brake_start`. El caché se refresca en el ciclo, aparte del backfill que se apaga al primer `pending == 0`, como mucho un GET cada 60 s, y deja la hora de esa lectura. Un cierre posterior entra sin reiniciar el proceso. Commission y swap se guardan en la copia cuando el deal los trae. Con la flag apagada no hay ese GET y el número sigue siendo `equity - brake_start`.
+- `AI_FLOOR_OVERNIGHT_BOOK_POLL=1` (apagado por defecto). Entre las 17:00 y las 03:00 ET el scheduler pide el libro que el ciclo ya sabe leer, y el panel usa esa copia si es más nueva que la foto de las 16:45. Una posición abierta a las 02:30 ET se lista con el equity de esa lectura. Con la flag apagada no hay esa llamada ni esa escritura.
+- El match por ticket no entra en este PR: ya está en #134.
+- Sin cambio de estrategia, de env de producción, de frenos por defecto, de órdenes ni de secretos. Sin merge y sin deploy.
+
+## 2026-12-12 — la lectura viva no pisa un historial bueno y nace apagada
+
+- Una página mal formada, un `items` que no es lista, o el tope de 8 páginas con `has_more` todavía en verdadero no se publica. El snapshot anterior de `exness_live_deals` se queda. Se anota `malformed` o `truncated`, sin cuenta ni host.
+- `AI_FLOOR_LIVE_HISTORY` exacto `1` enciende la lectura. Sin esa clave no hay GET, no hay escritura y el Historial no añade Diario ni P/L mensual. Con la clave, tres lecturas iguales escriben una sola vez: el sello `at` no cuenta como cambio.
+- Un ticket que sigue en el libro no se pinta como operación cerrada aunque haya un deal de cierre parcial.
+- La cuenta del saldo usa solo deals posteriores a `exness_launch_start`, suma comisión y swap sin `position_id`, y tolera 0.05 USC. Sin esa hora el texto es «sin verificar», no «no cuadra».
+
+
+## 2026-12-12 — el cierre manual huérfano entra sin el cache del backfill
+
+- El historial salía de las flags `combo_*` y del cache `exness_closed_deals`, y ese cache solo lo escribe el backfill. Si el GET del cache falla, o si `pending` llega a 0, el ciclo deja de pedirlo. Un cierre hecho a mano en Exness, sin flag, no entraba en el historial, el diario ni el P/L del mes, y el saldo de Exness se separaba del panel.
+- Hay una lectura propia, `GET /v1/history/accounts/{id}/deals`, en el ciclo y al arrancar. No lee ese cache y no espera al backfill. Como mucho un pedido por minuto. Si Exness no responde, se anota el tipo de error, sin cuenta ni host, y el ciclo sigue. El panel usa lo último que esa lectura publicó.
+- Los deals de caja (sin `position_id`) no se agrupan como operación. Una transferencia con importe legible suma en la cuenta: P/L cerrado + flotante + transferencias confirmadas = cambio de equity desde `exness_brake_start`. Un cierre de operación cuyo ticket no está en `combo_*` entra con origen «manual/huérfana». Si el ticket ya está, no se duplica. No hay un caso fijo para un ticket.
+- Sin cambio de env, estrategia, frenos, órdenes ni `render.yaml`.
+
+## 2026-12-12 — el cierre manual de la Cuenta 1 sale en cada tick y en el sondeo
+
+- El buzón de la Cuenta 1 se vacía en cada tick del scheduler y en cada sondeo de 5 s, también un jueves a las 12:00 ET, fuera de las ventanas de entrada. Sigue apagado si `AI_FLOOR_CUENTA1_MANUAL_CLOSE` no es exactamente `1`.
+- Con esa clave en `1`, la vista de la Cuenta 1 pinta «Cerrar ahora». Apagada, el HTML queda igual que antes. El clic hace POST a `/cuentas/cuenta1/cierres`.
+- La prueba de Chrome añade `--disable-dev-shm-usage` y reintenta una vez si el volcado no trae el precio (el DOM vacío de CI).
+- Sin merge y sin deploy.
+
+
+## 2026-12-12 — la Cuenta 1 lee las flags en os.environ y drena su propio cierre
+
+- `AI_FLOOR_ORPHAN_RECONCILE` y `AI_FLOOR_ORPHAN_AUTOCLOSE` se leen de un mapping, incluido `os.environ`, que es lo que usa la Cuenta 1. Con el cierre automático encendido y la adopción apagada, una pata ya `filled` no arrastra un trade manual del mismo volumen.
+- `AI_FLOOR_CUENTA1_MANUAL_CLOSE` apagado (si no es exactamente `1`) responde 404 y el ciclo no cierra nada. Encendido, el POST de la Cuenta 1 se drena en el ciclo de esa cuenta y cierra solo ese ticket. El botón pide `/cuentas/cuenta1/cierres` o `/cuentas/cuenta2/cierres` según la cuenta en pantalla.
+- Sin merge y sin deploy.
+
+
+## 2026-12-12 — el libro publicado entra al HTTP, y el cierre huérfano queda apagado
+
+- Cada cuenta copia sus tickets abiertos a `exness_open_tickets` solo cuando el conjunto cambia. El POST de cierre lee esa copia, sin un broker en el panel. Cuenta 1 y cuenta 2 usan cada una su fichero. Un ticket que no está publicado responde 404. El cierre es solo el ticket pedido.
+- `AI_FLOOR_ORPHAN_RECONCILE` y `AI_FLOOR_ORPHAN_AUTOCLOSE` están apagados salvo que valgan exactamente `1`. Apagados no hay cierre automático de huérfanas. Encendido, hace falta el mismo volumen (medio paso de lote): un 0.10 no se toca si la pata es 0.96. Dos candidatos iguales avisan y no cierran ninguno. Un comentario `combo-f` / `combo-fi` no se trata como ajeno. El cierre automático para a los tres intentos.
+- Sin merge y sin deploy.
+
+
+## 2026-12-12 — el libro de Exness adopta la posición huérfana y «Cerrar ahora» la ve
+
+- Cada ciclo lee el libro abierto de Exness. Una posición se liga a la pata por símbolo, lado, volumen y hora, aunque no haya comentario y aunque la pata haya quedado `submitted` (`ack_unconfirmed`), `done`, `skipped` o `cancelled` dentro de su ventana. `submitted` no cierra la salida. La cuenta 2 (`enter_shared`) usa el mismo camino.
+- Si esa posición no se puede ligar al intento sin confirmar, se cierra ese ticket y se avisa `EXNESS_ORPHAN_POSITION`. Un comentario que no es del combo (`desk-note`, `manual`, `other-desk`) no se toca.
+- «Cerrar ahora» lista los tickets de ese mismo libro, no solo las flags `combo_*`, y el cierre es solo de ese ticket.
+- Sin cambio de estrategia, frenos, PAPER, variables de entorno ni acceso al panel. Sin deploy.
+
+## 2026-12-12 — pulido de la semana 3, apagado por defecto
+
+- `AI_FLOOR_UNIFIED_DAY_CLOCK=1` cuenta el día del ciclo en el corte de las 17:00 ET. Sin la clave sigue el calendario de medianoche.
+- `AI_FLOOR_PANEL_POLISH=1` (exacto): el panel no hace GET a Exness y anota el fallo de la foto; la instantánea no lleva velas; el sondeo del gráfico sigue escribiendo `chart_view` (es lo que prioriza el par en pantalla) pero como mucho cada 30 s si el par no cambia; un tick de más de 12 s en un símbolo abierto dice «sin cotización» aunque otro símbolo esté fresco; el libro vacío (0.00) no se confunde con «Sin conexión con Exness»; la versión es el commit corto. Con la instantánea encendida, un cambio de SL/TP en el mismo ticket se pinta sin recargar. La cuenta 2 reanuda con `RESUME_EXNESS_2` también desde `exness_check --resume`. Las rutas de la cuenta se resuelven. El P/L del programa sigue siendo la salida prevista (SL, TP o ese precio), no una copia del P/L manual. El backfill no repite el GET en 15 min.
+- Sin las claves, el panel no añade esas frases ni esos GET. `panel.js` y `live.js` llevan funciones de ayuda, así que el script no es byte a byte el de la base; el HTML pintado sin las claves no añade el texto del pulido. Sin merge, sin deploy, sin cambio de estrategia, de PAPER ni de env de producción.
+
+## 2026-12-12 — el retiro del ciclo también cuenta con el ancla en porcentaje
+
+- `record_transfer` suma el bucket del ciclo si existe `exness_brake_start` o `exness_brake_pct_start`. Con los frenos en porcentaje y el disco limpio, un retiro de 3,200 USC sobre 31,000 ya no aplana por drawdown. Apagado, el bucket sigue pidiendo solo `exness_brake_start`.
+
+
+## 2026-12-12 — frenos en porcentaje y un solo tamaño de lote, sobre A-3
+
+- `AI_FLOOR_PCT_BRAKES` exacto `1` mete los topes en el mismo `evaluate` que resta transferencias. Un retiro de 700 USC no dispara la pérdida diaria ni aplana. La base del porcentaje es `AI_FLOOR_EXNESS_START_BALANCE` (obligatoria en el broker) o un depósito confirmado, y se guarda en `exness_brake_pct_start`. No reescribe `exness_brake_start`.
+- Sin esa base, las entradas quedan bloqueadas (`start_base_unconfirmed`), hay un aviso `BRAKE_BLOCK` y el panel dice bloqueado. No aplana.
+- El diario admite como mucho 20 % y el drawdown como mucho 50 %, y el diario no puede superar el drawdown. Fuera de eso `from_env` devuelve None. Defaults pendientes del CEO: 2 y 10. En 31,000 USC el estado publicado y el panel muestran 620 y 3,100.
+- `AI_FLOOR_UNIFIED_SIZING` exacto `1` hace que todos los caminos de lote usen el tope de riesgo y `volume_min` / `volume_max` / `volume_step`. Apagado, `size_lots` y `capped_lots` quedan como en A-3.
+- Sin merge, sin deploy, sin cambio de `render.yaml`.
+
+
+## 2026-12-12 — la cuenta 2 y la instantánea comparten un solo reloj
+
+- Integración de la cuenta 2 con `panel_state`. `snapshot={}` no lee la base de la cuenta 1. `GET /panel/snapshot.json?cuenta=cuenta2` con la cuenta 2 apagada responde 404.
+- La cuenta 2 arranca un solo reloj, `start_numbers_loop`. Con `AI_FLOOR_PANEL_STATE=1` ese reloj de 20 s no arranca. Apagado, arranca uno. La cuenta 1, con las banderas apagadas, sigue el fragmento de 20 s.
+- Sin merge, sin deploy, sin cambio de estrategia, frenos, PAPER, env ni autenticación.
+- La prueba de Chrome del cierre reintenta una vez si el proceso no devuelve el DOM.
+- `GET /chart/<par>.json?cuenta=cuenta2` con la cuenta 2 apagada responde 404. El gráfico pide esa cuenta y, con la instantánea encendida, borra Entrada/SL/TP si esa cuenta no tiene la posición.
+
+
+## 2026-12-10 — un solo chip de frescura y cifras de ejemplo coherentes
+
+- El encabezado lleva un solo «Actualizado hh:mm:ss ET · hace N s», con la fecha de la foto. Las tarjetas ya no repiten el chip: solo marcan `stale` o «desincronizado» si se apartan de esa foto.
+- «Día N de 30» y el USC de P/L de hoy no se cortan. La tabla de posiciones es más ancha, los números no parten, y el P/L flotante es una píldora de una línea con el USD debajo en gris.
+- El texto «Solo lectura…» de los frenos queda en un tooltip. Queda una insignia de estado, no las dos frases a la vez.
+- El ejemplo del 10 dic cumple equity = balance + flotante, y el P/L de hoy sale de esa equity menos la base del día.
+
+
+## 2026-12-10 — transferencias reales, panel idéntico con el flag apagado, cuenta 2
+
+- La detección de transferencias solo corre con `AI_FLOOR_TRANSFER_DETECT=1`. Apagada, no se llama y no escribe. Encendida, solo un deal de caja es una transferencia. Un salto sin ese deal se queda en el P/L, avisa y bloquea entradas nuevas; no cierra ni mueve SL/TP. Si el deal de caja llega después, se concilia. Si llega el deal de la operación (no de caja) que explica el salto, el aviso se borra y el P/L sigue siendo de trading. Si no llega, el operador limpia el aviso con `scripts/clear_unreconciled_balance.py --confirm` (nunca un agente; antes una copia de la BD y después LIBRO_AJUSTES). Un −700 sin deal sigue aplanando.
+- Si la bandera de transferencias no se puede leer, el freno usa 0 y evalúa igual que antes, incluido el cierre. No sale `equity_unavailable` sin aplanar.
+- Con `AI_FLOOR_PANEL_STATE` apagado, `apply_chart_feed` vuelve a ser el de main: casa por símbolo y reescribe solo el P/L, también si falta el ticket o la marca está vieja. El casamiento por ticket y el rechazo de marcas viejas corren solo con el flag en `1`.
+- `GET /panel/snapshot.json?cuenta=cuenta2` lee el libro de esa cuenta. `snapshot={}` no cae en la base de la cuenta 1. El bucle de 20 s no arranca mientras la instantánea sondea.
+- Un libro de más de 60 s no entra en el delta de equity, y `book_at` vacío no se sustituye por `at`. El cliente añade y quita filas, cambia el tono del signo, y en un 304 mide la edad con el reloj local. La cotización fresca aguanta 12 s. Las cotizaciones incluyen pares sin posición.
+- Sin merge, sin deploy, sin cambio de env, de estrategia, de PAPER ni de secretos.
+
+
+## 2026-12-10 — pulido visual del panel (tipografía, frescura, curva, frenos)
+
+- Inter autoalojada (OFL), cifras tabulares, signo explícito y decimales fijos (JPY 3, FX 5, dinero 2). El verde `#16A34A` solo pinta el punto de frescura; el texto de P/L es más oscuro y lleva ▲/▼.
+- Cada tarjeta, con la instantánea encendida, muestra `hh:mm:ss ET · hace N s` (ámbar a los 15 s, gris a los 60 s) y «desincronizado» si el precio de la tarjeta y el del gráfico se separan más de 1 pip.
+- La curva tiene rejilla, base del ciclo, zona de drawdown y rótulos que siguen legibles en 414 px. El gráfico en vivo rotula Entrada, SL y TP a la derecha.
+- Las barras de freno muestran el % y el estado en una insignia. El historial muestra tasa de acierto, profit factor, expectativa en R y «muestra pequeña» si n < 30. Solo presentación.
+- Sin cambio de estrategia, de la lógica de frenos, de PAPER, de autenticación ni de env.
+
+
+## 2026-12-10 — instantánea del panel, ticket, frenos sin transferencias, iconos
+
+- `panel_state` es un objeto con un solo `at`. Se publica en el sondeo que ya existe (sin un GET nuevo al broker) solo si `AI_FLOOR_PANEL_STATE` es exactamente `1`. Apagado, no se escribe y el panel de 20 s sigue igual. Encendido, el primer HTML y el bucle de 5 s leen esa foto; se ve la edad y una insignia si va atrasada.
+- Con `AI_FLOOR_PANEL_STATE=1`, `apply_chart_feed` y el gráfico casan por ticket. Una marca `stale` o sin hora no pisa la fila, y el precio que se pinta es el de ese P/L. Apagado, el panel sigue el camino de main.
+- Los frenos de Exness y el P/L de hoy y del ciclo usan `trading_pnl` (`nav - base - transfers`). Un retiro de 250 USC y un depósito de 5,000 USC no mueven el freno ni el P/L. Los importes siguen 200/1000 USC y 10/50 USD.
+- Un solo camino de tamaño (`_one_path`) si `AI_FLOOR_UNIFIED_SIZING=1`. Apagado, `capped_lots(10000, 10000, 1.10000, 1.09700)` sigue `0.33`. Encendido, con `volume_max` 0.10 ese mismo caso da `0.10`.
+- Navegación con cinco SVG de línea (Lucide, ISC), iguales en el lateral y en la barra inferior. Tipografía y botones un poco más firmes; el número sigue `30,948.81`. Sin botón nuevo, sin tocar la contraseña, Exportar CSV ni el modo oscuro.
+- Sin merge, sin deploy, sin cambio de env en Render, de estrategia, de PAPER ni de `AI_FLOOR_GIT_COMMIT`.
+
+
+## 2026-12-10 — con la parada y sin aplanar, la cuenta 2 sigue cerrando
+
+- Si `cuenta2_stop.request` está y `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0`, el bucle no se sale: sigue en salidas (cierre manual, 11:00 ET, 30 min) y no abre. Tras un reinicio el supervisor vuelve a lanzar ese proceso, solo en salidas, y lo relanza si se cae. Con el aplanado permitido el supervisor no lo lanza.
+- Para volver a operar: borrar `cuenta2_stop.request` y reiniciar el servicio en Render.
+- `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío. El hijo usa `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. No se documenta un número de producción.
+- Con `AI_FLOOR_ACCOUNT_2_MODE=exits`, `main()` no abre aunque la señal de la Cuenta 1 esté fresca.
+
+
+## 2026-12-09 — la parada de la cuenta 2 no se relanza
+
+- `cuenta2_stop.request` se queda después de aplanar. El supervisor no vuelve a arrancar mientras el archivo exista, y un arranque con el archivo presente no opera ni aplana. Un SIGTERM de deploy no aplana y no crea el archivo. El archivo no es un enlace, y se crea con modo 0600.
+- `AI_FLOOR_EXNESS_RISK_CAP_2` se deja vacío. El hijo hereda `AI_FLOOR_EXNESS_RISK_CAP` de la Cuenta 1. No se escribe un número de producción.
+- Sin deploy y sin botón nuevo de parada.
+
+
+## 2026-12-09 — la cuenta 2 abre la señal compartida y se para con un archivo
+
+- `main()` dimensiona la señal de la cuenta 1 con el mismo 1 % sobre el equity de la cuenta 2 y la manda como pata del combo, con SL/TP. La salida de Londres es a las 11:00 ET y la del Fix a los 30 min.
+- El modo `exits` sigue en bucle: cierra a mano y por tiempo, y no abre entradas.
+- La parada explícita es el archivo `cuenta2_stop.request` junto a la base de la cuenta 2. El bucle aplana, borra el archivo y se detiene. Un arranque normal y un SIGTERM no aplanan. El panel no gana un botón.
+- Comparar usa la base y la curva que devuelve `load()`. Sin ruta `_2`, `?cuenta=cuenta2` no sirve el gráfico de la cuenta 1.
+- Sin deploy y sin encender la bandera.
+
+
+## 2026-12-09 — la cuenta 2 usa la señal de la cuenta 1
+
+- La cuenta 2 no calcula su combo. Consume la señal que publica la cuenta 1, descarta la vieja (más de 5 min) y no repite un `signal_id`. El sondeo de 5 s queda en las ventanas de Londres y del Fix; fuera, 30 s. El gráfico de `?cuenta=cuenta2` se refresca en ese bucle.
+- «Cerrar ahora» lee la respuesta y el estado, pinta precio y P/L o el error, y vuelve a habilitar el botón si el cierre no salió. Sin recarga.
+- Un arranque normal borra una marca vieja y no aplana. La parada del operador es el cambio de `AI_FLOOR_ACCOUNT_2_ENABLED` a `exits` o a apagada mientras el proceso ya corre: aplana, avisa con `cuenta=cuenta2` y borra la marca. Un SIGTERM no aplana. El freno y el límite diario siguen en el fichero de la cuenta 2.
+- Comparar muestra dos columnas, el % sobre la base de cada una y las dos curvas. Sin fichero `_2`, la vista de la cuenta 2 queda cerrada, sin botones y sin leer la base de la cuenta 1.
+- `tests/` entra en `unittest discover` mediante `tests/__init__.py`. Sin deploy y sin encender la bandera.
+
+
+## 2026-12-08 — cuenta 2 detrás de la bandera, sin tocar la cuenta 1
+
+- `AI_FLOOR_ACCOUNT_2_ENABLED` apagada por defecto. Solo `1` o `exits` construyen el proceso. Las claves van en `EXN_API_KEY_2`, `EXN_PRIVATE_KEY_2`, `EXN_ACCOUNT_ID_2` y el resto de nombres `_2`, leídos del entorno. El proceso hijo no hereda las cuatro `EXN_*` de la cuenta 1.
+- Con la bandera apagada no se publica señal, no hay selector ni botón, y el POST de cierre responde 404. La ruta de la cuenta 1 responde 403 sin abrir su base.
+- La cuenta 2 pinta Balance, Equity, P/L de hoy, Día del ciclo y Operaciones, y además MODO Manual. «Cerrar ahora» queda desactivado en vuelo y luego muestra precio y P/L, o el error del bróker. El historial añade Motivo (`sl`, `tp`, `time`, `manual`). La comparación cuenta los cierres `manual` y su P/L frente al que sale de escalar ese P/L al precio del cierre del programa, si ese precio existe.
+- Al parar la cuenta 2, la posición abierta se aplana solo si el operador marcó `cuenta2_operator_stop`. Un SIGTERM de deploy no aplana. `AI_FLOOR_ACCOUNT_2_FLATTEN_ON_STOP=0` lo impide igual. El hijo usa su propia sesión y su propio fichero. No hay deploy y no se enciende antes del 16 dic 2026.
+
 ## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
 
 - Si el broker ya muestra la posición, `_commit` la deja `filled` con `position_id` y `exit_at` (fix: apertura + 30 min). No vuelve a `armed` ni borra la salida. Un fallo al anotar el fill no deshace eso. Cada `False` deja `COMMIT_ABORTED` con el motivo.

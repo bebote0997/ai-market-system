@@ -164,6 +164,9 @@ def build_message(kind, detail):
     reason = _reason(detail)
     if reason:
         parts.append(f"motivo: {reason}")
+    cuenta = _word(detail.get("cuenta"), 16)
+    if cuenta:
+        parts.append(cuenta)
     for key, name in (("limit_price", "límite"), ("price", "precio"), ("stop", "stop")):
         shown = _price(detail.get(key))
         if shown:

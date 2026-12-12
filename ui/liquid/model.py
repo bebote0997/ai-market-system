@@ -12,9 +12,9 @@ from decimal import Decimal
 import json
 import re
 
-from execution.exness_brakes import LIVE_FLAG, USC_DAILY, USC_DRAWDOWN, _money
+from execution.exness_brakes import LIVE_FLAG, USC_DAILY, USC_DRAWDOWN, _money, flag_is_on
 from execution.session_combo import FIX_SYMBOLS, LONDON, LONDON_SYMBOL, NY, fix_key, london_key
-from ui.exness_present import LABEL, OFF_SAFETY, broker_is_exness, brake_view, clock_line, live_badge, money_line, read_account, session_clock
+from ui.exness_present import LABEL, OFF_SAFETY, broker_is_exness, brake_view, live_badge, money_line, read_account, session_clock
 from ui.i18n_es import datetime_et, long_date_et
 
 MISSING = "sin datos"
@@ -107,6 +107,53 @@ def _plain(amount):
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text or "0"
+
+
+def format_price(amount, symbol):
+    """Fixed decimals for a displayed price. JPY 3, other FX 5. Not money."""
+    from decimal import ROUND_HALF_UP
+    if isinstance(amount, str):
+        text = amount.strip()
+        if not text or text == MISSING:
+            return MISSING
+        try:
+            amount = Decimal(text)
+        except (ArithmeticError, ValueError):
+            return text
+    if not isinstance(amount, Decimal) or not amount.is_finite():
+        return MISSING
+    quantum = Decimal("0.001") if "JPY" in str(symbol or "").upper() else Decimal("0.00001")
+    return format(amount.quantize(quantum, rounding=ROUND_HALF_UP), "f")
+
+
+def prices_desynced(card, chart, symbol):
+    """True when the card price and the chart price differ by more than one pip."""
+    left, right = _money(card), _money(chart)
+    if left is None or right is None:
+        return False
+    pip = Decimal("0.01") if "JPY" in str(symbol or "").upper() else Decimal("0.0001")
+    return abs(left - right) > pip
+
+
+def age_chip(snap, now):
+    """``hh:mm:ss ET · hace N s`` and fresh / aging / stale from the snapshot age."""
+    if not isinstance(snap, dict):
+        return None
+    at = _aware(snap.get("at"))
+    now = _aware(now)
+    if at is None or now is None:
+        return None
+    age = (now - at).total_seconds()
+    if age < 0:
+        age = 0
+    if age <= 15:
+        state = "fresh"
+    elif age <= 60:
+        state = "aging"
+    else:
+        state = "stale"
+    local = at.astimezone(NY)
+    return {"text": f"Actualizado {local:%H:%M:%S} ET · hace {int(age)} s", "state": state, "age_s": age}
 
 
 def _signed(amount, currency):
@@ -281,20 +328,30 @@ def _leg_row(leg, currency):
         "ticket": leg["position_id"] or MISSING, "pnl": pnl, "pnl_tone": tone,
         "lots": _plain(leg["volume"]), "entry": _plain(leg.get("entry")),
         "exit_price": _plain(leg.get("exit_price")), "reason": _exit_label(leg),
+        "motivo": _motivo_code(leg.get("exit_reason")),
+        "origin": leg.get("origin") or "",
         "epoch": "" if leg["opened_at"] is None else str(int(leg["opened_at"].timestamp())),
     }
+
+
+def _motivo_code(reason):
+    """Short code for the cuenta 2 column. Empty when the stored reason is not one of the four."""
+    from execution.manual_close import motivo_code
+    return motivo_code(reason)
 
 
 def _exit_label(leg):
     """Close reason. A ticket in the known map wins over a stored ``london_1100``."""
     from execution.combo_history import CEO_FIX_REASON, KNOWN_EXIT_REASONS
+    from execution.live_history import ORIGIN
     ticket = str(leg.get("position_id") or "").strip()
     known = KNOWN_EXIT_REASONS.get(ticket)
     text = known if known else leg.get("exit_reason")
     if text == CEO_FIX_REASON:
         return CEO_FIX_REASON
     labels = {"london_1100": "cierre 11:00 ET", "fix_30m": "30 min", "protection_missing": "sin protección",
-              "hq_manual": "cierre manual HQ", "manual": "cierre manual", "sl": "SL", "tp": "TP", "time": "tiempo"}
+              "hq_manual": "cierre manual HQ", "manual": "cierre manual", "sl": "SL", "tp": "TP", "time": "tiempo",
+              ORIGIN: ORIGIN}
     if isinstance(text, str) and text.strip() in labels:
         return labels[text.strip()]
     if isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9_]{1,32}", text.strip()):
@@ -336,7 +393,7 @@ def _position_row(position, orders, closes, currency):
     }
 
 
-def _positions(book, legs, currency, now):
+def _positions(book, legs, currency, now, *, env=None, last_read=None):
     closes = _close_index(legs)
     if book is None:
         rows = []
@@ -352,11 +409,19 @@ def _positions(book, legs, currency, now):
         if not rows:
             if _market_closed(now):
                 return {"state": "closed", "rows": [], "note": CLOSED, "floating": CLOSED, "floating_tone": ""}
-            return {"state": "sin datos", "rows": [], "note": "El libro de posiciones no está en el panel.", "floating": MISSING, "floating_tone": ""}
+            note = "El libro de posiciones no está en el panel."
+            if _polish(env):
+                from ui.liquid.chart_status import exness_source_line
+                note = exness_source_line(readable=False, last_read=last_read)
+            return {"state": "sin datos", "rows": [], "note": note, "floating": MISSING, "floating_tone": ""}
         return {"state": "rows", "rows": rows, "note": "Entrada, precio, SL y TP: sin datos. No hay libro del broker en el panel.",
                 "floating": MISSING, "floating_tone": ""}
     if not isinstance(book, dict) or not isinstance(book.get("positions"), (list, tuple)):
-        return {"state": "sin datos", "rows": [], "note": "El libro de posiciones no se pudo leer.", "floating": MISSING, "floating_tone": ""}
+        note = "El libro de posiciones no se pudo leer."
+        if _polish(env):
+            from ui.liquid.chart_status import exness_source_line
+            note = exness_source_line(readable=False, last_read=last_read)
+        return {"state": "sin datos", "rows": [], "note": note, "floating": MISSING, "floating_tone": ""}
     orders = book.get("orders") if isinstance(book.get("orders"), (list, tuple)) else ()
     rows = [_position_row(item, orders, closes, currency) for item in book["positions"] if isinstance(item, dict)]
     if not rows:
@@ -403,8 +468,137 @@ def _ticket_rank(ticket):
     return (1, text)
 
 
+def _closed_chosen(legs, now):
+    return [leg for leg in legs if _closed_leg(leg, now) and _shown_in_history(leg)]
+
+
+def _origin_text(items):
+    origins = []
+    for item in items:
+        origin = item.get("origin")
+        if origin and origin not in origins:
+            origins.append(origin)
+    if not origins:
+        return ""
+    if len(origins) == 1:
+        return origins[0]
+    return ", ".join(origins)
+
+
+def _journal(legs, currency, now):
+    """Daily journal of closed trades, newest day first. Orphans keep their origin."""
+    buckets = {}
+    for leg in _closed_chosen(legs, now):
+        if leg.get("pnl") is None:
+            continue
+        stamp = leg.get("exit_at")
+        day = stamp.astimezone(NY).date() if stamp is not None else leg.get("day")
+        if day is None:
+            continue
+        buckets.setdefault(day, []).append(leg)
+    rows = []
+    for day in sorted(buckets, reverse=True):
+        items = buckets[day]
+        pnl = sum((item["pnl"] for item in items), Decimal(0))
+        text, tone = _signed(pnl, currency)
+        rows.append({
+            "day": _day_text(day), "date": day.isoformat(), "count": str(len(items)),
+            "pnl": text, "pnl_tone": tone,
+            "tickets": [str(item["position_id"]) for item in items if item.get("position_id")],
+            "origin": _origin_text(items),
+        })
+    return {"rows": rows}
+
+
+def _months(legs, currency, now):
+    """Monthly realized P/L of the same closed trades as the journal."""
+    buckets = {}
+    for leg in _closed_chosen(legs, now):
+        if leg.get("pnl") is None:
+            continue
+        stamp = leg.get("exit_at")
+        day = stamp.astimezone(NY).date() if stamp is not None else leg.get("day")
+        if day is None:
+            continue
+        buckets.setdefault((day.year, day.month), []).append(leg)
+    rows = []
+    for year, month in sorted(buckets, reverse=True):
+        items = buckets[(year, month)]
+        pnl = sum((item["pnl"] for item in items), Decimal(0))
+        text, tone = _signed(pnl, currency)
+        rows.append({
+            "month": f"{year:04d}-{month:02d}", "label": f"{_MONTHS[month - 1]} {year}",
+            "count": str(len(items)), "pnl": text, "pnl_tone": tone,
+            "tickets": [str(item["position_id"]) for item in items if item.get("position_id")],
+            "origin": _origin_text(items),
+        })
+    return {"rows": rows}
+
+
+def _equity_delta(account, brakes):
+    """Floating is equity minus balance. Delta is equity minus the cycle start.
+
+    That delta is what equals closed P/L + floating + confirmed transfers when the
+    account was flat at the cycle start. Exness equity is the source of the delta.
+    """
+    balance = _money(account.get("balance")) if isinstance(account, dict) else None
+    equity = _money(account.get("equity")) if isinstance(account, dict) else None
+    start = _money(brakes.get("brake_start")) if isinstance(brakes, dict) else None
+    floating = None if balance is None or equity is None else equity - balance
+    delta = None if equity is None or start is None else equity - start
+    return floating, delta
+
+
+def _open_tickets(book):
+    """Tickets still on the book. A missing book is not an empty book."""
+    found = set()
+    if not isinstance(book, dict):
+        return found
+    for item in book.get("positions") or ():
+        if not isinstance(item, dict):
+            continue
+        ticket = _ident(_get(item, "position_id", "ticket", "id"))
+        if ticket:
+            found.add(ticket)
+    return found
+
+
+def _cycle_start(flags):
+    """Timestamp of the cycle start. The brake amount alone is not a window."""
+    if not isinstance(flags, dict):
+        return None
+    return _aware(flags.get("exness_launch_start"))
+
+
+def _blank_reconcile(status):
+    return {"closed_pnl": None, "floating": None, "transfers": None, "fees": None,
+            "delta": None, "ok": None, "status": status}
+
+
+def _reconcile(live_deals, account, brakes, flags):
+    """Balance check on deals after the cycle start. Missing window is not a mismatch."""
+    from execution.live_history import TOLERANCE, window_amounts
+    start = _cycle_start(flags)
+    floating, delta = _equity_delta(account, brakes)
+    if live_deals is None or start is None or floating is None or delta is None:
+        return _blank_reconcile("sin verificar")
+    parts = window_amounts(live_deals, start)
+    if parts is None:
+        return _blank_reconcile("sin verificar")
+    closed, transfers, fees = parts
+    gap = abs(closed + floating + transfers + fees - delta)
+    ok = gap <= TOLERANCE
+
+    def plain(amount):
+        return None if amount is None else format(amount, "f")
+
+    return {"closed_pnl": plain(closed), "floating": plain(floating), "transfers": plain(transfers),
+            "fees": plain(fees), "delta": plain(delta), "ok": ok,
+            "status": "ok" if ok else "no cuadra"}
+
+
 def _history(legs, currency, now):
-    chosen = [leg for leg in legs if _closed_leg(leg, now) and _shown_in_history(leg)]
+    chosen = _closed_chosen(legs, now)
     # Cierre más reciente primero. Mismo cierre: el ticket mayor queda arriba. Vale para todas las páginas.
     floor = datetime.min.replace(tzinfo=timezone.utc)
     chosen.sort(key=lambda leg: (leg["exit_at"] or floor, _ticket_rank(leg["position_id"])), reverse=True)
@@ -419,7 +613,8 @@ def _stats(legs, currency):
     count = len(known)
     blank = {"count": str(count), "winners": MISSING, "win_pct": MISSING, "losers": MISSING, "loss_pct": MISSING,
              "gross_win": MISSING, "gross_loss": MISSING, "net": MISSING, "net_tone": "",
-             "profit_factor": MISSING, "drawdown": MISSING, "avg_win": MISSING, "avg_loss": MISSING}
+             "profit_factor": MISSING, "drawdown": MISSING, "avg_win": MISSING, "avg_loss": MISSING,
+             "expectancy_r": MISSING, "sample_warning": ""}
     if count == 0:
         return blank
     winners = [item for item in known if item > 0]
@@ -434,6 +629,15 @@ def _stats(legs, currency):
         peak = max(peak, equity)
         worst = max(worst, peak - equity)
     factor = MISSING if not losers else f"{(gross_win / gross_loss):.2f}"
+    expectancy_r = MISSING
+    if losers:
+        avg_win = (gross_win / Decimal(len(winners))) if winners else Decimal(0)
+        avg_loss = gross_loss / Decimal(len(losers))
+        if avg_loss > 0:
+            win_rate = Decimal(len(winners)) / Decimal(count)
+            loss_rate = Decimal(len(losers)) / Decimal(count)
+            expectancy = (win_rate * avg_win - loss_rate * avg_loss) / avg_loss
+            expectancy_r = f"{expectancy:.2f} R"
     return {"count": str(count), "winners": str(len(winners)),
             "win_pct": f"{(Decimal(len(winners)) / Decimal(count) * 100):.1f} %",
             "losers": str(len(losers)), "loss_pct": f"{(Decimal(len(losers)) / Decimal(count) * 100):.1f} %",
@@ -441,7 +645,9 @@ def _stats(legs, currency):
             "net": net, "net_tone": net_tone, "profit_factor": factor,
             "drawdown": money_line(worst, currency),
             "avg_win": money_line(gross_win / len(winners), currency) if winners else MISSING,
-            "avg_loss": money_line(gross_loss / len(losers), currency) if losers else MISSING}
+            "avg_loss": money_line(gross_loss / len(losers), currency) if losers else MISSING,
+            "expectancy_r": expectancy_r,
+            "sample_warning": "muestra pequeña" if 0 < count < 30 else ""}
 
 
 def _strategy(legs, now):
@@ -465,7 +671,7 @@ def _strategy(legs, now):
     close_state, close_tone = _close_pill(london_leg, now)
     limit_state, limit_tone = _limit_pill(london_leg)
     fix_state, fix_tone = _pill(fix_leg)
-    usdjpy_state, usdjpy_tone = _pill(london_leg)
+    usdjpy_state, usdjpy_tone = ("sin señal hoy", "na") if london_leg is None else _pill(london_leg)
     return {
         "now": long_date_et(now), "london": london, "fix": fix,
         "steps": [
@@ -548,11 +754,19 @@ def _curve(curve, now, currency):
     return full
 
 
-def _used(base_text, equity):
+def _transfer_amount(raw):
+    """Net deposits. ``none`` and a blank flag are zero, so a panel with no transfers is unchanged."""
+    if raw in (None, "", "none"):
+        return Decimal(0)
+    amount = _money(raw)
+    return Decimal(0) if amount is None else amount
+
+
+def _used(base_text, equity, transfers=0):
     base = _money(base_text)
     if base is None or equity is None:
         return None
-    loss = base - equity
+    loss = base - equity + _transfer_amount(transfers)
     return loss if loss > 0 else Decimal(0)
 
 
@@ -664,7 +878,7 @@ def _close_pill(leg, now):
 
 def _pair(fix, symbol):
     if not isinstance(fix, dict):
-        return {"symbol": symbol, "state": MISSING, "tone": "na"}
+        return {"symbol": symbol, "state": "sin señal hoy", "tone": "na"}
     own = fix.get("symbol")
     status = fix.get("status")
     if status == "skipped" and not own:
@@ -699,18 +913,44 @@ def _when(stamp):
     return f"última lectura {datetime_et(parsed)}"
 
 
+def _polish(env):
+    from execution.panel_polish import polish_enabled
+    return polish_enabled(env)
+
+
 def _deploy_label(env):
-    """Identificador que Render ya inyecta. No pide variables nuevas."""
+    """Identificador que Render ya inyecta. No pide variables nuevas.
+
+    With the polish flag, only a short git commit. An instance name is not a version.
+    """
     if not hasattr(env, "get"):
         return MISSING
     commit = env.get("RENDER_GIT_COMMIT")
     if isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", commit.strip()):
         return commit.strip()[:7]
+    if _polish(env):
+        return MISSING
     instance = env.get("RENDER_INSTANCE_ID")
     if isinstance(instance, str) and re.fullmatch(r"[A-Za-z0-9_-]{4,64}", instance.strip()):
         token = instance.strip()
         return token if len(token) <= 12 else token[-12:]
     return MISSING
+
+
+def _plain_amount(value):
+    """A finite decimal as text. ``none`` and blanks stay empty."""
+    if value is None or value == "none":
+        return None
+    if isinstance(value, Decimal):
+        return format(value, "f") if value.is_finite() else None
+    text = str(value).strip()
+    if not text or text == "none":
+        return None
+    try:
+        parsed = Decimal(text)
+    except (ArithmeticError, ValueError):
+        return None
+    return format(parsed, "f") if parsed.is_finite() else None
 
 
 def _saved_account(flags):
@@ -767,16 +1007,72 @@ def _brake_state_line(flags, brakes, equity, currency):
             parsed = None
     if isinstance(parsed, dict):
         code = parsed.get("currency") if parsed.get("currency") in ("USC", "USD") else currency
+        if parsed.get("block_reason") == "start_base_unconfirmed":
+            return (f"equity {money_line(_money(parsed.get('equity')), code)} · "
+                    "bloqueado · base de inicio sin confirmar")
         halt = "activo" if parsed.get("halt") is True else "no"
+        daily_shown = money_line(_money(parsed.get("daily")), code)
+        if parsed.get("drawdown") is not None:
+            daily_shown = f"{daily_shown} · drawdown {money_line(_money(parsed.get('drawdown')), code)}"
         return (f"equity {money_line(_money(parsed.get('equity')), code)} · "
-                f"límite diario {money_line(_money(parsed.get('daily')), code)} · freno {halt}")
+                f"límite diario {daily_shown} · freno {halt}")
+    if brakes.get("blocked_reason") == "start_base_unconfirmed":
+        shown = money_line(equity, currency) if equity is not None else MISSING
+        return f"equity {shown} · bloqueado · base de inicio sin confirmar"
     halt = "activo" if brakes.get("halt") else "no"
     shown = money_line(equity, currency) if equity is not None else MISSING
     return f"equity {shown} · límite diario {money_line(brakes.get('daily'), 'USC')} · freno {halt}"
 
 
-def apply_chart_feed(view, raw):
-    """Put the chart cache's recomputed floating P/L on the panel rows. No broker read."""
+_FEED_FRESH_SECONDS = 60
+
+
+def _feed_rows(block):
+    """Positions in one symbol block, addressed by ticket. A symbol match is not a ticket match."""
+    if not isinstance(block, dict):
+        return {}
+    rows = block.get("positions") if isinstance(block.get("positions"), list) else []
+    single = block.get("position")
+    if isinstance(single, dict):
+        rows = list(rows) + [single]
+    found = {}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        ticket = _ident(item.get("ticket") if item.get("ticket") is not None else item.get("position_id"))
+        if ticket:
+            found.setdefault(ticket, item)
+    return found
+
+
+def _feed_fresh(block, now):
+    """Reject a stale or undated block. A missing clock is not a fresh mark."""
+    if not isinstance(block, dict) or block.get("stale") is True:
+        return False
+    stamp = _aware(block.get("last_update"))
+    if stamp is None:
+        return False
+    age = (now - stamp).total_seconds()
+    return 0 <= age <= _FEED_FRESH_SECONDS
+
+
+def _feed_mark(row_side_held, block, held):
+    mark = _money(held.get("mark"))
+    if mark is not None:
+        return mark
+    side = held.get("side") if held.get("side") in ("LONG", "SHORT") else None
+    if side is None:
+        side = "LONG" if row_side_held in ("Compra", "LONG") else "SHORT" if row_side_held in ("Venta", "SHORT") else None
+    if not isinstance(block, dict) or side is None:
+        return None
+    return _money(block.get("bid") if side == "LONG" else block.get("ask"))
+
+
+def _apply_chart_feed_main(view, raw):
+    """The chart overlay as it behaves on main: match the symbol and rewrite the floating P/L only.
+
+    A missing ticket and a stale block still update the P/L. The current price stays the cycle price.
+    """
     if not isinstance(view, dict):
         return view
     positions = view.get("positions")
@@ -814,6 +1110,350 @@ def apply_chart_feed(view, raw):
         positions["floating"] = text
         positions["floating_tone"] = tone
     return view
+
+
+def apply_chart_feed(view, raw, now=None, *, strict=None):
+    """Put the chart cache's price and floating P/L on the matching ticket. No broker read.
+
+    With ``AI_FLOOR_PANEL_STATE`` off (the default) this is the main overlay: symbol match,
+    floating P/L only, stale blocks included. The ticket match and the stale rejection run
+    only when that flag is exactly ``1`` or ``strict=True``.
+    """
+    if strict is None:
+        from execution.panel_state import enabled
+        strict = enabled()
+    if not strict:
+        return _apply_chart_feed_main(view, raw)
+    if not isinstance(view, dict):
+        return view
+    positions = view.get("positions")
+    if not isinstance(positions, dict) or positions.get("state") != "rows":
+        return view
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return view
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return view
+    symbols = payload.get("symbols") if isinstance(payload, dict) else None
+    if not isinstance(symbols, dict):
+        return view
+    now = _now(now)
+    currency = view.get("currency") or "USC"
+    profits = []
+    rows = positions.get("rows") or []
+    priced = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        symbol = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
+        block = symbols.get(symbol)
+        if not _feed_fresh(block, now):
+            continue
+        held = _feed_rows(block).get(str(row.get("ticket") or ""))
+        if not isinstance(held, dict):
+            continue
+        stamp = _aware(block.get("last_update"))
+        already = _aware(row.get("mark_at"))
+        if already is not None and stamp is not None and stamp < already:
+            continue
+        mark = _feed_mark(row.get("side"), block, held)
+        amount = _money(held.get("floating"))
+        if mark is None or amount is None:
+            continue
+        text, tone = _signed(amount, currency)
+        row["current"] = _plain(mark)
+        row["floating"] = text
+        row["floating_tone"] = tone
+        row["mark_at"] = block.get("last_update")
+        profits.append(amount)
+        priced += 1
+    if rows and priced == len(rows):
+        text, tone = _signed(sum(profits, Decimal(0)), currency)
+        positions["floating"] = text
+        positions["floating_tone"] = tone
+    return view
+
+
+def _candle_list(value):
+    if not isinstance(value, list) or not value:
+        return False
+    first = value[0]
+    return isinstance(first, dict) and "open" in first and "high" in first and "close" in first
+
+
+def _without_candles(value):
+    """Drop candle payloads. Positions and account figures stay."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key in ("candles", "m1", "bars"):
+                continue
+            if _candle_list(item):
+                continue
+            out[key] = _without_candles(item)
+        return out
+    if isinstance(value, list):
+        if _candle_list(value):
+            return []
+        return [_without_candles(item) for item in value]
+    return value
+
+
+def panel_payload(snap, now, env=None):
+    """Snapshot plus ``server_now`` and the same display strings the cards use.
+
+    With the polish flag, candle arrays are left out so the body stays under 3 KB.
+    """
+    now = _now(now)
+    body = dict(snap) if isinstance(snap, dict) else {}
+    if _polish(env):
+        body = _without_candles(body)
+    body["server_now"] = now.astimezone(timezone.utc).isoformat()
+    account = body.get("account") if isinstance(body.get("account"), dict) else {}
+    currency = account.get("currency") if account.get("currency") in ("USC", "USD") else "USC"
+    display = {}
+    equity = _money(account.get("equity_live"))
+    balance = _money(account.get("balance"))
+    today = _money(account.get("today_pl"))
+    cycle = _money(account.get("cycle_pl"))
+    if equity is not None:
+        display["equity"] = money_line(equity, currency)
+    if balance is not None:
+        display["balance"] = money_line(balance, currency)
+    if today is not None:
+        display["today"] = _signed(today, currency)[0]
+    if cycle is not None:
+        display["total"] = _signed(cycle, currency)[0]
+    floating_total = _money(body.get("floating_total"))
+    if floating_total is not None:
+        display["floating_total"] = _signed(floating_total, currency)[0]
+    shown = {}
+    for item in body.get("positions") or []:
+        if not isinstance(item, dict):
+            continue
+        ticket = str(item.get("ticket") or "")
+        mark = _money(item.get("mark"))
+        floating = _money(item.get("floating"))
+        if not ticket or mark is None or floating is None:
+            continue
+        shown[ticket] = {"mark": format_price(mark, item.get("symbol")), "floating": _signed(floating, currency)[0]}
+    display["positions"] = shown
+    body["display"] = display
+    return body
+
+
+def _open_ticks(snap):
+    """One stamp per open position. A missing stamp stays None so a fresh neighbour cannot hide it."""
+    if not isinstance(snap, dict):
+        return []
+    quotes = snap.get("quotes") if isinstance(snap.get("quotes"), dict) else {}
+    rows = [item for item in (snap.get("positions") or []) if isinstance(item, dict) and str(item.get("ticket") or "").strip()]
+    if rows:
+        stamps = []
+        for item in rows:
+            stamp = _aware(item.get("tick_at"))
+            if stamp is None and isinstance(item.get("symbol"), str):
+                quote = quotes.get(item["symbol"])
+                stamp = _aware(quote.get("tick_at")) if isinstance(quote, dict) else None
+            stamps.append(stamp)
+        return stamps
+    stamps = []
+    for item in quotes.values():
+        if isinstance(item, dict):
+            stamps.append(_aware(item.get("tick_at")))
+    if stamps:
+        return stamps
+    sources = snap.get("sources") if isinstance(snap.get("sources"), dict) else {}
+    stamp = _aware(sources.get("quote_at"))
+    return [stamp] if stamp is not None else []
+
+
+def _apply_tick_freshness(view, snap, now):
+    """A poll that just ran does not make an old tick fresh.
+
+    Each open symbol is checked on its own. A fresh tick on one pair does not
+    hide a tick older than 12 seconds on another open pair.
+    """
+    from execution.panel_polish import TICK_FRESH_SECONDS
+    state = snap.get("state") if isinstance(snap, dict) and isinstance(snap.get("state"), dict) else {}
+    if state.get("market_closed") is True or state.get("stale_reason") in ("closed", "no_service"):
+        return
+    stamps = _open_ticks(snap)
+    if not stamps:
+        return
+    stale = False
+    for stamp in stamps:
+        if stamp is None:
+            stale = True
+            break
+        age = (now - stamp).total_seconds()
+        if not -2 <= age <= TICK_FRESH_SECONDS:
+            stale = True
+            break
+    if not stale:
+        return
+    view["fresh_badge"] = "sin cotización"
+    view["fresh_tone"] = "wait"
+    chip = view.get("age_chip")
+    if isinstance(chip, dict):
+        chip["state"] = "stale"
+        chip["text"] = "sin cotización"
+    raw = view.get("panel_json")
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return
+    block = body.get("state") if isinstance(body.get("state"), dict) else {}
+    if block.get("stale_reason") in ("closed", "no_service"):
+        return
+    block["stale"] = True
+    block["stale_reason"] = "quotes"
+    body["state"] = block
+    view["panel_json"] = json.dumps(body, ensure_ascii=True, separators=(",", ":"))
+
+
+def apply_panel_state(view, raw, now=None, env=None):
+    """Paint every live number from one snapshot. A missing or old snapshot is not mixed in."""
+    from execution.panel_state import present
+    if not isinstance(view, dict):
+        return view
+    now = _now(now)
+    view["panel_on"] = True
+    snap = None
+    if isinstance(raw, str) and raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("v") == 1:
+            snap = parsed
+    info = present(snap, now)
+    view["fresh_badge"] = info.get("badge") or ""
+    view["fresh_tone"] = info.get("tone") or ""
+    state = snap.get("state") if isinstance(snap, dict) else None
+    if isinstance(state, dict) and state.get("reconcile") in ("sin conciliar", "anomalia", "aviso"):
+        view["reconcile"] = state["reconcile"]
+    view["panel_json"] = json.dumps(panel_payload(snap, now, env=env), ensure_ascii=True, separators=(",", ":"))
+    view["age_chip"] = age_chip(snap, now)
+    if _polish(env):
+        view["panel_polish"] = True
+        _apply_tick_freshness(view, snap, now)
+    at = _aware(snap.get("at")) if isinstance(snap, dict) else None
+    if at is not None:
+        view["clock"] = long_date_et(at)
+    _mark_desync(view, snap)
+    _mark_divergence(view, bool(info.get("overlay")) and snap is not None)
+    if not info.get("overlay") or snap is None:
+        return view
+    account = snap.get("account") if isinstance(snap.get("account"), dict) else {}
+    currency = account.get("currency") if account.get("currency") in ("USC", "USD") else (view.get("currency") or "USC")
+    _overlay_money(view, "equity", _money(account.get("equity_live")), currency, signed=False)
+    _overlay_money(view, "balance", _money(account.get("balance")), currency, signed=False)
+    _overlay_money(view, "today", _money(account.get("today_pl")), currency, signed=True)
+    _overlay_money(view, "total", _money(account.get("cycle_pl")), currency, signed=True)
+    _overlay_positions(view, snap, currency)
+    _mark_desync(view, snap)
+    return view
+
+
+def _mark_divergence(view, overlay):
+    """A card is marked only when its numbers are not the global snapshot."""
+    mark = None if overlay else "stale"
+    kpis = view.get("kpis") if isinstance(view.get("kpis"), dict) else {}
+    for key, item in kpis.items():
+        if not isinstance(item, dict):
+            continue
+        # Día del ciclo and Operaciones are not market figures.
+        if key in ("cycle", "trades") or not mark:
+            item.pop("mark", None)
+        else:
+            item["mark"] = mark
+    for row in (view.get("positions") or {}).get("rows") or []:
+        if isinstance(row, dict):
+            row["stale_mark"] = not overlay
+
+
+def _mark_desync(view, snap):
+    quotes = snap.get("quotes") if isinstance(snap, dict) else None
+    if not isinstance(quotes, dict):
+        return
+    rows = (view.get("positions") or {}).get("rows") or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        symbol = str(row.get("symbol") or "")
+        quote = quotes.get(symbol)
+        if not isinstance(quote, dict):
+            row["desync"] = False
+            continue
+        chart = quote.get("ask") if row.get("side") in ("Venta", "SHORT") else quote.get("bid")
+        row["desync"] = prices_desynced(row.get("current"), chart, symbol)
+
+
+def _overlay_money(view, key, amount, currency, *, signed):
+    kpis = view.get("kpis")
+    if not isinstance(kpis, dict) or not isinstance(kpis.get(key), dict) or amount is None:
+        return
+    if signed:
+        text, tone = _signed(amount, currency)
+        kpis[key]["tone"] = tone
+    else:
+        text = money_line(amount, currency)
+    kpis[key]["text"] = text
+    kpis[key]["main"], kpis[key]["minor"] = _split(text)
+
+
+def _overlay_positions(view, snap, currency):
+    block = view.get("positions")
+    if not isinstance(block, dict):
+        return
+    incoming = [item for item in (snap.get("positions") or []) if isinstance(item, dict) and item.get("ticket")]
+    if not incoming and block.get("state") != "rows":
+        return
+    previous = {str(row.get("ticket")): row for row in (block.get("rows") or []) if isinstance(row, dict)}
+    rows = []
+    profits = []
+    for item in incoming:
+        ticket = str(item.get("ticket"))
+        mark = _money(item.get("mark"))
+        floating = _money(item.get("floating"))
+        if mark is None or floating is None:
+            prev = previous.get(ticket)
+            if prev is not None:
+                rows.append(prev)
+            continue
+        prev = previous.get(ticket) or {}
+        side = _side(item.get("side")) or (prev.get("side") or MISSING, prev.get("side_tone") or "")
+        text, tone = _signed(floating, currency)
+        rows.append({
+            "symbol": item.get("symbol") or prev.get("symbol") or MISSING,
+            "side": side[0], "side_tone": side[1],
+            "lots": _plain(_money(item.get("lots"))) if _money(item.get("lots")) is not None else prev.get("lots", MISSING),
+            "entry": _plain(_money(item.get("entry"))) if _money(item.get("entry")) is not None else prev.get("entry", MISSING),
+            "current": _plain(mark),
+            "sl": prev.get("sl") if prev.get("sl") not in (None, MISSING) else (
+                _plain(_money(item.get("sl"))) if _money(item.get("sl")) is not None else MISSING),
+            "tp": prev.get("tp") if prev.get("tp") not in (None, MISSING) else (
+                _plain(_money(item.get("tp"))) if _money(item.get("tp")) is not None else MISSING),
+            "floating": text, "floating_tone": tone, "ticket": ticket,
+            "close": prev.get("close", MISSING), "mark_at": snap.get("at"),
+        })
+        profits.append(floating)
+    if not rows and not incoming:
+        return
+    total, total_tone = _signed(sum(profits, Decimal(0)), currency) if profits and len(profits) == len(rows) else (MISSING, "")
+    note = block.get("note") or ""
+    view["positions"] = {
+        "state": "rows" if rows else "empty",
+        "rows": rows,
+        "note": note,
+        "floating": total if rows else (block.get("floating") or MISSING),
+        "floating_tone": total_tone if rows else "",
+    }
+    view["active"] = "0" if not rows else str(len(rows))
 
 
 def _apply_marks(positions, marks, currency):
@@ -928,8 +1568,148 @@ def _book_from_marks(flags, now):
     return {"positions": [], "orders": orders, "floating_pnl": None}
 
 
+_CASH_TYPES = frozenset({"balance", "deposit", "withdrawal", "transfer", "credit"})
+CYCLE_PNL_ENV = "AI_FLOOR_CYCLE_PNL_FROM_DEALS"
+
+
+def _deal_amount(value):
+    if isinstance(value, dict):
+        return _money(value.get("amount"))
+    return _money(value)
+
+
+def _deal_stamp(deal):
+    if not isinstance(deal, dict):
+        return None
+    for key in ("event_time", "create_time", "time"):
+        stamp = _aware(deal.get(key))
+        if stamp is not None:
+            return stamp
+    return None
+
+
+def cycle_closed_pnl(flags):
+    """Sum of closed-deal profit + commission + swap since the cycle start.
+
+    Confirmed cash transfers are left out. None when the cache is missing or a close
+    in range has no usable profit: the panel then shows the gap instead of a made-up number.
+    """
+    if not isinstance(flags, dict):
+        return None
+    raw = flags.get("exness_closed_deals")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        deals = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(deals, list):
+        return None
+    from execution.combo_history import DEALS_INCOMPLETE_FLAG, HISTORY_START
+    if flags.get(DEALS_INCOMPLETE_FLAG) == "1":
+        return None
+    start = _aware(flags.get("exness_launch_start"))
+    floor = datetime(HISTORY_START.year, HISTORY_START.month, HISTORY_START.day, tzinfo=NY)
+    if start is None or start < floor:
+        start = floor
+    total = Decimal(0)
+    for deal in deals:
+        if not isinstance(deal, dict):
+            return None
+        when = _deal_stamp(deal)
+        if when is None:
+            return None
+        if when < start:
+            continue
+        kind = str(deal.get("type") or "").strip().lower()
+        ticket = str(deal.get("position_id") or "").strip()
+        if kind in _CASH_TYPES or not ticket:
+            continue
+        if kind != "close":
+            continue
+        if "profit" not in deal:
+            return None
+        profit = _deal_amount(deal.get("profit"))
+        if profit is None:
+            return None
+        for name in ("commission", "swap"):
+            if name not in deal or deal.get(name) in (None, ""):
+                continue
+            part = _deal_amount(deal.get(name))
+            if part is None:
+                return None
+            profit += part
+        total += profit
+    return total
+
+
+def book_floating(book):
+    """Sum of position profit already on the book. None when an open row has no profit."""
+    if not isinstance(book, dict) or not isinstance(book.get("positions"), (list, tuple)):
+        return None
+    total = Decimal(0)
+    for item in book["positions"]:
+        if not isinstance(item, dict):
+            return None
+        if not any(name in item and item.get(name) is not None
+                   for name in ("profit", "floating_pnl", "unrealized_pnl", "unrealized")):
+            return None
+        amount = _money(_get(item, "profit", "floating_pnl", "unrealized_pnl", "unrealized"))
+        if amount is None:
+            return None
+        total += amount
+    return total
+
+
+def _overnight_live(env, flags, snap, now):
+    """Fresh desk published for 17:00–03:00 ET, or None when the flag is off or the desk is older."""
+    from runtime import overnight_book
+    if not overnight_book.enabled(env) or not overnight_book.in_window(now):
+        return None
+    if not isinstance(flags, dict):
+        return None
+    raw = flags.get(overnight_book.DESK_FLAG)
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    stamp = _aware(parsed.get("at"))
+    if stamp is None:
+        return None
+    try:
+        age = (now - stamp).total_seconds()
+    except TypeError:
+        return None
+    if not 0 <= age <= _BOOK_FRESH_SECONDS:
+        return None
+    snap_at = _aware(snap.get("as_of")) if isinstance(snap, dict) else None
+    if snap_at is not None and stamp < snap_at:
+        return None
+    positions = parsed.get("positions")
+    if not isinstance(positions, list):
+        return None
+    equity = _money(parsed.get("equity"))
+    balance = _money(parsed.get("balance"))
+    if equity is None and balance is None:
+        return None
+    code = parsed.get("currency")
+    code = code.strip().upper() if isinstance(code, str) else ""
+    if code not in ("USC", "USD"):
+        code = "USC"
+    orders = parsed.get("orders") if isinstance(parsed.get("orders"), list) else []
+    return {
+        "account": {"balance": balance, "equity": equity, "currency": code, "stored": False,
+                    "kind": "overnight", "at": stamp.isoformat()},
+        "book": {"positions": positions, "orders": orders, "floating_pnl": None},
+    }
+
+
 def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book=None, health=None,
-                    errors=None, curve=None, snapshot=None, marks=None):
+                    errors=None, curve=None, snapshot=None, marks=None, live_deals=None):
     """One read-only view. Positions' SL/TP come from the linked ``sltp`` order, not the position fields."""
     import os
     from execution.exness_broker import real_execution_armed
@@ -945,12 +1725,21 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     else:
         account = _saved_account(flags) or {
             "balance": None, "equity": None, "currency": "USC", "stored": True, "kind": "none", "at": None}
+    overnight = _overnight_live(env, flags, snap, now)
+    if overnight is not None:
+        account = overnight["account"]
     brakes = brake_view(env, flags=flags)
     clock = session_clock(env, now=now, flags=flags)
     currency = account.get("currency") or "USC"
-    known = account.get("equity") if account.get("kind") in ("snapshot", "reader", "last") else None
-    today_amount = None if known is None else (None if _money(brakes.get("day_base")) is None else known - _money(brakes["day_base"]))
-    total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]))
+    known = account.get("equity") if account.get("kind") in ("snapshot", "reader", "last", "overnight") else None
+    day_moves = _transfer_amount(brakes.get("day_transfers"))
+    cycle_moves = _transfer_amount(brakes.get("cycle_transfers"))
+    today_amount = None if known is None else (None if _money(brakes.get("day_base")) is None else known - _money(brakes["day_base"]) - day_moves)
+    deal_pnl = flag_is_on(env, CYCLE_PNL_ENV)
+    if deal_pnl:
+        total_amount = None
+    else:
+        total_amount = None if known is None else (None if _money(brakes.get("brake_start")) is None else known - _money(brakes["brake_start"]) - cycle_moves)
     today_text, today_tone = _signed(today_amount, currency)
     total_text, total_tone = _signed(total_amount, currency)
     if today_amount is None:
@@ -959,15 +1748,45 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         total_text, total_tone = _gap(now), ""
     legs = _legs(flags, now)
     from execution.combo_history import HISTORY_START, extra_rows_from_deals, prior_history_note, prior_history_pnl
+    from execution.live_history import ORIGIN, combo_tickets, orphan_legs, published_deals
     shown = {leg["position_id"] for leg in legs
              if leg.get("position_id") and _closed_leg(leg, now) and _shown_in_history(leg)}
     added = extra_rows_from_deals(flags, shown, now)
     for row in added:
         row["side"] = _side(row.pop("_side", None))
     legs = legs + added
+    from execution.live_history import live_history_enabled
+    live_on = live_history_enabled(env)
+    live_rows = []
     book = _book_from_snapshot(snap, book)
+    # Off: the published deals are ignored, so the history matches a build without them.
+    if live_on:
+        if live_deals is None:
+            live_deals = published_deals(flags)
+        if live_deals is not None:
+            taken = {str(item) for item in shown if item}
+            taken.update(combo_tickets(flags))
+            for row in added:
+                if row.get("position_id"):
+                    taken.add(str(row["position_id"]))
+            live_rows = orphan_legs(live_deals, taken, now, _open_tickets(book))
+            for row in live_rows:
+                row["side"] = _side(row.pop("_side", None))
+                row["origin"] = ORIGIN
+            legs = legs + live_rows
+    else:
+        live_deals = None
     if book is None:
         book = _book_from_marks(flags, now)
+    if overnight is not None:
+        book = overnight["book"]
+    if deal_pnl:
+        closed = cycle_closed_pnl(flags)
+        floating = book_floating(book)
+        total_amount = None if closed is None or floating is None else closed + floating
+        total_text, total_tone = _signed(total_amount, currency)
+        if total_amount is None:
+            total_text, total_tone = _gap(now), ""
     # desk_from_book (execution/exness_desk.py) stores current equity at the cycle
     # read time; attach_desk appends those points to ui_snapshots.curve. Prefer the
     # realized series at each close so Rendimiento is not that flat sample.
@@ -983,7 +1802,10 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         curve = derived
     elif curve is None and isinstance(snap.get("curve"), (list, tuple)):
         curve = snap.get("curve")
-    positions = _positions(book, legs, currency, now)
+    last_read = None
+    if isinstance(flags, dict):
+        last_read = flags.get("exness_last_read_at") or flags.get("exness_link_at")
+    positions = _positions(book, legs, currency, now, env=env, last_read=last_read)
     for row in positions["rows"]:
         row.pop("_profit", None)
     _apply_marks(positions, marks, currency)
@@ -992,15 +1814,26 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         day = 0
     shown_day = 30 if day > 30 else day
     cycle_pct = 0 if day == 0 else 100 if day > 30 else float(Decimal(day) / Decimal(30) * 100)
-    daily_cap = brakes.get("daily") if brakes.get("daily") is not None else USC_DAILY
-    total_cap = brakes.get("drawdown") if brakes.get("drawdown") is not None else USC_DRAWDOWN
-    daily = _brake_line(daily_cap, None if known is None else _used(brakes.get("day_base"), known), "USC")
-    total_brake = _brake_line(total_cap, None if known is None else _used(brakes.get("brake_start"), known), "USC")
-    if known is None:
+    blocked = brakes.get("blocked_reason")
+    if blocked == "start_base_unconfirmed":
+        daily_cap = None
+        total_cap = None
+    else:
+        daily_cap = brakes.get("daily") if brakes.get("daily") is not None else USC_DAILY
+        total_cap = brakes.get("drawdown") if brakes.get("drawdown") is not None else USC_DRAWDOWN
+    daily = _brake_line(daily_cap, None if known is None else _used(brakes.get("day_base"), known, day_moves), "USC")
+    total_brake = _brake_line(total_cap, None if known is None else _used(brakes.get("brake_start"), known, cycle_moves), "USC")
+    if known is None and blocked != "start_base_unconfirmed":
         daily = {**daily, "used": _gap(now), "text": _gap(now)}
         total_brake = {**total_brake, "used": _gap(now), "text": _gap(now)}
+    if blocked == "start_base_unconfirmed":
+        blocked_line = {"cap": "bloqueado", "used": "bloqueado", "text": "base de inicio sin confirmar", "bar": None}
+        daily = blocked_line
+        total_brake = dict(blocked_line)
     reason = brakes.get("halt_reason")
-    reasons = {"daily_loss": "pérdida diaria", "drawdown": "caída máxima", "none": "ninguno"}
+    reasons = {"daily_loss": "pérdida diaria", "drawdown": "caída máxima", "none": "ninguno",
+               "start_base_unconfirmed": "base de inicio sin confirmar",
+               "pct_config_invalid": "porcentaje de freno inválido"}
     if not isinstance(reason, str) or reason.strip() in ("", "none"):
         reason_text = "ninguno"
     elif reason.strip() in reasons:
@@ -1013,6 +1846,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
     system["connection"] = _connection(flags, health, now)
     system["deploy"] = _deploy_label(env)
     curve_view = _curve(curve, now, currency)
+    if curve_view.get("points"):
+        curve_view["base"] = curve_view["points"][0]["equity"]
     equity_text = money_line(account.get("equity"), currency)
     if account.get("equity") is None:
         equity_text = _gap(now)
@@ -1075,19 +1910,29 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
             "today": _kpi(today_text, "Respecto a la base del día" if today_amount is not None else MISSING, today_tone),
             "total": _kpi(total_text, "Desde el inicio del ciclo" if total_amount is not None else MISSING, total_tone,
                           note=prior_history_note(flags, currency)),
-            "cycle": _kpi(f"Día {shown_day} de 30", clock_line(clock), ""),
+            "cycle": _kpi(f"Día {shown_day} de 30", "Ciclo de 30 días", ""),
             "trades": _kpi(trades, "Operaciones del ciclo"),
         },
         "cycle_pct": cycle_pct, "active": "0" if positions["state"] == "closed" else (MISSING if positions["state"] == "sin datos" else str(len(positions["rows"]))),
         "positions": positions, "curve": curve_view, "strategy": _strategy(legs, now),
         "brakes": {"daily": daily, "total": total_brake, "trade_cap": money_line(brakes.get("cap"), "USC"),
                    "trade": _trade_use(brakes.get("cap"), positions),
-                   "halt": "Activo" if brakes.get("halt") else "No",
-                   "halt_badge": "Sí" if brakes.get("halt") else "No", "reason": reason_text,
+                   "halt": "Bloqueado" if blocked == "start_base_unconfirmed" and not brakes.get("halt") else (
+                       "Activo" if brakes.get("halt") else "No"),
+                   "halt_badge": "Bloqueado" if blocked == "start_base_unconfirmed" and not brakes.get("halt") else (
+                       "Sí" if brakes.get("halt") else "No"), "reason": reason_text,
+                   "brake_start": _plain_amount(brakes.get("brake_start")),
+                   "equity_amount": _plain_amount(account.get("equity")),
                    "state_line": _brake_state_line(flags, brakes, known, currency)},
-        "history": _history(legs, currency, now), "system": system, "unavailable": unavailable, "banner": None,
+        "history": _history(legs, currency, now), "live_history": live_on,
+        "journal": _journal(legs, currency, now) if live_on else {"rows": []},
+        "months": _months(legs, currency, now) if live_on else {"rows": []},
+        "reconcile": _reconcile(live_deals, account, brakes, flags) if live_on else _blank_reconcile("off"),
+        "system": system, "unavailable": unavailable, "banner": None,
     }
-    return _log_history_view(view, added)
+    if _polish(env):
+        view["panel_polish"] = True
+    return _log_history_view(view, added, live_rows)
 
 
 _view_logged = False
@@ -1097,7 +1942,7 @@ def _range_points(ranges, key):
     return len((ranges.get(key) or {}).get("points") or [])
 
 
-def _log_history_view(view, added):
+def _log_history_view(view, added, live_rows=()):
     """Once per process. No amounts. The next deploy compares this line with the nine real tickets."""
     global _view_logged
     if _view_logged:
@@ -1117,4 +1962,6 @@ def _log_history_view(view, added):
         points, _range_points(ranges, "90"), _range_points(ranges, "365"), _range_points(ranges, "all"))
     logging.getLogger("ai_floor.session_combo").info(
         "component=session_combo event=HISTORY_DEALS_MERGE added=%s", len(added))
+    logging.getLogger("ai_floor.session_combo").info(
+        "component=session_combo event=LIVE_HISTORY_MERGE added=%s", len(live_rows or ()))
     return view

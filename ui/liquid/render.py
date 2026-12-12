@@ -2,13 +2,17 @@
 import base64
 import hashlib
 import json
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from html import escape
+
+from ui.i18n_es import STATUS as _STATUS
+
+_DIVERGED = _STATUS["STALE"]
 from pathlib import Path
 
 from execution.chart_cache import DEFAULT_TIMEFRAME, TIMEFRAMES, chart_symbols
-from ui.liquid.model import MISSING
+from ui.liquid.model import MISSING, format_price
 
 _ROOT = Path(__file__).resolve().parents[1] / "static" / "liquid"
 SECTIONS = ("Inicio", "Posiciones", "Historial", "Riesgo", "Sistema")
@@ -23,7 +27,19 @@ def asset_src(name):
 
 
 def _css():
-    return (_ROOT / "glass.css").read_text(encoding="utf-8")
+    """Panel CSS plus self-hosted Inter (SIL OFL). No CDN request."""
+    css = (_ROOT / "glass.css").read_text(encoding="utf-8")
+    faces = []
+    for weight, name in (("400", "inter-latin-400.woff2"), ("600", "inter-latin-600.woff2")):
+        path = _ROOT / "fonts" / name
+        if not path.is_file():
+            continue
+        payload = base64.b64encode(path.read_bytes()).decode("ascii")
+        faces.append(
+            "@font-face{font-family:Inter;font-style:normal;font-weight:" + weight + ";"
+            "font-display:swap;src:url(data:font/woff2;base64," + payload + ") format(\"woff2\")}"
+        )
+    return "".join(faces) + css
 
 
 @lru_cache(maxsize=4)
@@ -77,8 +93,7 @@ def _history_price(value, symbol):
         return str(value)
     if not amount.is_finite():
         return str(value)
-    quantum = _JPY_QUANTUM if "JPY" in str(symbol or "").upper() else _FX_QUANTUM
-    return format(amount.quantize(quantum, rounding=ROUND_HALF_UP), "f")
+    return format_price(amount, symbol)
 
 
 def _bar(item):
@@ -88,8 +103,8 @@ def _bar(item):
     return f'<div class="bar" aria-hidden="true"><i style="width:{width:.1f}%"></i></div>'
 
 
-def _chart_svg(points, *, ink, muted, chart, grad_id):
-    """Standalone SVG with baked-in colors. CSS variables do not apply inside an img."""
+def _chart_svg(points, *, ink, muted, chart, grad_id, base=None):
+    """Standalone SVG. Axis type is large enough to stay at least 11 px when the image is narrow."""
     values = []
     for point in points:
         try:
@@ -98,64 +113,120 @@ def _chart_svg(points, *, ink, muted, chart, grad_id):
             return ""
     if len(values) < 2:
         return ""
+    base_value = None
+    if base not in (None, ""):
+        try:
+            base_value = Decimal(str(base))
+        except (ArithmeticError, ValueError):
+            base_value = None
     low, high = min(values), max(values)
+    if base_value is not None:
+        low, high = min(low, base_value), max(high, base_value)
     span = high - low or Decimal(1)
-    width, height, left, right, top, bottom = 640, 220, 78, 12, 22, 28
+    width, height, left, right, top, bottom = 640, 260, 132, 16, 28, 36
+    plot_h = Decimal(height - top - bottom)
     step = Decimal(width - left - right) / Decimal(len(values) - 1)
-    coords, last_x, last_y = [], Decimal(left), Decimal(top)
+
+    def y_of(value):
+        return Decimal(top) + (high - value) / span * plot_h
+
+    coords, xs, ys = [], [], []
     for index, value in enumerate(values):
-        last_x = Decimal(left) + step * Decimal(index)
-        last_y = Decimal(top) + (high - value) / span * Decimal(height - top - bottom)
-        coords.append(f"{last_x:.1f},{last_y:.1f}")
+        x = Decimal(left) + step * Decimal(index)
+        y = y_of(value)
+        xs.append(x)
+        ys.append(y)
+        coords.append(f"{x:.1f},{y:.1f}")
     floor = height - bottom
-    area = f"{left:.1f},{floor:.1f} " + " ".join(coords) + f" {last_x:.1f},{floor:.1f}"
-    hi = max(range(len(values)), key=lambda index: values[index])
-    lo = min(range(len(values)), key=lambda index: values[index])
-    y_hi, y_lo = _e(points[hi].get("y") or values[hi]), _e(points[lo].get("y") or values[lo])
+    area = f"{left:.1f},{floor:.1f} " + " ".join(coords) + f" {xs[-1]:.1f},{floor:.1f}"
+    grid = []
+    for step_i in range(5):
+        gy = Decimal(top) + plot_h * Decimal(step_i) / Decimal(4)
+        grid.append(f'<line x1="{left}" y1="{gy:.1f}" x2="{width - right}" y2="{gy:.1f}" stroke="{muted}" stroke-opacity="0.18"/>')
+    for step_i in range(4):
+        gx = Decimal(left) + Decimal(width - left - right) * Decimal(step_i) / Decimal(3)
+        grid.append(f'<line x1="{gx:.1f}" y1="{top}" x2="{gx:.1f}" y2="{floor}" stroke="{muted}" stroke-opacity="0.12"/>')
+    underwater = ""
+    base_line = ""
+    if base_value is not None:
+        base_y = y_of(base_value)
+        underwater = _underwater(xs, ys, values, base_value, base_y)
+        base_line = (f'<line x1="{left}" y1="{base_y:.1f}" x2="{width - right}" y2="{base_y:.1f}" '
+                     f'stroke="#64748b" stroke-dasharray="5 4" stroke-width="1.5"/>'
+                     f'<text font-family="Inter, Segoe UI, sans-serif" font-size="20" fill="{muted}" '
+                     f'x="{width - right}" y="{base_y - 6:.1f}" text-anchor="end">Base</text>')
+    y_hi = _e(f"{high:,.2f}")
+    y_lo = _e(f"{low:,.2f}")
     x0, x1 = _e(points[0].get("axis") or ""), _e(points[-1].get("axis") or "")
     label = _e(points[-1].get("text") or points[-1].get("y") or "")
-    label_y = Decimal(14)
+    font = "Inter, Segoe UI, sans-serif"
+    tip = _e(points[-1].get("text") or y_hi)
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-label="Curva de equity">'
+        f'<title>{tip}</title>'
         f'<defs><linearGradient id="{grad_id}" x1="0" y1="0" x2="0" y2="1">'
-        f'<stop offset="0" stop-color="{chart}" stop-opacity="0.35"/>'
+        f'<stop offset="0" stop-color="{chart}" stop-opacity="0.28"/>'
         f'<stop offset="1" stop-color="{chart}" stop-opacity="0.02"/></linearGradient></defs>'
+        + "".join(grid) +
         f'<polygon points="{area}" fill="url(#{grad_id})"/>'
-        f'<polyline points="{" ".join(coords)}" fill="none" stroke="{chart}" stroke-width="2.5" '
+        f'{underwater}{base_line}'
+        f'<polyline points="{" ".join(coords)}" fill="none" stroke="{chart}" stroke-width="2.75" '
         f'stroke-linecap="round" stroke-linejoin="round"/>'
-        + "".join(
-            f'<circle cx="{xy.split(",")[0]}" cy="{xy.split(",")[1]}" r="3.5" fill="{chart}"/>'
-            for xy in coords) +
-        f'<text font-size="11" fill="{muted}" x="4" y="{top + 4:.0f}">{y_hi}</text>'
-        f'<text font-size="11" fill="{muted}" x="4" y="{floor:.0f}">{y_lo}</text>'
-        f'<text font-size="11" fill="{muted}" x="{left:.0f}" y="{height - 8}">{x0}</text>'
-        f'<text font-size="11" fill="{muted}" x="{last_x:.0f}" y="{height - 8}" text-anchor="end">{x1}</text>'
-        f'<text font-size="12" font-weight="700" fill="{ink}" x="{last_x:.1f}" y="{label_y:.1f}" '
+        f'<text font-family="{font}" font-size="20" fill="{muted}" x="8" y="{top + 8:.0f}">{y_hi}</text>'
+        f'<text font-family="{font}" font-size="20" fill="{muted}" x="8" y="{floor:.0f}">{y_lo}</text>'
+        f'<text font-family="{font}" font-size="20" fill="{muted}" x="{left:.0f}" y="{height - 10}">{x0}</text>'
+        f'<text font-family="{font}" font-size="20" fill="{muted}" x="{xs[-1]:.0f}" y="{height - 10}" text-anchor="end">{x1}</text>'
+        f'<text font-family="{font}" font-size="20" font-weight="600" fill="{ink}" x="{xs[-1]:.1f}" y="22" '
         f'text-anchor="end">{label}</text>'
         f'</svg>')
 
 
-def _chart_img(svg, klass):
+def _underwater(xs, ys, values, base_value, base_y):
+    """Drawdown area between the equity line and the cycle base, only while equity is below the base."""
+    parts = []
+    run = []
+    for index, value in enumerate(values):
+        below = value < base_value
+        if below:
+            if not run:
+                run.append(f"{xs[index]:.1f},{base_y:.1f}")
+            run.append(f"{xs[index]:.1f},{ys[index]:.1f}")
+        elif run:
+            run.append(f"{xs[index - 1]:.1f},{base_y:.1f}")
+            parts.append(f'<polygon points="{" ".join(run)}" fill="#b4172e" fill-opacity="0.16"/>')
+            run = []
+    if run:
+        run.append(f"{xs[len(values) - 1]:.1f},{base_y:.1f}")
+        parts.append(f'<polygon points="{" ".join(run)}" fill="#b4172e" fill-opacity="0.16"/>')
+    return "".join(parts)
+
+
+def _chart_img(svg, klass, tip):
     if not svg:
         return ""
     payload = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    title = _e(tip)
     return (
         f'<img class="equity {klass}" src="data:image/svg+xml;base64,{payload}" '
-        f'width="640" height="220" alt="Curva de equity">'
+        f'width="640" height="260" alt="Curva de equity" title="{title}" data-tip="{title}">'
     )
 
 
-def _chart(points):
+def _chart(points, base=None):
     """Emit the curve as an HTML img. Streamlit 1.65 ``st.html`` sanitizes with
     DOMPurify ``USE_PROFILES: { html: true }``, which drops ``svg`` and
     descendants (polyline, polygon, defs, text, …). An ``img`` data-URI survives.
     Two copies follow the logo's light/dark swap because the image cannot see
     page CSS variables.
     """
-    light = _chart_svg(points, ink="#14324a", muted="#4d6478", chart="#2563eb", grad_id="lg-area-light")
-    dark = _chart_svg(points, ink="#e8eef8", muted="#b7c5d8", chart="#7dd3fc", grad_id="lg-area-dark")
-    return _chart_img(light, "on-light") + _chart_img(dark, "on-dark")
+    light = _chart_svg(points, ink="#14324a", muted="#4d6478", chart="#2563eb", grad_id="lg-area-light", base=base)
+    dark = _chart_svg(points, ink="#e8eef8", muted="#b7c5d8", chart="#7dd3fc", grad_id="lg-area-dark", base=base)
+    tip = ""
+    if points:
+        tip = str(points[-1].get("text") or points[-1].get("y") or "")
+    return (f'<div class="equity-wrap">{_chart_img(light, "on-light", tip)}{_chart_img(dark, "on-dark", tip)}'
+            f'<p class="tip" hidden></p></div>')
 
 
 def _pill(text, tone):
@@ -181,25 +252,63 @@ def _kpi(label, item, key=""):
     minor = f'<div class="minor">{_e(item.get("minor"))}</div>' if item.get("minor") else ""
     note = f'<div class="hint">{_e(item["note"])}</div>' if item.get("note") else ""
     marker = f' data-kpi="{_e(key)}"' if key else ""
-    return (f'<article class="card kpi"{marker}><div class="label">{_e(label)}</div>'
-            f'<div class="value {tone}">{_value(item.get("main") or item["text"])}</div>{minor}'
+    bind = f' data-bind="kpi.{_e(key)}"' if key else ""
+    mark = f'<span class="badge wait">{_e(_DIVERGED)}</span>' if item.get("mark") == "stale" else ""
+    return (f'<article class="card kpi"{marker}><div class="label">{_e(label)}{mark}</div>'
+            f'<div class="value {tone}"{bind}>{_value(item.get("main") or item["text"])}</div>{minor}'
             f'<div class="hint">{_e(item["sub"])}</div>{note}</article>')
 
 
-def _table(headers, rows):
+def _table(headers, rows, tickets=None):
     head = "".join(f"<th{(' class=\"desk-col\"' if desk else '')}>{_e(name)}</th>" for name, desk in headers)
-    body = "".join("<tr>" + "".join(cell for cell in row) + "</tr>" for row in rows)
-    return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+    body = []
+    for index, row in enumerate(rows):
+        ticket = tickets[index] if tickets and index < len(tickets) else ""
+        attr = f' data-ticket="{_e(ticket)}"' if ticket else ""
+        body.append(f"<tr{attr}>" + "".join(cell for cell in row) + "</tr>")
+    return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div>'
 
 
-def _td(value, desk=False):
-    klass = ' class="desk-col"' if desk else ""
+def _td(value, desk=False, num=False):
+    classes = []
+    if desk:
+        classes.append("desk-col")
+    if num:
+        classes.append("num")
+    klass = f' class="{" ".join(classes)}"' if classes else ""
     return f"<td{klass}>{value}</td>"
 
 
-def _mini(title, pairs):
+def _price_badge(row):
+    """One badge. A desynced price already says the mark is not the live one."""
+    if row.get("desync"):
+        return '<span class="badge bad">desincronizado</span>'
+    if row.get("stale_mark"):
+        return f'<span class="badge wait">{_e(_DIVERGED)}</span>'
+    return ""
+
+
+def _mark_cell(row):
+    price = _history_price(row.get("current"), row.get("symbol"))
+    return (f'<span data-live-field="current" data-ticket="{_e(row["ticket"])}" '
+            f'data-bind="pos.{_e(row["ticket"])}.mark">{_e(price)}</span>{_price_badge(row)}')
+
+
+def _pl_html(row):
+    """One line for the USC figure. The USD equivalent sits under it, in grey."""
+    text = str(row.get("floating") or "")
+    main, minor = text.split(" · ", 1) if " · " in text else (text, "")
+    usd = f'<span class="usd">{_e(minor)}</span>' if minor else ""
+    tone = row.get("floating_tone") or ""
+    return (f'<span class="pl"><span class="pl-pill {_e(tone)}" data-live-field="floating" '
+            f'data-ticket="{_e(row["ticket"])}" data-bind="pos.{_e(row["ticket"])}.floating">{_e(main)}</span>'
+            f'{usd}</span>')
+
+
+def _mini(title, pairs, ticket=""):
     lines = "".join(f'<div class="kv-row"><span>{_e(label)}</span><b>{value}</b></div>' for label, value in pairs)
-    return f'<article class="mini"><header>{title}</header>{lines}</article>'
+    attr = f' data-ticket="{_e(ticket)}"' if ticket else ""
+    return f'<article class="mini"{attr}><header>{title}</header>{lines}</article>'
 
 
 def _position_cards(rows):
@@ -207,11 +316,12 @@ def _position_cards(rows):
     for row in rows:
         title = f'{_e(row["symbol"])} {_side(row)}'
         cards.append(_mini(title, (
-            ("Lotes", _e(row["lots"])), ("Entrada", _e(row["entry"])), ("Precio actual", _e(row["current"])),
-            ("SL", _e(row["sl"])), ("TP", _e(row["tp"])),
-            ("P/L flotante", f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}">{_e(row["floating"])}</span>'),
+            ("Lotes", _e(row["lots"])), ("Entrada", _e(_history_price(row["entry"], row["symbol"]))),
+            ("Precio actual", _mark_cell(row)),
+            ("SL", _e(_history_price(row["sl"], row["symbol"]))), ("TP", _e(_history_price(row["tp"], row["symbol"]))),
+            ("P/L flotante", _pl_html(row)),
             ("Ticket", _e(row["ticket"])), ("Cierre programado", _e(row["close"])),
-        )))
+        ), ticket=row.get("ticket") or ""))
     return f'<div class="row-cards">{"".join(cards)}</div>'
 
 
@@ -240,13 +350,17 @@ def _positions_table(rows, trades=False):
         headers += [("TICKET", True), ("CIERRE PROG.", True)]
     built = []
     for row in rows:
-        cells = [_td(_e(row["symbol"])), _td(_side(row)), _td(_e(row["lots"])), _td(_e(row["entry"])),
-                 _td(_e(row["current"])), _td(_e(row["sl"])), _td(_e(row["tp"])),
-                 _td(f'<span class="{_e(row["floating_tone"])}" data-live-field="floating" data-ticket="{_e(row["ticket"])}">{_e(row["floating"])}</span>')]
+        cells = [_td(_e(row["symbol"])), _td(_side(row)), _td(_e(row["lots"]), num=True),
+                 _td(_e(_history_price(row["entry"], row["symbol"])), num=True),
+                 _td(_mark_cell(row), num=True),
+                 _td(_e(_history_price(row["sl"], row["symbol"])), num=True),
+                 _td(_e(_history_price(row["tp"], row["symbol"])), num=True),
+                 _td(_pl_html(row))]
         if not trades:
             cells += [_td(_e(row["ticket"]), True), _td(_e(row["close"]), True)]
         built.append(cells)
-    return _table(headers, built) + _position_cards(rows)
+    tickets = [row.get("ticket") or "" for row in rows]
+    return _table(headers, built, tickets) + _position_cards(rows)
 
 
 def _history_value(row, key):
@@ -339,9 +453,13 @@ def _brake_row(title, item):
     cap = _short(item["cap"] if isinstance(item, dict) else item)
     used = item.get("text") if isinstance(item, dict) else ""
     consumo = ""
+    pct = ""
+    if isinstance(used, str) and "%" in used:
+        pct = used.rsplit("·", 1)[-1].strip()
     if used and used != MISSING:
         consumo = f'<div class="hint">Consumo: {_e(used)}</div>'
-    return (f'<div class="brake"><div class="brake-top"><span>{_e(title)}</span><b>{_e(cap)}</b></div>'
+    pct_html = f'<b class="pct">{_e(pct)}</b>' if pct else ""
+    return (f'<div class="brake"><div class="brake-top"><span>{_e(title)}</span><b>{_e(cap)}</b>{pct_html}</div>'
             f'{consumo}{_bar(item) if isinstance(item, dict) else ""}</div>')
 
 
@@ -351,12 +469,16 @@ def _brakes_card(view):
     rows = (f'{_brake_row("Tope por operación", trade)}'
             f'{_brake_row("Pérdida diaria", brakes["daily"])}'
             f'{_brake_row("Caída máxima", brakes["total"])}')
-    shield = (f'<div class="shield"><b>Freno activado: {_e(brakes["halt_badge"])}</b>'
-              f'<div class="hint">Motivo: {_e(brakes["reason"])}</div></div>')
-    return (f'<article class="card"><h2>Frenos de riesgo</h2>'
-            f'<p class="hint">Solo lectura. Estos topes no se cambian desde el panel.</p>'
-            f'<p class="hint">BRAKE_STATE: {_e(brakes.get("state_line"))}</p>'
-            f'<div class="split brake-split"><div>{rows}</div>{shield}</div></article>')
+    halt_on = brakes.get("halt") == "Activo"
+    chip = "Activo" if halt_on else "En calma"
+    chip_tone = "bad" if halt_on else "ok"
+    reason = brakes.get("reason") or ""
+    motive = (f'<p class="hint">Motivo: {_e(reason)}</p>'
+              if halt_on and reason not in ("", "ninguno", MISSING) else "")
+    return (f'<article class="card"><h2 title="Solo lectura. Estos topes no se cambian desde el panel.">'
+            f'Frenos de riesgo</h2>'
+            f'<span class="chip {chip_tone}" data-bind="brakes.state_line">Freno: {_e(chip)}</span>'
+            f'{motive}<div class="brake-split">{rows}</div></article>')
 
 
 def _chart_card(view, key, title, *, show_title=True):
@@ -365,7 +487,7 @@ def _chart_card(view, key, title, *, show_title=True):
     if curve.get("state") != "ok":
         body = f'<p class="na">{_e(MISSING)}</p><p class="hint">No hay una serie de equity guardada en ese rango.</p>'
     else:
-        body = _chart(curve["points"])
+        body = _chart(curve["points"], (view.get("curve") or {}).get("base"))
     # Al abrir el Historial solo se ve 30 días. «all» no sale junto con esa gráfica.
     if key == "home":
         hidden, attr = "", ""
@@ -431,12 +553,12 @@ def _inicio(view):
     mobile = (f'<div class="only-mob">{_kpis(view, keys, "mob")}'
               f'<div class="stack">{_positions_card(view, link=True)}{_strategy_card(view)}{_brakes_card(view)}'
               f'<article class="card">{_chart_card(view, "home", "Historial")}'
-              f'{_trade_table(view["history"]["recent"])}</article>{_system_card(view, compact=True)}</div></div>')
+              f'{_cycle_stats(view)}{_trade_table(view["history"]["recent"])}</article>{_system_card(view, compact=True)}</div></div>')
     desktop = (f'<div class="only-desk">{_kpis(view, keys)}'
                f'<div class="row1">{_positions_card(view, link=True)}{_strategy_card(view)}</div>'
                f'<div class="row2"><div class="stack">{_brakes_card(view)}{_system_card(view, compact=True)}</div>'
                f'<article class="card">{_chart_card(view, "home", "Historial")}'
-               f'{_trade_table(view["history"]["recent"])}</article></div></div>')
+               f'{_cycle_stats(view)}{_trade_table(view["history"]["recent"])}</article></div></div>')
     return mobile + desktop
 
 
@@ -453,6 +575,16 @@ def _chart_default_symbol(view):
     return symbols[0] if symbols else ""
 
 
+def _chart_ticket(view, symbol):
+    """The open ticket when this pair has exactly one. Two tickets are not guessed."""
+    rows = []
+    for row in (view.get("positions") or {}).get("rows") or []:
+        name = "".join(ch for ch in str(row.get("symbol") or "") if ch.isalpha()).upper()
+        if name == symbol and row.get("ticket"):
+            rows.append(str(row["ticket"]))
+    return rows[0] if len(rows) == 1 else ""
+
+
 def _live_chart_card(view, symbol=None, timeframe=None):
     symbols = chart_symbols()
     chosen = symbol if symbol in symbols else _chart_default_symbol(view)
@@ -465,13 +597,15 @@ def _live_chart_card(view, symbol=None, timeframe=None):
         f'<button type="button" data-chart-tf="{name}"'
         f'{" aria-current=\"page\"" if name == frame else ""}>{name}</button>'
         for name in TIMEFRAMES)
+    ticket = _chart_ticket(view, chosen)
+    ticket_attr = f' data-ticket="{_e(ticket)}"' if ticket else ""
     return (
         '<article class="card live-chart-card"><h2>Gráfico en vivo</h2>'
         f'<div class="chart-toolbar"><div class="filters">{buttons}</div>'
         f'<div class="filters">{frames}</div>'
-        '<p class="hint chart-status" data-chart-status></p></div>'
-        '<p class="hint chart-position" data-chart-position>Sin posición · 0.00 USC</p>'
-        f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{_e(frame)}" '
+        '<p class="hint chart-status" data-chart-status data-bind="chart.status"></p></div>'
+        '<p class="hint chart-position" data-chart-position data-bind="chart.position">Sin posición · 0.00 USC</p>'
+        f'<div class="live-chart" data-symbol="{_e(chosen)}" data-timeframe="{_e(frame)}"{ticket_attr} '
         f'role="img" aria-label="Gráfico {_e(frame)}"></div>'
         '<p class="chart-note">Powered by <a href="https://www.tradingview.com" '
         'target="_blank" rel="noopener noreferrer">TradingView</a></p></article>'
@@ -480,6 +614,12 @@ def _live_chart_card(view, symbol=None, timeframe=None):
 
 def _ticket_stamp(view):
     rows = (view.get("positions") or {}).get("rows") or []
+    if isinstance(view, dict) and view.get("panel_polish") is True:
+        parts = []
+        for row in rows:
+            if isinstance(row, dict):
+                parts.append(f"{row.get('ticket') or ''}:{row.get('sl') or ''}:{row.get('tp') or ''}")
+        return "|".join(parts)
     return "|".join(str(row.get("ticket") or "") for row in rows if isinstance(row, dict))
 
 
@@ -505,11 +645,18 @@ def _positions_body(view):
             for label, value in fields:
                 extra = ""
                 if label == "P/L flotante":
-                    extra = f' data-live-field="floating" data-ticket="{_e(row["ticket"])}" class="{_e(row["floating_tone"])}"'
+                    extra = (f' data-live-field="floating" data-ticket="{_e(row["ticket"])}" '
+                             f'data-bind="pos.{_e(row["ticket"])}.floating" class="{_e(row["floating_tone"])}"')
                 elif label == "Precio actual":
-                    extra = f' data-live-field="current" data-ticket="{_e(row["ticket"])}"'
+                    extra = (f' data-live-field="current" data-ticket="{_e(row["ticket"])}" '
+                             f'data-bind="pos.{_e(row["ticket"])}.mark"')
+                    value = _history_price(value, row.get("symbol"))
+                    lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>{_price_badge(row)}')
+                    continue
+                elif label in ("Entrada", "SL", "TP"):
+                    value = _history_price(value, row.get("symbol"))
                 lines.append(f'<span>{_e(label)}</span><b{extra}>{_e(value)}</b>')
-            cards.append(f'<article class="card"><h2>{_e(row["symbol"])}</h2><div class="kv">{"".join(lines)}</div></article>')
+            cards.append(f'<article class="card" data-ticket="{_e(row["ticket"])}"><h2>{_e(row["symbol"])}</h2><div class="kv">{"".join(lines)}</div></article>')
         body = "".join(cards)
     return body
 
@@ -523,6 +670,68 @@ def _positions_page(view, chart_symbol=None, chart_tf=None):
 
 def _stat(label, value, tone=""):
     return f'<div class="stat"><span>{_e(label)}</span><b class="{_e(tone)}">{_e(value)}</b></div>'
+
+
+def _cycle_stats(view):
+    """Win rate, profit factor and expectancy in R. Display only, from the history already on the page."""
+    stats = (view.get("history") or {}).get("stats") or {}
+    count = stats.get("count")
+    if count in (None, "", "0", MISSING):
+        return ""
+    warn = ""
+    if stats.get("sample_warning"):
+        warn = f'<p class="hint sample">{_e(stats["sample_warning"])}</p>'
+    return (f'<div class="stats cycle-stats" data-n="{_e(count)}">'
+            f'{_stat("Tasa de acierto", stats.get("win_pct"))}'
+            f'{_stat("Profit factor", stats.get("profit_factor"))}'
+            f'{_stat("Expectativa", stats.get("expectancy_r"))}'
+            f'{_stat("n", count)}{warn}</div>')
+
+
+def _summary_table(headers, rows, cells):
+    if not rows:
+        return '<p class="hint">Sin cierres.</p>'
+    head = "".join(f"<th>{_e(name)}</th>" for name in headers)
+    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells(row)) + "</tr>" for row in rows)
+    return f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def _journal_card(view):
+    rows = (view.get("journal") or {}).get("rows") or []
+
+    def cells(row):
+        pnl = f'<span class="{_e(row.get("pnl_tone"))}">{_e(row.get("pnl"))}</span>'
+        return (_e(row.get("day")), _e(row.get("count")), pnl, _e(row.get("origin") or ""))
+
+    table = _summary_table(("DÍA", "OPERACIONES", "P/L", "ORIGEN"), rows, cells)
+    return f'<article class="card"><h2>Diario</h2>{table}</article>'
+
+
+def _months_card(view):
+    rows = (view.get("months") or {}).get("rows") or []
+
+    def cells(row):
+        pnl = f'<span class="{_e(row.get("pnl_tone"))}">{_e(row.get("pnl"))}</span>'
+        return (_e(row.get("label")), _e(row.get("count")), pnl, _e(row.get("origin") or ""))
+
+    table = _summary_table(("MES", "OPERACIONES", "P/L", "ORIGEN"), rows, cells)
+    return f'<article class="card"><h2>P/L mensual</h2>{table}</article>'
+
+
+def _reconcile_note(view):
+    check = view.get("reconcile") or {}
+    if check.get("status") == "sin verificar":
+        return '<p class="hint">Saldo de Exness: sin verificar.</p>'
+    if check.get("ok") is False:
+        return '<p class="hint">El saldo de Exness no cuadra con el P/L cerrado, el flotante y las transferencias.</p>'
+    return ""
+
+
+def _live_history_cards(view):
+    """Diario and monthly P/L only when the live-history flag is on."""
+    if not view.get("live_history"):
+        return ""
+    return f'{_journal_card(view)}{_months_card(view)}{_reconcile_note(view)}'
 
 
 def _history_page(view):
@@ -539,7 +748,7 @@ def _history_page(view):
     periodo = (f'<div class="stats">{_stat("Operaciones totales", stats["count"])}{_stat("Ganadoras %", stats["win_pct"])}'
                f'{_stat("Perdedoras %", stats["loss_pct"])}{_stat("Ganancia bruta", stats["gross_win"])}'
                f'{_stat("Pérdida total", stats["gross_loss"])}{_stat("Beneficio neto", stats["net"], stats["net_tone"])}</div>')
-    clave = (f'<div class="stats">{_stat("Profit factor", stats["profit_factor"])}{_stat("Drawdown máximo", stats["drawdown"])}'
+    clave = (f'{_cycle_stats(view)}<div class="stats">{_stat("Profit factor", stats["profit_factor"])}{_stat("Drawdown máximo", stats["drawdown"])}'
              f'{_stat("Promedio ganancia", stats["avg_win"])}{_stat("Promedio pérdida", stats["avg_loss"])}</div>')
     return (f'<button type="button" class="back only-mob" data-nav="Inicio">← Historial</button>'
             f'{_kpis(view, ("balance", "equity", "total", "trades"))}'
@@ -554,14 +763,35 @@ def _history_page(view):
             f'{table}<div class="pager"><button type="button" data-prev="1">Anterior</button> '
             f'<span data-page-label>Página 1</span> <button type="button" data-next="1">Siguiente</button></div></article>'
             f'<article class="card"><h2>Estadísticas del periodo</h2>{periodo}</article>'
-            f'<article class="card"><h2>Estadísticas clave</h2>{clave}</article>')
+            f'<article class="card"><h2>Estadísticas clave</h2>{clave}</article>'
+            f'{_live_history_cards(view)}')
+
+
+# Nav icons: Lucide home, list, history, shield, settings. ISC license.
+# https://github.com/lucide-icons/lucide — paths copied, no remote request.
+_ICON_ATTRS = ('viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+               'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"')
+_ICONS = {
+    "Inicio": '<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+    "Posiciones": ('<line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/>'
+                   '<line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/>'
+                   '<line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/>'),
+    "Historial": ('<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>'
+                  '<path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>'),
+    "Riesgo": '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+    "Sistema": ('<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>'
+                '<circle cx="12" cy="12" r="3"/>'),
+}
+
+
+def _icon(name):
+    return f'<svg {_ICON_ATTRS}>{_ICONS[name]}</svg>'
 
 
 def _nav(current):
-    marks = {"Inicio": "⌂", "Posiciones": "▤", "Historial": "◷", "Riesgo": "⛨", "Sistema": "⚙"}
     return "".join(
         f'<button type="button" data-nav="{_e(name)}"{" aria-current=\"page\"" if name == current else ""}>'
-        f'<i aria-hidden="true">{marks[name]}</i><span>{_e(name)}</span></button>'
+        f'<i aria-hidden="true">{_icon(name)}</i><span>{_e(name)}</span></button>'
         for name in SECTIONS)
 
 
@@ -578,9 +808,13 @@ def live_island(view):
     for row in block.get("rows") or []:
         if not isinstance(row, dict):
             continue
-        rows.append({"ticket": str(row.get("ticket") or ""), "floating": str(row.get("floating") or ""),
-                     "tone": row.get("floating_tone") if row.get("floating_tone") in ("pos", "neg") else "",
-                     "current": str(row.get("current") or "")})
+        item = {"ticket": str(row.get("ticket") or ""), "floating": str(row.get("floating") or ""),
+                "tone": row.get("floating_tone") if row.get("floating_tone") in ("pos", "neg") else "",
+                "current": str(row.get("current") or "")}
+        if view.get("panel_polish") is True:
+            item["sl"] = "" if row.get("sl") is None else str(row.get("sl"))
+            item["tp"] = "" if row.get("tp") is None else str(row.get("tp"))
+        rows.append(item)
     payload = {"kpis": kpis,
                "positions_floating": {"html": _value(block.get("floating")), "tone": float_tone},
                "active": {"html": _value(view.get("active")), "tone": ""},
@@ -590,6 +824,22 @@ def live_island(view):
                "book_html": _book_body(view) if view.get("positions") else ""}
     raw = _e(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
     return f'<div id="aif-live-slot" data-live="{raw}" hidden></div>'
+
+
+def _polish_css(view):
+    """Mobile rules that keep a table or row inside the screen. Empty when the flag is off."""
+    if not isinstance(view, dict) or view.get("panel_polish") is not True:
+        return ""
+    return (
+        "@media (max-width:900px){"
+        ".aif-polish-mobile,.lg,.shell,.main,.card,.row-cards,.mini,.table-wrap{max-width:100%;min-width:0}"
+        ".table-wrap{overflow-x:auto}"
+        ".mini,.row-cards,.kv-row{max-width:100%}"
+        ".mini .kv-row b,.kv-row b,.kpi .value{min-width:0;max-width:100%;overflow-wrap:anywhere}"
+        ".kpi .value{white-space:normal}"
+        "table{max-width:100%}"
+        "}"
+    )
 
 
 def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=None):
@@ -604,9 +854,10 @@ def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=
     theme_attr = f' data-theme="{theme}"' if theme in ("light", "dark") else ""
     live = "live" if view.get("live") else "live off"
     nav = _nav(chosen)
-    return (
-        f'<div class="lg"{theme_attr} data-now="{_e(view.get("now_epoch"))}" data-page="0">'
-        f'<style>{_css()}</style>{banner}'
+    root = "lg aif-polish-mobile" if isinstance(view, dict) and view.get("panel_polish") is True else "lg"
+    page = (
+        f'<div class="{root}"{theme_attr} data-now="{_e(view.get("now_epoch"))}" data-page="0">'
+        f'<style>{_css()}{_polish_css(view)}</style>{banner}'
         f'<div class="aif-backdrop" hidden></div>'
         f'<div class="shell"><aside class="side"><div class="logo">'
         f'{_mark("navy")}</div><nav aria-label="Secciones">{nav}</nav>'
@@ -616,14 +867,74 @@ def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=
         f'<header class="mob-bar"><button type="button" class="burger" data-menu="1" aria-label="Abrir menú">☰</button>'
         f'{_mark("navy")}'
         f'<div class="tools"><span class="{live}">{_e(view["safety_short"])}</span></div></header>'
+        f'{_mobile_when(view)}'
         f'<header class="desk-head"><div class="brand-row">{_mark("page")}'
-        f'<p>{_e(view["clock"])} '
-        f'<span class="fresh">Datos: {_e(view["kpis"]["equity"]["sub"])}</span></p></div>'
+        f'{_header_when(view)}</div>'
         f'<div class="tools"><span class="{live}">{_e(view["safety_short"])}</span>'
         f'</div></header>{body}'
         f'<p class="hint">Solo lectura. Este panel no cierra operaciones ni cambia frenos.</p>'
-        f'</div></div><nav class="tabs" aria-label="Secciones">{nav}</nav><script>{_script()}</script><script src="{asset_src('lightweight-charts.js')}"></script><script src="{asset_src('chart.js')}"></script></div>'
+        f'</div></div><nav class="tabs" aria-label="Secciones">{nav}</nav><script>{_script()}</script>'
+        f'{_snap(view)}<script src="{asset_src("lightweight-charts.js")}"></script>'
+        f'<script src="{asset_src("chart.js")}"></script>{_live(view)}</div>'
     )
+    return page
+
+
+def _age_chip(view):
+    chip = view.get("age_chip") if isinstance(view, dict) else None
+    if not isinstance(chip, dict) or not chip.get("text"):
+        return ""
+    state = chip.get("state") if chip.get("state") in ("fresh", "aging", "stale") else "fresh"
+    return (f'<span class="age" data-state="{state}" data-bind="head.age"><i></i>'
+            f'<b data-bind="head.age-text">{_e(chip["text"])}</b></span>')
+
+
+def _header_when(view):
+    """One freshness chip next to the data's own date. Flag off keeps the old line."""
+    chip = _age_chip(view)
+    if chip:
+        note = ""
+        if view.get("reconcile") == "sin conciliar":
+            note = '<span class="badge wait">sin conciliar</span>'
+        elif view.get("reconcile") == "aviso":
+            note = '<span class="badge wait">aviso de saldo</span>'
+        elif view.get("reconcile") == "anomalia":
+            note = '<span class="badge bad">anomalia de caja</span>'
+        return (f'<p class="when">{_e(view["clock"])} {chip}{note}'
+                f'<span class="fresh" data-bind="head.fresh" hidden></span></p>')
+    sub = (view.get("kpis") or {}).get("equity") or {}
+    return (f'<p>{_e(view["clock"])} '
+            f'<span class="fresh" data-bind="head.fresh">Datos: {_e(sub.get("sub"))}</span>'
+            f'{_badge(view)}</p>')
+
+
+def _mobile_when(view):
+    chip = _age_chip(view)
+    if not chip:
+        return ""
+    return f'<p class="mob-when">{_e(view["clock"])} {chip}</p>'
+
+
+def _badge(view):
+    text = view.get("fresh_badge") if isinstance(view, dict) else ""
+    if not text:
+        return ""
+    tone = view.get("fresh_tone") if view.get("fresh_tone") in ("wait", "bad") else ""
+    klass = f"badge {tone}".strip()
+    return f'<span class="{klass}" data-bind="head.badge">{_e(text)}</span>'
+
+
+def _snap(view):
+    raw = view.get("panel_json") if isinstance(view, dict) else None
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return ""
+    return f'<script type="application/json" id="aif-snap">{raw}</script><script>window.__aifUnified=1;</script>'
+
+
+def _live(view):
+    if not isinstance(view, dict) or not view.get("panel_on"):
+        return ""
+    return f'<script src="{asset_src("live.js")}"></script>'
 
 
 def document(view, *, section="Inicio", theme=None):

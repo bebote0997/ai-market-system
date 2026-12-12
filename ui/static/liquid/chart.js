@@ -1,5 +1,68 @@
+function aifPositionForSymbol(positions, symbol, ticket) {
+  var list = positions || [];
+  var wanted = ticket ? String(ticket) : "";
+  var pair = String(symbol || "").toUpperCase();
+  var matches = [];
+  var i;
+  for (i = 0; i < list.length; i += 1) {
+    var row = list[i];
+    if (!row || String(row.symbol || "").toUpperCase() !== pair) continue;
+    if (wanted && String(row.ticket || row.position_id || "") === wanted) return row;
+    matches.push(row);
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function aifPageCuentaQuery() {
+  var raw = "";
+  try { raw = String(window.location.search || ""); } catch (err) { raw = ""; }
+  var match = raw.match(/[?&]cuenta=([^&]*)/);
+  if (!match) return "";
+  return "?cuenta=" + match[1];
+}
+
+function aifChartCuentaSuffix(cuentaQuery) {
+  var cuenta = cuentaQuery || "";
+  if (cuenta.charAt(0) === "?") cuenta = "&" + cuenta.slice(1);
+  return cuenta;
+}
+
+function aifChartUrl(pair, timeframe, cuentaQuery) {
+  return "/chart/" + encodeURIComponent(pair) + ".json?timeframe=" + encodeURIComponent(timeframe) + aifChartCuentaSuffix(cuentaQuery);
+}
+
+function aifQuoteFromSnapshot(data, snap, symbol, ticket) {
+  if (!snap || !data) return data;
+  var quote = snap.quotes && snap.quotes[symbol];
+  var held = aifPositionForSymbol(snap.positions, symbol, ticket);
+  var next = {};
+  var key;
+  for (key in data) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) next[key] = data[key];
+  }
+  if (quote && quote.bid) {
+    next.bid = quote.bid;
+    next.ask = quote.ask;
+    next.last_update = snap.at;
+    next.stale = !!(snap.state && snap.state.stale);
+  }
+  if (held) {
+    next.position = {
+      entry: held.entry,
+      stop: held.sl,
+      target: held.tp,
+      side: held.side,
+      floating: held.floating
+    };
+  } else {
+    next.position = null;
+  }
+  return next;
+}
+
 (function () {
   "use strict";
+  if (typeof document === "undefined") return;
   var POLL_MS = 5000;
 
   function themeColors() {
@@ -181,7 +244,8 @@
       layout: {
         background: { type: "solid", color: "transparent" },
         textColor: colors.ink,
-        fontFamily: "Segoe UI,system-ui,sans-serif"
+        fontFamily: "Inter, Segoe UI, system-ui, sans-serif",
+        fontSize: 12
       },
       grid: { vertLines: { color: colors.stroke }, horzLines: { color: colors.stroke } },
       rightPriceScale: { borderColor: colors.stroke },
@@ -275,9 +339,9 @@
       var stop = toNum(position.stop);
       var target = toNum(position.target);
       var specs = [];
-      if (entry != null) specs.push({ price: entry, color: colors.accent, lineStyle: 0, title: "Entrada " + entry });
-      if (stop != null) specs.push({ price: stop, color: colors.neg, lineStyle: 2, title: "SL " + stop });
-      if (target != null) specs.push({ price: target, color: colors.pos, lineStyle: 2, title: "TP " + target });
+      if (entry != null) specs.push({ price: entry, color: colors.accent, lineStyle: 0, title: "Entrada" });
+      if (stop != null) specs.push({ price: stop, color: colors.neg, lineStyle: 2, title: "SL" });
+      if (target != null) specs.push({ price: target, color: colors.pos, lineStyle: 2, title: "TP" });
       var ext = specs.map(function (spec) { return spec.price; });
       var margins = scaleMargins();
       series.applyOptions({
@@ -378,7 +442,8 @@
       var mine = ++requestId;
       var asked = timeframe;
       var pair = symbol;
-      fetch("/chart/" + encodeURIComponent(pair) + ".json?timeframe=" + encodeURIComponent(asked), {
+      var cuenta = typeof aifCuentaQuery === "function" ? aifCuentaQuery() : aifPageCuentaQuery();
+      fetch("/chart/" + encodeURIComponent(pair) + ".json?timeframe=" + encodeURIComponent(asked) + aifChartCuentaSuffix(cuenta), {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store"
@@ -387,15 +452,24 @@
         return res.json();
       }).then(function (data) {
         if (mine !== requestId || pair !== symbol || asked !== timeframe) return;
-        paint(data);
+        paint(quoteFromSnapshot(data));
       }).catch(function () {
         if (mine !== requestId) return;
         setStatus(chartStatus({ candles: lastBars, stale: true, last_update: null }, new Date()));
       });
     }
 
+    function quoteFromSnapshot(data) {
+      if (!window.__aifUnified || !window.__aifSnap || !data) return data;
+      return aifQuoteFromSnapshot(data, window.__aifSnap, symbol, el.getAttribute("data-ticket"));
+    }
+
     tick();
-    window.__aifChartTimer = setInterval(tick, POLL_MS);
+    if (window.__aifUnified) {
+      window.__aifChartHook = function () { tick(); };
+    } else {
+      window.__aifChartTimer = setInterval(tick, POLL_MS);
+    }
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(function () { reveal(); }).observe(el);
     }
@@ -425,3 +499,11 @@
   window.__aifChartWait = 0;
   start();
 })();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    aifPositionForSymbol: aifPositionForSymbol,
+    aifChartUrl: aifChartUrl,
+    aifQuoteFromSnapshot: aifQuoteFromSnapshot
+  };
+}

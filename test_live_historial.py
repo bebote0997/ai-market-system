@@ -107,11 +107,12 @@ class LiveEightRowsTests(unittest.TestCase):
         points = view["curve"]["ranges"]["30"]["points"]
         self.assertGreaterEqual(len(points), 2)
         html = fragment(view, section="Historial")
-        self.assertIn('height="220"', html)
+        self.assertIn('height="260"', html)
         self.assertIn("data:image/svg+xml;base64,", html)
         self.assertIn('class="equity on-light"', html)
         self.assertIn('class="equity on-dark"', html)
-        self.assertIsNone(__import__("re").search(r"<svg\b", html))
+        curve = html.split("<h2>Rendimiento</h2>", 1)[1].split("<h2>", 1)[0]
+        self.assertIsNone(__import__("re").search(r"<svg\b", curve))
         self.assertNotIn('height=""', html)
 
     def test_a_flagged_ticket_is_not_added_twice(self):
@@ -371,4 +372,4 @@ class ChartSanitizerTests(unittest.TestCase):
         self.assertIn("data:image/svg+xml;base64,", survived)
         self.assertIn('class="equity on-light"', survived)
         self.assertIn('class="equity on-dark"', survived)
-        self.assertIn('height="220"', survived)
+        self.assertIn('height="260"', survived)

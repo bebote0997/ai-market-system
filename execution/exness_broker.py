@@ -330,15 +330,67 @@ class ExnessBroker:
         fraction = _fraction(risk_fraction)
         if fraction is None or book.balance is None:
             return Decimal(0), "sizing_invalid", book.specs.get(symbol)
-        lots, reason = size_lots(book.balance.balance, fraction, entry, stop, book.specs[symbol])
+        lots, reason = size_lots(book.balance.balance, fraction, entry, stop, book.specs[symbol],
+                                 equity=book.balance.equity, currency=book.balance.currency, env=self._env)
         return lots, reason, book.specs[symbol]
 
     def evaluate_brakes(self, now=None):
         now = self._now() if now is None else now
         book = self._read()
         balance = book.balance
-        return self._brakes.evaluate(None if balance is None else balance.equity,
-                                     None if balance is None else balance.currency, now)
+        return self._evaluate_saved(None if balance is None else balance.equity,
+                                    None if balance is None else balance.currency, now,
+                                    None if balance is None else balance.balance)
+
+    def _evaluate_saved(self, equity, currency, now, balance_amount):
+        """Same three-argument evaluate unless the daily-base flag is exactly ``1``.
+
+        The deals GET runs only then, and only when this trading day has no stored base.
+        """
+        from execution.exness_brakes import DAILY_BASE_ENV, day_base_missing, flag_is_on
+        if not flag_is_on(self._env, DAILY_BASE_ENV):
+            return self._brakes.evaluate(equity, currency, now)
+        if not day_base_missing(self._brakes._store, now):
+            return self._brakes.evaluate(equity, currency, now, env=self._env)
+        flows = self._flows_since_rollover(now)
+        closed = transfers = None
+        transfer_deals = ()
+        if flows is not None:
+            closed, transfers, transfer_deals = flows
+        return self._brakes.evaluate(equity, currency, now, env=self._env, balance=balance_amount,
+                                     closed_pnl=closed, transfers=transfers, transfer_deals=transfer_deals)
+
+    def _flows_since_rollover(self, now):
+        """Closed net and confirmed transfers since 17:00 ET. None when the read is incomplete.
+
+        A failed or 8-page truncated read backs off for 60s. That partial page set is not a base.
+        """
+        from execution.combo_history import fetch_deals, history_client
+        from execution.daily_loss_limit import day_key
+        from execution.exness_brakes import summarize_day_flows
+        hold = getattr(self, "_deal_backoff_until", None)
+        if isinstance(hold, datetime) and hold.tzinfo is not None and now < hold:
+            return None
+        try:
+            since = datetime.fromisoformat(day_key(now.astimezone(timezone.utc)))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if since.tzinfo is None or since.utcoffset() is None or now < since:
+            return None
+        client = history_client(self)
+        if client is None:
+            return None
+        try:
+            rows = fetch_deals(client, since, now + timedelta(seconds=1), keep_cash=True, strict=True)
+        except Exception as exc:  # noqa: BLE001 - the host stays out of the log; the base is not invented
+            LOG.warning("component=exness event=DAILY_BASE_DEALS_FAILED error_type=%s", type(exc).__name__)
+            self._deal_backoff_until = now + timedelta(seconds=60)
+            return None
+        if rows is None:
+            self._deal_backoff_until = now + timedelta(seconds=60)
+            return None
+        self._deal_backoff_until = None
+        return summarize_day_flows(rows, since)
 
     def _entry_blocked(self, plan, book, now):
         if plan.symbol not in ALLOWED or plan.symbol not in book.instruments:
@@ -362,8 +414,12 @@ class ExnessBroker:
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return "friday_close_window"
-        brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
-                                      again.balance.currency if again.balance else None, now)
+        blocked = self._brakes.entry_block_reason()
+        if blocked:
+            return blocked
+        brake = self._evaluate_saved(again.balance.equity if again.balance else None,
+                                     again.balance.currency if again.balance else None, now,
+                                     again.balance.balance if again.balance else None)
         if not brake.entry_allowed:
             if brake.flatten:
                 self._alert("EXNESS_BRAKE_HALT", {"reason": brake.reason})
@@ -403,7 +459,8 @@ class ExnessBroker:
         spec = book.specs.get(plan.symbol)
         if spec is None or book.balance is None or slot is None or slot.bid is None:
             return self._refuse(plan.client_id, "sizing_invalid")
-        lots, why = size_lots(book.balance.balance, fraction, plan.planned_entry, plan.stop, spec)
+        lots, why = size_lots(book.balance.balance, fraction, plan.planned_entry, plan.stop, spec,
+                              equity=book.balance.equity, currency=book.balance.currency, env=self._env)
         if why or plan.quantity > lots or not on_step(plan.quantity, spec):
             return self._refuse(plan.client_id, why or ("above_risk" if plan.quantity > lots else "volume_step"))
         try:
@@ -477,8 +534,12 @@ class ExnessBroker:
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return self._refuse(client_id, "friday_close_window")
-        brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
-                                      again.balance.currency if again.balance else None, now)
+        blocked = self._brakes.refuse_new_entry()
+        if blocked:
+            return SubmitResult(REJECTED, client_id, reason=blocked)
+        brake = self._evaluate_saved(again.balance.equity if again.balance else None,
+                                     again.balance.currency if again.balance else None, now,
+                                     again.balance.balance if again.balance else None)
         if not brake.entry_allowed:
             if brake.flatten:
                 self._alert("EXNESS_BRAKE_HALT", {"reason": brake.reason})
@@ -489,7 +550,8 @@ class ExnessBroker:
         cap = None if again.balance is None else account_risk_cap(again.balance.currency, self._env)
         if spec is None or again.balance is None or price is None or cap is None:
             return self._refuse(client_id, "sizing_invalid" if cap is not None else "currency_unsupported")
-        allowed, why = capped_lots(again.balance.equity, again.balance.balance, price, stop, spec, fraction, cap)
+        allowed, why = capped_lots(again.balance.equity, again.balance.balance, price, stop, spec, fraction, cap,
+                                   currency=again.balance.currency, env=self._env)
         if why:
             return self._refuse(client_id, why)
         if not on_step(quantity, spec):

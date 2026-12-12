@@ -39,6 +39,7 @@ from execution.exness_client import (TWO_PER_SECOND_WINDOW_MS, operation_limit, 
 from execution.exness_m5 import (BAR, MAX_CANDLE_BARS, candle_request_path, candles_path, floor_m5_utc,
                                  parse_candle_payload)
 from execution.exness_m5 import _price, _stamp
+from execution.panel_polish import TICK_FRESH_SECONDS, polish_enabled
 
 
 LOG = logging.getLogger("ai_floor.chart_cache")
@@ -52,7 +53,7 @@ TIMEFRAMES = ("M1", "M5", "M15", "H1")
 DEFAULT_TIMEFRAME = "M5"
 _M5_PER_BAR = {"M15": 3, "H1": 12}
 _CANDLE_KEYS = ("time", "open", "high", "low", "close")
-_POSITION_KEYS = ("entry", "stop", "target", "side", "floating")
+_POSITION_KEYS = ("ticket", "entry", "stop", "target", "side", "floating", "mark")
 
 
 def chart_symbols():
@@ -126,14 +127,15 @@ def _same_id(left, right):
     return bool(text) and text == str(right).strip()
 
 
-def position_from_desk(symbol, desk):
-    """Entry, side and floating P/L from the position. SL/TP only from its ``sltp`` order.
+def positions_from_desk(symbol, desk):
+    """Every open position of ``symbol``, each with its ticket. SL/TP only from its ``sltp`` order.
 
     A stop or target written on the position itself is the client entry and is ignored.
     """
     if not isinstance(desk, dict):
-        return None
+        return []
     orders = desk.get("orders") if isinstance(desk.get("orders"), list) else []
+    found = []
     for item in desk.get("positions") or []:
         if not isinstance(item, dict) or str(item.get("instrument") or "").strip() != symbol:
             continue
@@ -152,14 +154,24 @@ def position_from_desk(symbol, desk):
             if found_target is not None:
                 target = found_target
         side = item.get("side") if item.get("side") in ("LONG", "SHORT") else None
-        return {
+        ticket = item.get("position_id")
+        ticket_text = None if ticket is None else str(ticket).strip() or None
+        found.append({
+            "ticket": ticket_text,
             "entry": _number_text(item.get("open_price"), positive=True),
             "stop": stop,
             "target": target,
             "side": side,
             "floating": _number_text(item.get("profit")),
-        }
-    return None
+            "mark": None,
+        })
+    return found
+
+
+def position_from_desk(symbol, desk):
+    """The first open position of ``symbol``. Prefer ``positions_from_desk`` when more than one is open."""
+    rows = positions_from_desk(symbol, desk)
+    return rows[0] if rows else None
 
 
 def _candle_room(client):
@@ -250,8 +262,30 @@ def _state_path(env):
     return path if isinstance(path, Path) else None
 
 
-def remember_chart_view(env, symbol, timeframe, now):
-    """Remember the pair and timeframe on screen. Does not create the state file and sends nothing."""
+def _view_payload(env):
+    path = _state_path(env if env is not None else os.environ)
+    if path is None or not path.is_file():
+        return None
+    try:
+        from execution.exness_brakes import SqliteFlags
+        raw = SqliteFlags(path).get_flag(VIEW_FLAG)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def remember_chart_view(env, symbol, timeframe, now, *, min_gap=None):
+    """Remember the pair and timeframe on screen. Does not create the state file and sends nothing.
+
+    ``min_gap`` skips the write when the same pair was stored less than that many seconds ago.
+    The default still writes on every call, which is what ``_fresh_want`` reads.
+    """
     if symbol not in chart_symbols() or timeframe not in TIMEFRAMES:
         return
     path = _state_path(env if env is not None else os.environ)
@@ -260,6 +294,20 @@ def remember_chart_view(env, symbol, timeframe, now):
     at = _as_time(now)
     if at is None:
         return
+    if isinstance(min_gap, (int, float)) and not isinstance(min_gap, bool) and min_gap > 0:
+        current = _view_payload(env)
+        if isinstance(current, dict) and current.get("symbol") == symbol and current.get("timeframe") == timeframe:
+            try:
+                seen = datetime.fromisoformat(str(current.get("at")))
+            except ValueError:
+                seen = None
+            if isinstance(seen, datetime) and seen.tzinfo is not None and seen.utcoffset() is not None:
+                try:
+                    gap = (at - seen.astimezone(timezone.utc)).total_seconds()
+                except (TypeError, OverflowError):
+                    gap = None
+                if gap is not None and 0 <= gap < min_gap:
+                    return
     body = json.dumps(
         {"symbol": symbol, "timeframe": timeframe, "at": at.astimezone(timezone.utc).isoformat()},
         separators=(",", ":"), ensure_ascii=True)
@@ -359,6 +407,7 @@ class ChartCache:
         self._bid = {}
         self._ask = {}
         self._position = {}
+        self._positions = {}
         self._last_update = {}
         self._stale = {}
         self._last_get = None
@@ -397,13 +446,15 @@ class ChartCache:
             else:
                 candles = aggregate_m5(self._series(symbol), timeframe)
             position = self._position.get(symbol)
+            rows = self._positions.get(symbol) or ([] if position is None else [position])
             return {
                 "symbol": symbol,
                 "timeframe": timeframe,
                 "candles": candles,
                 "bid": self._bid.get(symbol),
                 "ask": self._ask.get(symbol),
-                "position": None if position is None else {key: position[key] for key in _POSITION_KEYS},
+                "position": None if position is None else {key: position.get(key) for key in _POSITION_KEYS},
+                "positions": [{key: row.get(key) for key in _POSITION_KEYS} for row in rows if isinstance(row, dict)],
                 "last_update": self._last_update.get(symbol),
                 "stale": bool(self._stale.get(symbol, True)),
             }
@@ -424,7 +475,9 @@ class ChartCache:
             self._observe(at, quotes)
             if isinstance(desk, dict):
                 for symbol in chart_symbols():
-                    self._position[symbol] = position_from_desk(symbol, desk)
+                    found = positions_from_desk(symbol, desk)
+                    self._positions[symbol] = found
+                    self._position[symbol] = found[0] if found else None
                     self._reprice(symbol, book)
             self._pull(at, client)
 
@@ -434,33 +487,44 @@ class ChartCache:
         LONG uses the bid and SHORT the ask, the same way ``floating_pnl`` does.
         A stale or missing quote leaves the desk profit in place.
         """
-        position = self._position.get(symbol)
-        if position is None or book is None or self._stale.get(symbol, True):
+        rows = self._positions.get(symbol)
+        if not rows:
+            one = self._position.get(symbol)
+            rows = [] if one is None else [one]
+        if not rows or book is None or self._stale.get(symbol, True):
             return
         bid, ask = self._bid.get(symbol), self._ask.get(symbol)
         if bid is None or ask is None:
             return
-        row = next((item for item in getattr(book, "positions", ()) or ()
-                    if str(getattr(item, "symbol", "") or "") == symbol), None)
-        if row is None:
-            return
-        side = getattr(row, "side", None)
-        try:
-            mark = Decimal(bid) if side == "LONG" else Decimal(ask) if side == "SHORT" else None
-        except (ArithmeticError, ValueError):
-            return
+        by_ticket = {}
+        for item in getattr(book, "positions", ()) or ():
+            ticket = getattr(item, "ticket", None)
+            if ticket is not None and str(ticket).strip():
+                by_ticket[str(ticket).strip()] = item
+        from execution.exness_sizing import floating_pnl
         specs = getattr(book, "specs", None)
         spec = specs.get(symbol) if isinstance(specs, dict) else None
-        from execution.exness_sizing import floating_pnl
-        profit = floating_pnl(side, getattr(row, "price", None), mark, getattr(row, "volume", None), spec)
-        if profit is None:
-            return
-        position["floating"] = format(profit, "f")
+        for position in rows:
+            ticket = str(position.get("ticket") or "").strip()
+            row = by_ticket.get(ticket)
+            if row is None:
+                continue
+            side = getattr(row, "side", None)
+            try:
+                mark = Decimal(bid) if side == "LONG" else Decimal(ask) if side == "SHORT" else None
+            except (ArithmeticError, ValueError):
+                continue
+            profit = floating_pnl(side, getattr(row, "price", None), mark, getattr(row, "volume", None), spec)
+            if profit is None or mark is None:
+                continue
+            position["mark"] = format(mark, "f")
+            position["floating"] = format(profit, "f")
 
     def _observe(self, at, quotes):
         boundary = floor_m5_utc(at)
         minute = floor_bar(at, "M1")
         connected = quotes is not None and getattr(quotes, "connected", False) is True
+        polish = polish_enabled()
         for symbol in chart_symbols():
             self._close_forming(self._forming, self._closed, symbol, boundary)
             self._close_forming(self._forming_m1, self._m1, symbol, minute)
@@ -472,10 +536,20 @@ class ChartCache:
             if bid is None or ask is None:
                 self._stale[symbol] = True
                 continue
+            tick = slot.tick_at if polish and _aware(slot.tick_at) else None
+            if polish:
+                age = None if tick is None else (at - tick).total_seconds()
+                if tick is None or age is None or not -2 <= age <= TICK_FRESH_SECONDS:
+                    self._stale[symbol] = True
+                    if tick is not None:
+                        self._last_update[symbol] = tick.astimezone(timezone.utc).isoformat()
+                    continue
+                self._last_update[symbol] = tick.astimezone(timezone.utc).isoformat()
+            else:
+                self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
             self._bid[symbol] = bid
             self._ask[symbol] = ask
             self._stale[symbol] = False
-            self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
             if _aware(slot.tick_at):
                 self._on_tick(symbol, bid, slot.tick_at)
             self._close_forming(self._forming, self._closed, symbol, boundary)

@@ -19,13 +19,19 @@ def report(env=None, *, transport=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Read Exness account, instrument spec and last tick. Sends nothing.")
     parser.add_argument("--resume", action="store_true",
-                        help="Clear a brake only when AI_FLOOR_EXNESS_RESUME is exactly RESUME_EXNESS. Sends nothing.")
+                        help="Clear a brake only when AI_FLOOR_EXNESS_RESUME matches that account. Sends nothing.")
     args = parser.parse_args(argv)
     if args.resume:
-        from execution.exness_brakes import RESUME_PHRASE, ExnessBrakes, flag_store_from_env
-        cleared = ExnessBrakes(flag_store_from_env(os.environ),).clear_halt(os.environ.get("AI_FLOOR_EXNESS_RESUME"))
-        print(json.dumps({"resumed": cleared, "phrase_ok": os.environ.get("AI_FLOOR_EXNESS_RESUME") == RESUME_PHRASE},
-                         sort_keys=True))
+        from execution.exness_brakes import ExnessBrakes, flag_store_from_env
+        env = os.environ
+        brakes = ExnessBrakes.from_env(flag_store_from_env(env), env)
+        try:
+            phrase = env.get("AI_FLOOR_EXNESS_RESUME")
+        except Exception:  # noqa: BLE001 - a broken mapping does not clear the brake
+            phrase = None
+        cleared = False if brakes is None else brakes.clear_halt(phrase)
+        expected = None if brakes is None else brakes._resume_phrase
+        print(json.dumps({"resumed": cleared, "phrase_ok": phrase == expected}, sort_keys=True))
         return 0 if cleared else 1
     try:
         view = report()
