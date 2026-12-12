@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-12 — el cierre manual huérfano entra sin el cache del backfill
+
+- El historial salía de las flags `combo_*` y del cache `exness_closed_deals`, y ese cache solo lo escribe el backfill. Si el GET del cache falla, o si `pending` llega a 0, el ciclo deja de pedirlo. Un cierre hecho a mano en Exness, sin flag, no entraba en el historial, el diario ni el P/L del mes, y el saldo de Exness se separaba del panel.
+- Hay una lectura propia, `GET /v1/history/accounts/{id}/deals`, en el ciclo y al arrancar. No lee ese cache y no espera al backfill. Como mucho un pedido por minuto. Si Exness no responde, se anota el tipo de error, sin cuenta ni host, y el ciclo sigue. El panel usa lo último que esa lectura publicó.
+- Los deals de caja (sin `position_id`) no se agrupan como operación. Una transferencia con importe legible suma en la cuenta: P/L cerrado + flotante + transferencias confirmadas = cambio de equity desde `exness_brake_start`. Un cierre de operación cuyo ticket no está en `combo_*` entra con origen «manual/huérfana». Si el ticket ya está, no se duplica. No hay un caso fijo para un ticket.
+- Sin cambio de env, estrategia, frenos, órdenes ni `render.yaml`.
+
+
 ## 2026-12-08 — el Fix lleno no se desarma y el cierre manual entra al historial
 
 - Si el broker ya muestra la posición, `_commit` la deja `filled` con `position_id` y `exit_at` (fix: apertura + 30 min). No vuelve a `armed` ni borra la salida. Un fallo al anotar el fill no deshace eso. Cada `False` deja `COMMIT_ABORTED` con el motivo.

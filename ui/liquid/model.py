@@ -281,6 +281,7 @@ def _leg_row(leg, currency):
         "ticket": leg["position_id"] or MISSING, "pnl": pnl, "pnl_tone": tone,
         "lots": _plain(leg["volume"]), "entry": _plain(leg.get("entry")),
         "exit_price": _plain(leg.get("exit_price")), "reason": _exit_label(leg),
+        "origin": leg.get("origin") or "",
         "epoch": "" if leg["opened_at"] is None else str(int(leg["opened_at"].timestamp())),
     }
 
@@ -288,13 +289,15 @@ def _leg_row(leg, currency):
 def _exit_label(leg):
     """Close reason. A ticket in the known map wins over a stored ``london_1100``."""
     from execution.combo_history import CEO_FIX_REASON, KNOWN_EXIT_REASONS
+    from execution.live_history import ORIGIN
     ticket = str(leg.get("position_id") or "").strip()
     known = KNOWN_EXIT_REASONS.get(ticket)
     text = known if known else leg.get("exit_reason")
     if text == CEO_FIX_REASON:
         return CEO_FIX_REASON
     labels = {"london_1100": "cierre 11:00 ET", "fix_30m": "30 min", "protection_missing": "sin protección",
-              "hq_manual": "cierre manual HQ", "manual": "cierre manual", "sl": "SL", "tp": "TP", "time": "tiempo"}
+              "hq_manual": "cierre manual HQ", "manual": "cierre manual", "sl": "SL", "tp": "TP", "time": "tiempo",
+              ORIGIN: ORIGIN}
     if isinstance(text, str) and text.strip() in labels:
         return labels[text.strip()]
     if isinstance(text, str) and re.fullmatch(r"[A-Za-z0-9_]{1,32}", text.strip()):
@@ -403,8 +406,116 @@ def _ticket_rank(ticket):
     return (1, text)
 
 
+def _closed_chosen(legs, now):
+    return [leg for leg in legs if _closed_leg(leg, now) and _shown_in_history(leg)]
+
+
+def _origin_text(items):
+    origins = []
+    for item in items:
+        origin = item.get("origin")
+        if origin and origin not in origins:
+            origins.append(origin)
+    if not origins:
+        return ""
+    if len(origins) == 1:
+        return origins[0]
+    return ", ".join(origins)
+
+
+def _journal(legs, currency, now):
+    """Daily journal of closed trades, newest day first. Orphans keep their origin."""
+    buckets = {}
+    for leg in _closed_chosen(legs, now):
+        if leg.get("pnl") is None:
+            continue
+        stamp = leg.get("exit_at")
+        day = stamp.astimezone(NY).date() if stamp is not None else leg.get("day")
+        if day is None:
+            continue
+        buckets.setdefault(day, []).append(leg)
+    rows = []
+    for day in sorted(buckets, reverse=True):
+        items = buckets[day]
+        pnl = sum((item["pnl"] for item in items), Decimal(0))
+        text, tone = _signed(pnl, currency)
+        rows.append({
+            "day": _day_text(day), "date": day.isoformat(), "count": str(len(items)),
+            "pnl": text, "pnl_tone": tone,
+            "tickets": [str(item["position_id"]) for item in items if item.get("position_id")],
+            "origin": _origin_text(items),
+        })
+    return {"rows": rows}
+
+
+def _months(legs, currency, now):
+    """Monthly realized P/L of the same closed trades as the journal."""
+    buckets = {}
+    for leg in _closed_chosen(legs, now):
+        if leg.get("pnl") is None:
+            continue
+        stamp = leg.get("exit_at")
+        day = stamp.astimezone(NY).date() if stamp is not None else leg.get("day")
+        if day is None:
+            continue
+        buckets.setdefault((day.year, day.month), []).append(leg)
+    rows = []
+    for year, month in sorted(buckets, reverse=True):
+        items = buckets[(year, month)]
+        pnl = sum((item["pnl"] for item in items), Decimal(0))
+        text, tone = _signed(pnl, currency)
+        rows.append({
+            "month": f"{year:04d}-{month:02d}", "label": f"{_MONTHS[month - 1]} {year}",
+            "count": str(len(items)), "pnl": text, "pnl_tone": tone,
+            "tickets": [str(item["position_id"]) for item in items if item.get("position_id")],
+            "origin": _origin_text(items),
+        })
+    return {"rows": rows}
+
+
+def _equity_delta(account, brakes):
+    """Floating is equity minus balance. Delta is equity minus the cycle start.
+
+    That delta is what equals closed P/L + floating + confirmed transfers when the
+    account was flat at the cycle start. Exness equity is the source of the delta.
+    """
+    balance = _money(account.get("balance")) if isinstance(account, dict) else None
+    equity = _money(account.get("equity")) if isinstance(account, dict) else None
+    start = _money(brakes.get("brake_start")) if isinstance(brakes, dict) else None
+    floating = None if balance is None or equity is None else equity - balance
+    delta = None if equity is None or start is None else equity - start
+    return floating, delta
+
+
+def _reconcile(legs, live_deals, account, brakes, now):
+    from execution.live_history import confirmed_transfers, unshown_closed_pnl
+    chosen = _closed_chosen(legs, now)
+    counted, tickets = [], set()
+    for leg in chosen:
+        if leg.get("pnl") is None:
+            continue
+        counted.append(leg["pnl"])
+        if leg.get("position_id"):
+            tickets.add(str(leg["position_id"]))
+    closed = sum(counted, Decimal(0))
+    transfers = None
+    if live_deals is not None:
+        transfers = confirmed_transfers(live_deals)
+        closed += unshown_closed_pnl(live_deals, tickets)
+    floating, delta = _equity_delta(account, brakes)
+    ok = None
+    if None not in (transfers, floating, delta):
+        ok = closed + floating + transfers == delta
+
+    def plain(amount):
+        return None if amount is None else format(amount, "f")
+
+    return {"closed_pnl": plain(closed), "floating": plain(floating), "transfers": plain(transfers),
+            "delta": plain(delta), "ok": ok}
+
+
 def _history(legs, currency, now):
-    chosen = [leg for leg in legs if _closed_leg(leg, now) and _shown_in_history(leg)]
+    chosen = _closed_chosen(legs, now)
     # Cierre más reciente primero. Mismo cierre: el ticket mayor queda arriba. Vale para todas las páginas.
     floor = datetime.min.replace(tzinfo=timezone.utc)
     chosen.sort(key=lambda leg: (leg["exit_at"] or floor, _ticket_rank(leg["position_id"])), reverse=True)
@@ -929,7 +1040,7 @@ def _book_from_marks(flags, now):
 
 
 def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book=None, health=None,
-                    errors=None, curve=None, snapshot=None, marks=None):
+                    errors=None, curve=None, snapshot=None, marks=None, live_deals=None):
     """One read-only view. Positions' SL/TP come from the linked ``sltp`` order, not the position fields."""
     import os
     from execution.exness_broker import real_execution_armed
@@ -959,12 +1070,29 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         total_text, total_tone = _gap(now), ""
     legs = _legs(flags, now)
     from execution.combo_history import HISTORY_START, extra_rows_from_deals, prior_history_note, prior_history_pnl
+    from execution.live_history import ORIGIN, combo_tickets, orphan_legs, published_deals
     shown = {leg["position_id"] for leg in legs
              if leg.get("position_id") and _closed_leg(leg, now) and _shown_in_history(leg)}
     added = extra_rows_from_deals(flags, shown, now)
     for row in added:
         row["side"] = _side(row.pop("_side", None))
     legs = legs + added
+    # Live deals come from a direct GET, or from the publication of that GET.
+    # They are not the backfill cache. A combo_* ticket is not added again.
+    if live_deals is None:
+        live_deals = published_deals(flags)
+    live_rows = []
+    if live_deals is not None:
+        taken = {str(item) for item in shown if item}
+        taken.update(combo_tickets(flags))
+        for row in added:
+            if row.get("position_id"):
+                taken.add(str(row["position_id"]))
+        live_rows = orphan_legs(live_deals, taken, now)
+        for row in live_rows:
+            row["side"] = _side(row.pop("_side", None))
+            row["origin"] = ORIGIN
+        legs = legs + live_rows
     book = _book_from_snapshot(snap, book)
     if book is None:
         book = _book_from_marks(flags, now)
@@ -1085,9 +1213,12 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
                    "halt": "Activo" if brakes.get("halt") else "No",
                    "halt_badge": "Sí" if brakes.get("halt") else "No", "reason": reason_text,
                    "state_line": _brake_state_line(flags, brakes, known, currency)},
-        "history": _history(legs, currency, now), "system": system, "unavailable": unavailable, "banner": None,
+        "history": _history(legs, currency, now), "journal": _journal(legs, currency, now),
+        "months": _months(legs, currency, now),
+        "reconcile": _reconcile(legs, live_deals, account, brakes, now),
+        "system": system, "unavailable": unavailable, "banner": None,
     }
-    return _log_history_view(view, added)
+    return _log_history_view(view, added, live_rows)
 
 
 _view_logged = False
@@ -1097,7 +1228,7 @@ def _range_points(ranges, key):
     return len((ranges.get(key) or {}).get("points") or [])
 
 
-def _log_history_view(view, added):
+def _log_history_view(view, added, live_rows=()):
     """Once per process. No amounts. The next deploy compares this line with the nine real tickets."""
     global _view_logged
     if _view_logged:
@@ -1117,4 +1248,6 @@ def _log_history_view(view, added):
         points, _range_points(ranges, "90"), _range_points(ranges, "365"), _range_points(ranges, "all"))
     logging.getLogger("ai_floor.session_combo").info(
         "component=session_combo event=HISTORY_DEALS_MERGE added=%s", len(added))
+    logging.getLogger("ai_floor.session_combo").info(
+        "component=session_combo event=LIVE_HISTORY_MERGE added=%s", len(live_rows or ()))
     return view

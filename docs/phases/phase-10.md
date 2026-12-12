@@ -1,5 +1,7 @@
 # Fase 10 — Command Center / Display V2
 
+**Adenda 2026-12-12 (presentación, no recertifica):** un cierre manual o huérfano se lee con GET de deals, aparte del cache `exness_closed_deals` y del backfill. Entra en Historial, Diario y P/L mensual con origen «manual/huérfana». No se duplica un ticket ya guardado en `combo_*`. Un fallo del GET no tumba el panel. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.
+
 **Adenda 2026-12-02 (presentación, no recertifica):** en Detalle de operaciones, entrada y salida se muestran con 3 decimales si el símbolo contiene JPY y con 5 en el resto (medio hacia arriba). La tabla, la tarjeta móvil, el CSV y las últimas de Inicio leen ese texto. El número guardado no cambia. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.
 
 **Adenda 2026-11-28 (presentación, gráfica G3, no recertifica):** los scripts de `/liquid-assets/` se piden con un hash de contenido porque se cachean 24 h. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render env.

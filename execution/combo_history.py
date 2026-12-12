@@ -137,6 +137,15 @@ def _deal_node(item):
         row["event_time"] = item.get("event_time")
     row["position_id"] = str(row.get("position_id") or "").strip() or None
     row["type"] = str(row.get("type") or "").strip().lower() or None
+    raw_id = node.get("id")
+    if raw_id in (None, "") and item is not node:
+        raw_id = item.get("id")
+    if raw_id in (None, ""):
+        raw_id = node.get("deal_id")
+    if raw_id not in (None, ""):
+        text = str(raw_id).strip()
+        if text:
+            row["id"] = text
     for name in _DEAL_EXTRA:
         value = node.get(name)
         if value in (None, "") and item is not node:
@@ -146,8 +155,12 @@ def _deal_node(item):
     return row
 
 
-def fetch_deals(client, start, end, *, get_json=None):
-    """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path."""
+def fetch_deals(client, start, end, *, get_json=None, keep_unpositioned=False):
+    """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path.
+
+    The backfill keeps only deals that carry a ``position_id``. The live reconciliation
+    passes ``keep_unpositioned=True`` so a cash or transfer deal is not dropped.
+    """
     if client is None:
         return []
     reader = get_json or getattr(client, "get_json", None)
@@ -176,7 +189,9 @@ def fetch_deals(client, start, end, *, get_json=None):
             break
         for item in items:
             row = _deal_node(item)
-            if row is not None and row.get("position_id"):
+            if row is None:
+                continue
+            if keep_unpositioned or row.get("position_id"):
                 rows.append(row)
         cursor = payload.get("next_cursor") if payload.get("has_more") else None
         if not cursor:
