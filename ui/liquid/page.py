@@ -1,5 +1,8 @@
 """Streamlit entry for the Liquid Glass panel. Reads existing stores. Does not write them."""
 from datetime import datetime, timezone
+import logging
+
+LOG = logging.getLogger("ai_floor.panel")
 
 PAGES = ("Inicio", "Posiciones", "Historial", "Riesgo", "Sistema")
 
@@ -61,12 +64,15 @@ def load(env=None, now=None, book=None, account_reader=None, curve=None, live_re
     if panel_enabled(env):
         view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
                                health=health, errors=errors, curve=curve, snapshot=snap, marks=None)
-        return apply_panel_state(view, flags.get(PANEL_FLAG), now)
+        return apply_panel_state(view, flags.get(PANEL_FLAG), now, env=env)
     marks = None
     if live_reader is not None:
         try:
             marks = live_reader(env, now)
-        except Exception:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
+        except Exception as exc:  # noqa: BLE001 - el panel sigue con la foto si la lectura viva falla
+            from execution.panel_polish import polish_enabled
+            if polish_enabled(env):
+                LOG.warning("component=panel event=SNAPSHOT_READ_FAILED error_type=%s", type(exc).__name__)
             marks = None
     view = build_dashboard(env=env, now=now, flags=flags, account_reader=account_reader, book=book,
                            health=health, errors=errors, curve=curve, snapshot=snap, marks=marks)

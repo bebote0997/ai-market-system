@@ -39,6 +39,7 @@ from execution.exness_client import (TWO_PER_SECOND_WINDOW_MS, operation_limit, 
 from execution.exness_m5 import (BAR, MAX_CANDLE_BARS, candle_request_path, candles_path, floor_m5_utc,
                                  parse_candle_payload)
 from execution.exness_m5 import _price, _stamp
+from execution.panel_polish import TICK_FRESH_SECONDS, polish_enabled
 
 
 LOG = logging.getLogger("ai_floor.chart_cache")
@@ -487,6 +488,7 @@ class ChartCache:
         boundary = floor_m5_utc(at)
         minute = floor_bar(at, "M1")
         connected = quotes is not None and getattr(quotes, "connected", False) is True
+        polish = polish_enabled()
         for symbol in chart_symbols():
             self._close_forming(self._forming, self._closed, symbol, boundary)
             self._close_forming(self._forming_m1, self._m1, symbol, minute)
@@ -498,10 +500,20 @@ class ChartCache:
             if bid is None or ask is None:
                 self._stale[symbol] = True
                 continue
+            tick = slot.tick_at if polish and _aware(slot.tick_at) else None
+            if polish:
+                age = None if tick is None else (at - tick).total_seconds()
+                if tick is None or age is None or not -2 <= age <= TICK_FRESH_SECONDS:
+                    self._stale[symbol] = True
+                    if tick is not None:
+                        self._last_update[symbol] = tick.astimezone(timezone.utc).isoformat()
+                    continue
+                self._last_update[symbol] = tick.astimezone(timezone.utc).isoformat()
+            else:
+                self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
             self._bid[symbol] = bid
             self._ask[symbol] = ask
             self._stale[symbol] = False
-            self._last_update[symbol] = at.astimezone(timezone.utc).isoformat()
             if _aware(slot.tick_at):
                 self._on_tick(symbol, bid, slot.tick_at)
             self._close_forming(self._forming, self._closed, symbol, boundary)

@@ -390,7 +390,7 @@ def _position_row(position, orders, closes, currency):
     }
 
 
-def _positions(book, legs, currency, now):
+def _positions(book, legs, currency, now, *, env=None, last_read=None):
     closes = _close_index(legs)
     if book is None:
         rows = []
@@ -406,11 +406,19 @@ def _positions(book, legs, currency, now):
         if not rows:
             if _market_closed(now):
                 return {"state": "closed", "rows": [], "note": CLOSED, "floating": CLOSED, "floating_tone": ""}
-            return {"state": "sin datos", "rows": [], "note": "El libro de posiciones no está en el panel.", "floating": MISSING, "floating_tone": ""}
+            note = "El libro de posiciones no está en el panel."
+            if _polish(env):
+                from ui.liquid.chart_status import exness_source_line
+                note = exness_source_line(readable=False, last_read=last_read)
+            return {"state": "sin datos", "rows": [], "note": note, "floating": MISSING, "floating_tone": ""}
         return {"state": "rows", "rows": rows, "note": "Entrada, precio, SL y TP: sin datos. No hay libro del broker en el panel.",
                 "floating": MISSING, "floating_tone": ""}
     if not isinstance(book, dict) or not isinstance(book.get("positions"), (list, tuple)):
-        return {"state": "sin datos", "rows": [], "note": "El libro de posiciones no se pudo leer.", "floating": MISSING, "floating_tone": ""}
+        note = "El libro de posiciones no se pudo leer."
+        if _polish(env):
+            from ui.liquid.chart_status import exness_source_line
+            note = exness_source_line(readable=False, last_read=last_read)
+        return {"state": "sin datos", "rows": [], "note": note, "floating": MISSING, "floating_tone": ""}
     orders = book.get("orders") if isinstance(book.get("orders"), (list, tuple)) else ()
     rows = [_position_row(item, orders, closes, currency) for item in book["positions"] if isinstance(item, dict)]
     if not rows:
@@ -773,13 +781,23 @@ def _when(stamp):
     return f"última lectura {datetime_et(parsed)}"
 
 
+def _polish(env):
+    from execution.panel_polish import polish_enabled
+    return polish_enabled(env)
+
+
 def _deploy_label(env):
-    """Identificador que Render ya inyecta. No pide variables nuevas."""
+    """Identificador que Render ya inyecta. No pide variables nuevas.
+
+    With the polish flag, only a short git commit. An instance name is not a version.
+    """
     if not hasattr(env, "get"):
         return MISSING
     commit = env.get("RENDER_GIT_COMMIT")
     if isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", commit.strip()):
         return commit.strip()[:7]
+    if _polish(env):
+        return MISSING
     instance = env.get("RENDER_INSTANCE_ID")
     if isinstance(instance, str) and re.fullmatch(r"[A-Za-z0-9_-]{4,64}", instance.strip()):
         token = instance.strip()
@@ -1016,10 +1034,40 @@ def apply_chart_feed(view, raw, now=None, *, strict=None):
     return view
 
 
-def panel_payload(snap, now):
-    """Snapshot plus ``server_now`` and the same display strings the cards use."""
+def _candle_list(value):
+    if not isinstance(value, list) or not value:
+        return False
+    first = value[0]
+    return isinstance(first, dict) and "open" in first and "high" in first and "close" in first
+
+
+def _without_candles(value):
+    """Drop candle payloads. Positions and account figures stay."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key in ("candles", "m1", "bars"):
+                continue
+            if _candle_list(item):
+                continue
+            out[key] = _without_candles(item)
+        return out
+    if isinstance(value, list):
+        if _candle_list(value):
+            return []
+        return [_without_candles(item) for item in value]
+    return value
+
+
+def panel_payload(snap, now, env=None):
+    """Snapshot plus ``server_now`` and the same display strings the cards use.
+
+    With the polish flag, candle arrays are left out so the body stays under 3 KB.
+    """
     now = _now(now)
     body = dict(snap) if isinstance(snap, dict) else {}
+    if _polish(env):
+        body = _without_candles(body)
     body["server_now"] = now.astimezone(timezone.utc).isoformat()
     account = body.get("account") if isinstance(body.get("account"), dict) else {}
     currency = account.get("currency") if account.get("currency") in ("USC", "USD") else "USC"
@@ -1054,7 +1102,63 @@ def panel_payload(snap, now):
     return body
 
 
-def apply_panel_state(view, raw, now=None):
+def _tick_moments(snap):
+    found = []
+    if not isinstance(snap, dict):
+        return found
+    sources = snap.get("sources") if isinstance(snap.get("sources"), dict) else {}
+    stamp = _aware(sources.get("quote_at"))
+    if stamp is not None:
+        found.append(stamp)
+    for item in snap.get("positions") or []:
+        if isinstance(item, dict):
+            stamp = _aware(item.get("tick_at"))
+            if stamp is not None:
+                found.append(stamp)
+    quotes = snap.get("quotes") if isinstance(snap.get("quotes"), dict) else {}
+    for item in quotes.values():
+        if isinstance(item, dict):
+            stamp = _aware(item.get("tick_at"))
+            if stamp is not None:
+                found.append(stamp)
+    return found
+
+
+def _apply_tick_freshness(view, snap, now):
+    """A poll that just ran does not make an old tick fresh."""
+    from execution.panel_polish import TICK_FRESH_SECONDS
+    state = snap.get("state") if isinstance(snap, dict) and isinstance(snap.get("state"), dict) else {}
+    if state.get("market_closed") is True or state.get("stale_reason") in ("closed", "no_service"):
+        return
+    moments = _tick_moments(snap)
+    if not moments:
+        return
+    age = (now - max(moments)).total_seconds()
+    if -2 <= age <= TICK_FRESH_SECONDS:
+        return
+    view["fresh_badge"] = "sin cotización"
+    view["fresh_tone"] = "wait"
+    chip = view.get("age_chip")
+    if isinstance(chip, dict):
+        chip["state"] = "stale"
+        chip["text"] = "sin cotización"
+    raw = view.get("panel_json")
+    if not isinstance(raw, str) or not raw.startswith("{"):
+        return
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return
+    block = body.get("state") if isinstance(body.get("state"), dict) else {}
+    if block.get("stale_reason") in ("closed", "no_service"):
+        return
+    block["stale"] = True
+    block["stale_reason"] = "quotes"
+    body["state"] = block
+    view["panel_json"] = json.dumps(body, ensure_ascii=True, separators=(",", ":"))
+
+
+def apply_panel_state(view, raw, now=None, env=None):
     """Paint every live number from one snapshot. A missing or old snapshot is not mixed in."""
     from execution.panel_state import present
     if not isinstance(view, dict):
@@ -1075,8 +1179,11 @@ def apply_panel_state(view, raw, now=None):
     state = snap.get("state") if isinstance(snap, dict) else None
     if isinstance(state, dict) and state.get("reconcile") in ("sin conciliar", "anomalia", "aviso"):
         view["reconcile"] = state["reconcile"]
-    view["panel_json"] = json.dumps(panel_payload(snap, now), ensure_ascii=True, separators=(",", ":"))
+    view["panel_json"] = json.dumps(panel_payload(snap, now, env=env), ensure_ascii=True, separators=(",", ":"))
     view["age_chip"] = age_chip(snap, now)
+    if _polish(env):
+        view["panel_polish"] = True
+        _apply_tick_freshness(view, snap, now)
     at = _aware(snap.get("at")) if isinstance(snap, dict) else None
     if at is not None:
         view["clock"] = long_date_et(at)
@@ -1361,7 +1468,10 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         curve = derived
     elif curve is None and isinstance(snap.get("curve"), (list, tuple)):
         curve = snap.get("curve")
-    positions = _positions(book, legs, currency, now)
+    last_read = None
+    if isinstance(flags, dict):
+        last_read = flags.get("exness_last_read_at") or flags.get("exness_link_at")
+    positions = _positions(book, legs, currency, now, env=env, last_read=last_read)
     for row in positions["rows"]:
         row.pop("_profit", None)
     _apply_marks(positions, marks, currency)
@@ -1469,6 +1579,8 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
                    "state_line": _brake_state_line(flags, brakes, known, currency)},
         "history": _history(legs, currency, now), "system": system, "unavailable": unavailable, "banner": None,
     }
+    if _polish(env):
+        view["panel_polish"] = True
     return _log_history_view(view, added)
 
 

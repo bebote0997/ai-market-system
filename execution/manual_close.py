@@ -35,6 +35,17 @@ def motivo_code(reason):
     return ""
 
 
+def hypothetical_pnl(side, entry, exit_price, known_pnl, take_profit=None):
+    """P/L at a known close. Take-profit is used only when the exit price is unknown."""
+    if exit_price not in (None, ""):
+        try:
+            amount = Decimal(str(known_pnl))
+        except (ArithmeticError, ValueError, TypeError):
+            return None
+        return amount if amount.is_finite() else None
+    return program_pnl(side, entry, take_profit, known_pnl, take_profit)
+
+
 def program_pnl(side, entry, manual_price, manual_pnl, program_price):
     """Scale the known manual P/L by the two price moves. None when a price is missing."""
     try:
@@ -285,7 +296,11 @@ def drain_one(env, broker, *, now=None, price_of=None, program_price_of=None):
             planned = program_price_of(ticket)
         except Exception:  # noqa: BLE001
             planned = None
-    program = program_pnl(side, quote.get("entry"), price, pnl, planned)
+    from execution.panel_polish import polish_enabled
+    if polish_enabled(env) and price not in (None, ""):
+        program = hypothetical_pnl(side, quote.get("entry"), price, pnl, planned)
+    else:
+        program = program_pnl(side, quote.get("entry"), price, pnl, planned)
     _finish(path, request_id, ticket, status="closed", price=price, pnl=pnl, program_pnl=program,
             symbol=symbol, side=side, now=now)
     return {"request_id": request_id, "status": "closed", "price": price, "pnl": pnl, "program_pnl": program}

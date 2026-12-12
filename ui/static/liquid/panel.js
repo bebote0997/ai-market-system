@@ -1,4 +1,27 @@
+function aifSlotStamp(data) {
+  data = data || {};
+  var rows = data.rows || [];
+  var leveled = rows.some(function (row) {
+    return row && (row.sl != null || row.tp != null);
+  });
+  if (!leveled) {
+    if (data.tickets != null) return String(data.tickets);
+    return rows.map(function (row) {
+      return row && row.ticket ? String(row.ticket) : "";
+    }).join("|");
+  }
+  return rows.map(function (row) {
+    if (!row || !row.ticket) return "";
+    var sl = row.sl == null ? "" : String(row.sl);
+    var tp = row.tp == null ? "" : String(row.tp);
+    return String(row.ticket) + ":" + sl + ":" + tp;
+  }).join("|");
+}
+if (typeof module === "object" && module.exports) {
+  module.exports = { aifSlotStamp: aifSlotStamp };
+}
 (function () {
+  if (typeof document === "undefined") return;
   var root = document.querySelector(".lg");
   if (!root) return;
   var key = "aif-liquid-theme";
@@ -187,9 +210,7 @@
     Object.keys(kpis).forEach(function (key) { paintKpi(key, kpis[key]); });
     paintKpi("positions-floating", data.positions_floating);
     paintKpi("active", data.active);
-    var stamp = data.tickets != null ? String(data.tickets) : (data.rows || []).map(function (row) {
-      return row && row.ticket ? String(row.ticket) : "";
-    }).join("|");
+    var stamp = aifSlotStamp(data);
     function swapSlot(name, html) {
       if (html == null) return;
       root.querySelectorAll('[data-live-slot="' + name + '"]').forEach(function (box) {

@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-12 — pulido de la semana 3, apagado por defecto
+
+- `AI_FLOOR_UNIFIED_DAY_CLOCK=1` cuenta el día del ciclo en el corte de las 17:00 ET. Sin la clave sigue el calendario de medianoche.
+- `AI_FLOOR_PANEL_POLISH=1` (exacto): el panel no hace GET a Exness y anota el fallo de la foto; la instantánea no lleva velas; el sondeo del gráfico no escribe `chart_view`; un tick de más de 12 s dice «sin cotización»; el libro vacío (0.00) no se confunde con «Sin conexión con Exness»; la versión es el commit corto. El mismo ticket con otro SL/TP refresca la ficha. La cuenta 2 reanuda con `RESUME_EXNESS_2`. Las rutas de la cuenta se resuelven. El P/L hipotético no usa el TP si la salida ya se conoce. El backfill no repite el GET en 15 min.
+- Apagadas las dos claves, el HTML y los GET de hoy no cambian. Sin merge, sin deploy, sin cambio de estrategia, de PAPER ni de env de producción.
+
+
 ## 2026-12-12 — la cuenta 2 y la instantánea comparten un solo reloj
 
 - Integración de la cuenta 2 con `panel_state`. `snapshot={}` no lee la base de la cuenta 1. `GET /panel/snapshot.json?cuenta=cuenta2` con la cuenta 2 apagada responde 404.

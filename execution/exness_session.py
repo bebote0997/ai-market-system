@@ -19,6 +19,7 @@ from execution.trade_duration import entries_blocked
 
 LOG = logging.getLogger("ai_floor.exness")
 PLAN_READY = "PLAN_READY"
+_BACKFILL_GAP_S = 900
 NY = ZoneInfo("America/New_York")
 
 
@@ -51,6 +52,7 @@ class ExnessSession:
         logging.getLogger("ai_floor.exness_m5").info(
             "component=exness_m5 event=%s", "M5_FEED_ON" if self._feed is not None else "M5_FEED_OFF")
         self._history_backfill_done = False
+        self._backfill_at = None
         self._brake_logged = None
         self._backfill_history()
         self._open_live_quotes()
@@ -299,9 +301,31 @@ class ExnessSession:
         return rows
 
     def _backfill_history(self):
-        """GET-only fill of missing historial fields. A failure does not stop the session."""
+        """GET-only fill of missing historial fields. A failure does not stop the session.
+
+        With the polish flag, a second pass inside 15 minutes does not call the broker.
+        The flag off keeps a pass on every manage until nothing is pending.
+        """
         if self._combo is None or self._history_backfill_done:
             return
+        from execution.panel_polish import polish_enabled
+        if polish_enabled(self._env):
+            now = None
+            try:
+                now = self._clock()
+            except Exception:  # noqa: BLE001 - a broken clock does not add a GET
+                now = None
+            last = self._backfill_at
+            if (isinstance(now, datetime) and isinstance(last, datetime)
+                    and now.tzinfo is not None and last.tzinfo is not None):
+                try:
+                    gap = (now - last).total_seconds()
+                except (TypeError, OverflowError):
+                    gap = None
+                if gap is not None and 0 <= gap < _BACKFILL_GAP_S:
+                    return
+            if isinstance(now, datetime) and now.tzinfo is not None:
+                self._backfill_at = now
         try:
             from execution.combo_history import backfill_combo_history
             result = backfill_combo_history(self.broker, now=self._clock())
