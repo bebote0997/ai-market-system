@@ -614,6 +614,12 @@ def _live_chart_card(view, symbol=None, timeframe=None):
 
 def _ticket_stamp(view):
     rows = (view.get("positions") or {}).get("rows") or []
+    if isinstance(view, dict) and view.get("panel_polish") is True:
+        parts = []
+        for row in rows:
+            if isinstance(row, dict):
+                parts.append(f"{row.get('ticket') or ''}:{row.get('sl') or ''}:{row.get('tp') or ''}")
+        return "|".join(parts)
     return "|".join(str(row.get("ticket") or "") for row in rows if isinstance(row, dict))
 
 
@@ -755,9 +761,13 @@ def live_island(view):
     for row in block.get("rows") or []:
         if not isinstance(row, dict):
             continue
-        rows.append({"ticket": str(row.get("ticket") or ""), "floating": str(row.get("floating") or ""),
-                     "tone": row.get("floating_tone") if row.get("floating_tone") in ("pos", "neg") else "",
-                     "current": str(row.get("current") or "")})
+        item = {"ticket": str(row.get("ticket") or ""), "floating": str(row.get("floating") or ""),
+                "tone": row.get("floating_tone") if row.get("floating_tone") in ("pos", "neg") else "",
+                "current": str(row.get("current") or "")}
+        if view.get("panel_polish") is True:
+            item["sl"] = "" if row.get("sl") is None else str(row.get("sl"))
+            item["tp"] = "" if row.get("tp") is None else str(row.get("tp"))
+        rows.append(item)
     payload = {"kpis": kpis,
                "positions_floating": {"html": _value(block.get("floating")), "tone": float_tone},
                "active": {"html": _value(view.get("active")), "tone": ""},
@@ -767,6 +777,22 @@ def live_island(view):
                "book_html": _book_body(view) if view.get("positions") else ""}
     raw = _e(json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
     return f'<div id="aif-live-slot" data-live="{raw}" hidden></div>'
+
+
+def _polish_css(view):
+    """Mobile rules that keep a table or row inside the screen. Empty when the flag is off."""
+    if not isinstance(view, dict) or view.get("panel_polish") is not True:
+        return ""
+    return (
+        "@media (max-width:900px){"
+        ".aif-polish-mobile,.lg,.shell,.main,.card,.row-cards,.mini,.table-wrap{max-width:100%;min-width:0}"
+        ".table-wrap{overflow-x:auto}"
+        ".mini,.row-cards,.kv-row{max-width:100%}"
+        ".mini .kv-row b,.kv-row b,.kpi .value{min-width:0;max-width:100%;overflow-wrap:anywhere}"
+        ".kpi .value{white-space:normal}"
+        "table{max-width:100%}"
+        "}"
+    )
 
 
 def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=None):
@@ -781,9 +807,10 @@ def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=
     theme_attr = f' data-theme="{theme}"' if theme in ("light", "dark") else ""
     live = "live" if view.get("live") else "live off"
     nav = _nav(chosen)
+    root = "lg aif-polish-mobile" if isinstance(view, dict) and view.get("panel_polish") is True else "lg"
     page = (
-        f'<div class="lg"{theme_attr} data-now="{_e(view.get("now_epoch"))}" data-page="0">'
-        f'<style>{_css()}</style>{banner}'
+        f'<div class="{root}"{theme_attr} data-now="{_e(view.get("now_epoch"))}" data-page="0">'
+        f'<style>{_css()}{_polish_css(view)}</style>{banner}'
         f'<div class="aif-backdrop" hidden></div>'
         f'<div class="shell"><aside class="side"><div class="logo">'
         f'{_mark("navy")}</div><nav aria-label="Secciones">{nav}</nav>'

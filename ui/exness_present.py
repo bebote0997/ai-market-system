@@ -174,8 +174,12 @@ def session_clock(env=None, now=None, flags=None):
         return _waiting()
     first = min(times)
     try:
-        from execution.demo_epoch import demo_day_from_epoch
-        day = demo_day_from_epoch(first, now)
+        from execution.demo_epoch import demo_day_from_epoch, demo_day_from_rollover
+        from execution.panel_polish import unified_day_enabled
+        if unified_day_enabled(env):
+            day = demo_day_from_rollover(first, now)
+        else:
+            day = demo_day_from_epoch(first, now)
     except Exception:  # noqa: BLE001
         day = None
     if not isinstance(day, int) or isinstance(day, bool) or day < 1:

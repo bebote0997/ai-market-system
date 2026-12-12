@@ -26,6 +26,7 @@ DEFAULT_DAILY, DEFAULT_DRAWDOWN = Decimal("10"), Decimal("50")
 USC_DAILY, USC_DRAWDOWN = Decimal("200"), Decimal("1000")
 ACCOUNT_CURRENCIES = ("USD", "USC")
 RESUME_PHRASE = "RESUME_EXNESS"
+RESUME_PHRASE_2 = "RESUME_EXNESS_2"
 HALT_FLAG, REASON_FLAG = "exness_brake_halt", "exness_brake_reason"
 DAY_FLAG, DAY_EQUITY_FLAG = "exness_brake_day", "exness_brake_day_equity"
 LAST_BALANCE_FLAG = "exness_last_balance"
@@ -274,11 +275,13 @@ class BrakeStatus:
 
 
 class ExnessBrakes:
-    def __init__(self, store, *, daily_usd=DEFAULT_DAILY, drawdown_usd=DEFAULT_DRAWDOWN, start_balance=None):
+    def __init__(self, store, *, daily_usd=DEFAULT_DAILY, drawdown_usd=DEFAULT_DRAWDOWN, start_balance=None,
+                 resume_phrase=None):
         self._store = store
         self.daily_usd = daily_usd
         self.drawdown_usd = drawdown_usd
         self._configured_start = start_balance
+        self._resume_phrase = resume_phrase if isinstance(resume_phrase, str) and resume_phrase else RESUME_PHRASE
 
     @classmethod
     def from_env(cls, store, env):
@@ -292,7 +295,16 @@ class ExnessBrakes:
             return None
         if raw not in (None, "") and (start is None or start <= 0):
             return None
-        return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start)
+        phrase = RESUME_PHRASE
+        from execution.panel_polish import polish_enabled
+        if polish_enabled(env):
+            try:
+                role = env.get("AI_FLOOR_ACCOUNT_ROLE")
+            except Exception:  # noqa: BLE001 - a broken mapping keeps the account 1 phrase
+                role = None
+            if role == "cuenta2":
+                phrase = RESUME_PHRASE_2
+        return cls(store, daily_usd=daily, drawdown_usd=drawdown, start_balance=start, resume_phrase=phrase)
 
     def _limits(self, currency):
         code = currency.strip().upper() if isinstance(currency, str) else ""
@@ -307,7 +319,7 @@ class ExnessBrakes:
         return self._store.get_flag(HALT_FLAG) == "1"
 
     def clear_halt(self, confirm):
-        if confirm != RESUME_PHRASE:
+        if confirm != self._resume_phrase:
             LOG.warning("component=exness event=RESUME_REFUSED reason=phrase_mismatch")
             return False
         self._store.set_flag(HALT_FLAG, None)
