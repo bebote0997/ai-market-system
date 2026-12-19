@@ -1,6 +1,6 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-12-19 (rama `cursor/dashboard-visual-polish-63c2`, borrador, sin merge ni deploy). El panel Liquid Glass pinta contraste alto en claro y oscuro, títulos en sans-serif, Balance/Equity/P/L con USC y USD una sola vez, P/L total de respaldo cuando hay equity o deals, fechas Desde/Hasta por defecto, y el selector Cuenta 1 / Cuenta 2 en la cabecera. La barra inferior deja hueco con el área segura. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+_Última actualización: 2026-12-19 (rama `cursor/dashboard-visual-polish-63c2`, borrador, sin merge ni deploy). El refresco vivo no pisa «sin datos» cuando el P/L por deals está incompleto. El respaldo equity − inicio resta transferencias. El P/L flotante separa USC y USD, y Estadísticas clave no parte `n` en móvil. El panel sigue con contraste alto, sans-serif, fechas por defecto y el selector de cuentas. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 
 _Anterior: 2026-12-19 (rama `cursor/dec16-unified-hardening-a4de`, borrador, reauditoría HQ, sin merge ni deploy). Un `open_market` rechazado no guarda la semana del swing. `swing_ticket` pasa a ser el ticket del libro, no el `operation_id`. Un `Date` a más de 30 s no mueve la firma. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 

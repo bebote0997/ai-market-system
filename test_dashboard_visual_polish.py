@@ -2,10 +2,12 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import json
+import sqlite3
+import tempfile
 import unittest
 
 from ui.liquid.accounts_panel import account_scope, selector_bar
-from ui.liquid.model import MISSING, apply_panel_state, build_dashboard
+from ui.liquid.model import MISSING, apply_panel_state, build_dashboard, panel_payload
 from ui.liquid.preview import example_view
 from ui.liquid.render import _kpi, fragment
 
@@ -90,6 +92,80 @@ class TotalPnlFallbackTests(unittest.TestCase):
         self.assertNotEqual(view["kpis"]["total"]["text"], MISSING)
         self.assertIn("25.00", view["kpis"]["total"]["text"])
 
+    def _flags_db(self, flags):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "state.db"
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE flags (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.executemany("INSERT INTO flags(key, value) VALUES(?, ?)", list(flags.items()))
+        con.commit()
+        con.close()
+        return str(path)
+
+    def test_live_refresh_keeps_sin_datos_when_deals_reading_is_incomplete(self):
+        snap = {
+            "v": 1, "seq": 3, "at": NOW.isoformat(),
+            "account": {"currency": "USC", "balance": "30644.6", "equity_live": "30644.6",
+                        "brake_start": "30086", "cycle_pl": None},
+            "positions": [],
+        }
+        path = self._flags_db({
+            "exness_closed_deals_incomplete": "1",
+            "exness_closed_deals": json.dumps([
+                {"type": "close", "position_id": "1", "profit": {"amount": "-10"},
+                 "create_time": "2026-12-10T16:00:00+00:00"},
+            ]),
+            "exness_brake_start": "30086",
+            "panel_state": json.dumps(snap),
+        })
+        env = {
+            "AI_FLOOR_BROKER": "exness",
+            "AI_FLOOR_PANEL_STATE": "1",
+            "AI_FLOOR_CYCLE_PNL_FROM_DEALS": "1",
+            "AI_FLOOR_EXNESS_STATE_DB_PATH": path,
+        }
+        view = example_view()
+        view["kpis"]["total"] = {"text": MISSING, "main": MISSING, "minor": "", "sub": MISSING, "tone": ""}
+        painted = apply_panel_state(view, json.dumps(snap), NOW, env=env)
+        self.assertEqual(painted["kpis"]["total"]["text"], MISSING)
+        self.assertNotIn("558.60", painted["kpis"]["total"]["text"])
+        payload = panel_payload(snap, NOW, env=env)
+        self.assertNotIn("total", payload.get("display") or {})
+        self.assertNotIn("558.60", json.dumps(payload.get("display") or {}))
+        from ui.liquid.chart_feed import panel_answer
+        status, body, _extra = panel_answer(
+            "GET", "/panel/snapshot.json", [], env, now=NOW.timestamp())
+        self.assertEqual(status, 200)
+        shown = json.loads(body.decode("utf-8"))
+        self.assertNotIn("total", shown.get("display") or {})
+        self.assertNotIn("558.60", json.dumps(shown.get("display") or {}))
+
+    def test_live_fallback_subtracts_cycle_transfers(self):
+        path = self._flags_db({
+            "exness_brake_start": "30000",
+            "exness_brake_transfers": "100",
+        })
+        env = {
+            "AI_FLOOR_BROKER": "exness",
+            "AI_FLOOR_PANEL_STATE": "1",
+            "AI_FLOOR_EXNESS_STATE_DB_PATH": path,
+        }
+        view = example_view()
+        view["kpis"]["total"] = {"text": MISSING, "main": MISSING, "minor": "", "sub": MISSING, "tone": ""}
+        snap = {
+            "v": 1, "seq": 4, "at": NOW.isoformat(),
+            "account": {"currency": "USC", "balance": "30220.50", "equity_live": "30220.50",
+                        "brake_start": "30000", "cycle_pl": None},
+            "positions": [],
+        }
+        painted = apply_panel_state(view, json.dumps(snap), NOW, env=env)
+        self.assertIn("120.50", painted["kpis"]["total"]["text"])
+        self.assertNotIn("220.50", painted["kpis"]["total"]["text"])
+        payload = panel_payload(snap, NOW, env=env)
+        self.assertIn("120.50", payload["display"]["total"])
+        self.assertNotIn("220.50", payload["display"]["total"])
+
 
 class DateDefaultTests(unittest.TestCase):
     def test_history_dates_default_to_cycle_start_and_today_ny(self):
@@ -153,3 +229,27 @@ class AccountSelectorTests(unittest.TestCase):
         self.assertNotIn("MODO</div>", html)
         self.assertIn("CADJPY D1 Swing", html)
         self.assertLess(html.find("data-account-selector"), html.find('data-panel="Inicio"'))
+
+
+class PositionsAndStatsLayoutTests(unittest.TestCase):
+    def test_floating_pnl_puts_usd_on_the_subline(self):
+        view = example_view()
+        view["positions"]["floating"] = "0.00 USC · 0.00 USD"
+        view["positions"]["floating_tone"] = "flat"
+        html = fragment(view, section="Posiciones")
+        start = html.find('data-kpi="positions-floating"')
+        card = html[start:html.find("</article>", start)]
+        self.assertIn("0.00", card)
+        self.assertIn('class="unit">USC</span>', card)
+        self.assertIn('class="minor">0.00 USD</div>', card)
+        self.assertEqual(card.count("USD"), 1)
+        self.assertNotIn("USC ·", card)
+
+    def test_key_stats_keep_n_and_sample_on_one_compact_line(self):
+        html = fragment(example_view(), section="Historial")
+        self.assertIn('class="stat stat-n"', html)
+        self.assertIn("muestra pequeña", html)
+        self.assertIn("sample-inline", html)
+        self.assertNotIn('<p class="hint sample">', html)
+        self.assertIn(".cycle-stats .stat-n", CSS)
+        self.assertIn("white-space:nowrap", CSS)

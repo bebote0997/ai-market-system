@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-19 — el refresco vivo no pisa un P/L de ciclo incompleto
+
+- Si `AI_FLOOR_CYCLE_PNL_FROM_DEALS` está en `1` y la lectura de deals está incompleta, `apply_panel_state` y `panel_payload` dejan el P/L total en «sin datos». No lo sustituyen por equity − inicio.
+- Cuando el respaldo equity − inicio sí aplica, resta las transferencias del ciclo.
+- En Posiciones, el P/L flotante pone USC en la cifra y USD debajo, una sola vez.
+- En móvil, Estadísticas clave deja `n` y «muestra pequeña» en una línea compacta.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
 ## 2026-12-19 — pulido visual del panel Streamlit
 
 - Contraste explícito en claro y oscuro para tarjetas, botones, cifras KPI, pestañas y fechas. Los títulos del panel usan Inter, no la serif de `theme.css`.

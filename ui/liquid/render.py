@@ -674,7 +674,9 @@ def _positions_body(view):
 
 def _positions_page(view, chart_symbol=None, chart_tf=None):
     block = view["positions"]
-    head = (f'<div class="kpis three">{_kpi("P/L flotante", {"text": block["floating"], "main": block["floating"], "sub": "Suma de las abiertas", "tone": block["floating_tone"], "minor": ""}, "positions-floating")}'
+    floating = str(block.get("floating") or "")
+    float_main, float_minor = floating.split(" · ", 1) if " · " in floating else (floating, "")
+    head = (f'<div class="kpis three">{_kpi("P/L flotante", {"text": floating, "main": float_main, "sub": "Suma de las abiertas", "tone": block["floating_tone"], "minor": float_minor}, "positions-floating")}'
             f'{_kpi("Operaciones activas", {"text": view["active"], "main": view["active"], "sub": "Libro del panel", "tone": "", "minor": ""}, "active")}</div>')
     return head + _live_chart_card(view, chart_symbol, chart_tf) + _live_slot("positions", view, _positions_body(view))
 
@@ -689,14 +691,12 @@ def _cycle_stats(view):
     count = stats.get("count")
     if count in (None, "", "0", MISSING):
         return ""
-    warn = ""
-    if stats.get("sample_warning"):
-        warn = f'<p class="hint sample">{_e(stats["sample_warning"])}</p>'
+    sample = f'<span class="sample-inline">{_e(stats["sample_warning"])}</span>' if stats.get("sample_warning") else ""
     return (f'<div class="stats cycle-stats" data-n="{_e(count)}">'
             f'{_stat("Tasa de acierto", stats.get("win_pct"))}'
             f'{_stat("Profit factor", stats.get("profit_factor"))}'
             f'{_stat("Expectativa", stats.get("expectancy_r"))}'
-            f'{_stat("n", count)}{warn}</div>')
+            f'<div class="stat stat-n"><span>n</span><b>{_e(count)}</b>{sample}</div></div>')
 
 
 def _summary_table(headers, rows, cells):
