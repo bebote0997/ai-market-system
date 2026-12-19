@@ -139,15 +139,35 @@ def comparison_block(closes):
 
 def closed_cuenta2_panel():
     """Fail closed: no path, no cuenta 1 book, no close buttons."""
-    return selector_bar("cuenta2") + '<p data-cuenta2="closed">Cuenta 2 sin estado</p>'
+    return '<p data-cuenta2="closed">Cuenta 2 sin estado</p>'
+
+
+def account_scope(cuenta, env):
+    """Visible strategy line for the account on screen. Flags stay exact ``1``."""
+    env = env or {}
+    if cuenta == "cuenta2":
+        bits = ["Cuenta 2", "USDJPY London", "GBPUSD Fix"]
+        if env.get("AI_FLOOR_ACCOUNT_2_SWING") == "1":
+            bits.append("CADJPY D1 Swing")
+        note = " · ".join(bits)
+        extra = '<p class="acct-scope" data-account-scope="cuenta2">' + _e(note) + "</p>"
+        extra += '<p class="acct-mode" data-modo="manual">MODO Manual</p>'
+        if env.get("AI_FLOOR_ACCOUNT_2_PORTFOLIO") == "1":
+            extra += ('<p class="acct-caps" data-portfolio-caps="1">'
+                      "Topes de cartera: 2% total · 1,5% JPY</p>")
+        return extra
+    if cuenta == "comparar":
+        return '<p class="acct-scope" data-account-scope="comparar">Comparar Cuenta 1 y Cuenta 2</p>'
+    return ('<p class="acct-scope" data-account-scope="cuenta1">'
+            "Cuenta 1 · USDJPY London · GBPUSD Fix</p>")
 
 
 def selector_bar(current):
     def button(key, label):
         mark = ' aria-current="true"' if key == current else ""
-        return f'<button type="button"{mark}>{label}</button>'
+        return f'<button type="button" data-cuenta="{key}"{mark}>{label}</button>'
     return (
-        '<div class="acct" data-account-selector="1">'
+        '<div class="acct" data-account-selector="1" role="group" aria-label="Cuenta">'
         + button("cuenta1", "Cuenta 1")
         + button("cuenta2", "Cuenta 2")
         + button("comparar", "Comparar")
@@ -183,14 +203,14 @@ def render_enabled(st, section):
         snapshot = None
     view = None if closed else load(
         env=env, live_reader=None if cuenta != "cuenta1" else panel_marks, snapshot=snapshot)
-    body = "" if view is None else fragment(view, section=tab, chart_symbol=symbol, chart_tf=timeframe)
-    extra = selector_bar(cuenta)
+    extra = ""
     if closed:
         extra = closed_cuenta2_panel()
-    elif cuenta == "cuenta2":
-        extra += account_cards(view.get("kpis"), modo=True)
+    elif cuenta == "cuenta2" and view is not None:
+        extra += account_scope(cuenta, os.environ)
         extra += close_controls((view.get("positions") or {}).get("rows"), list_closes(os.environ))
-    elif cuenta == "cuenta1":
+    elif cuenta == "cuenta1" and view is not None:
+        extra += account_scope(cuenta, os.environ)
         from execution.manual_close import cuenta1_manual_close_enabled
         if cuenta1_manual_close_enabled(os.environ):
             extra += close_controls(
@@ -198,15 +218,26 @@ def render_enabled(st, section):
         if tab == "Historial":
             extra += history_table(_history_rows(view))
     if cuenta == "comparar":
+        extra += account_scope(cuenta, os.environ)
         other = cuenta2_read_env(os.environ)
         right = load(env=other, live_reader=None, snapshot={}) if other is not None else None
         extra += comparison_html(view, right)
         extra += comparison_block(list_closes(os.environ) if other is not None else [])
-    script_at = body.find("<script>")
-    if script_at >= 0:
-        body = body[:script_at] + extra + body[script_at:]
+    if closed:
+        from ui.liquid.render import _css, _script
+        body = (
+            '<div class="lg" data-now="0" data-page="0">'
+            f'<style>{_css()}</style>'
+            '<div class="main">'
+            f'<div class="acct-wrap">{selector_bar("cuenta2")}</div>'
+            f'{extra}'
+            '</div>'
+            f'<script>{_script()}</script></div>'
+        )
     else:
-        body += extra
+        body = fragment(
+            view, section=tab, chart_symbol=symbol, chart_tf=timeframe,
+            account_bar=selector_bar(cuenta), account_extra=extra)
     _draw(st, body)
 
     def _tick():

@@ -356,6 +356,13 @@ if (typeof module === "object" && module.exports) {
   ["data-from", "data-to"].forEach(function (name) {
     var field = root.querySelector("[" + name + "]");
     if (!field) return;
+    if (!field.value) {
+      var stamp = Number(root.getAttribute("data-now")) * 1000;
+      var when = isFinite(stamp) && stamp > 0 ? new Date(stamp) : new Date();
+      var ny = new Date(when.toLocaleString("en-US", { timeZone: "America/New_York" }));
+      var iso = ny.getFullYear() + "-" + String(ny.getMonth() + 1).padStart(2, "0") + "-" + String(ny.getDate()).padStart(2, "0");
+      field.value = name === "data-to" ? iso : (iso.slice(0, 8) + "01");
+    }
     field.addEventListener("change", function () {
       root.setAttribute("data-page", "0");
       paint("custom");

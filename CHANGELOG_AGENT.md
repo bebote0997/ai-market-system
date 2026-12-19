@@ -1,5 +1,15 @@
 # Agent Changelog
 
+## 2026-12-19 — pulido visual del panel Streamlit
+
+- Contraste explícito en claro y oscuro para tarjetas, botones, cifras KPI, pestañas y fechas. Los títulos del panel usan Inter, no la serif de `theme.css`.
+- Balance, Equity y P/L muestran USC y el USD una sola vez. El refresco vivo no vuelve a pegar el USD en la cifra grande.
+- Si falta `cycle_pl` pero hay equity y `brake_start`, o deals cerrados, el P/L total deja de decir «sin datos». La base del día sola no inventa ese P/L.
+- Desde / Hasta arrancan en el inicio del ciclo (o del mes) y hoy en hora de Nueva York.
+- El selector Cuenta 1 / Cuenta 2 queda en la cabecera. Cuenta 2 muestra CADJPY D1 Swing y los topes de cartera cuando esas claves valen `1`. No se duplican las tarjetas KPI.
+- En móvil, el contenido deja hueco para la barra inferior y el área segura.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
 ## 2026-12-19 — reauditoría HQ del borrador #142
 
 - Un `open_market` `REJECTED` no guarda el estado ni la semana NY del swing. Una entrada válida posterior en esa semana sigue permitida.
