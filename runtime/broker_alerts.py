@@ -73,6 +73,10 @@ MESSAGES = {
     "EXNESS_PROTECTION_CLOSE_FAILED": "No se pudo cerrar la posición sin stop: se reintenta",
     "DISK_FULL": "Disco lleno al recuperar el estado",
     "EXNESS_LONDON_BOOK": "Salida de Londres sin un único ticket en el libro: no se cierra",
+    "EXNESS_FIX_BOOK": "Salida del Fix sin un único ticket en el libro: no se cierra",
+    "EXNESS_ACK_ADOPTED": "Posición abierta tras un ack sin confirmar: queda ligada a la pata",
+    "EXNESS_ORPHAN_POSITION": "Posición huérfana en el libro de Exness",
+    "EXNESS_PROTECTION_UNKNOWN": "El replace de SL/TP quedó UNKNOWN: se relee el libro",
     "EXNESS_EXIT_FAILED": "La salida no cerró la posición: se reintenta",
     "EXNESS_COMBO_OVERDUE": "Posición del combo vencida",
 }

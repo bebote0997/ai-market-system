@@ -1,5 +1,15 @@
 # Agent Changelog
 
+## 2026-12-19 — paquete del fin de semana sobre el borrador #142
+
+- Un `ack_unconfirmed` con ticket vivo y comentario vacío se liga con `ACK_ADOPTED` y alerta `EXNESS_ACK_ADOPTED`. El Fix tiene respaldo de libro, como Londres. `PROTECTION_REPLACE` en `UNKNOWN` relee el stop en el libro.
+- El Historial pinta lotes y entrada del deal de apertura cuando ese deal está en la caché.
+- Cuenta 2: swing CADJPY y topes de cartera detrás de `AI_FLOOR_ACCOUNT_2_SWING` y `AI_FLOOR_ACCOUNT_2_PORTFOLIO`, las dos exactas `1` y apagadas. La cuenta 1 no cambia.
+- Con `AI_FLOOR_BROKER=exness` el preflight ya no exige Twelve Data, OpenAI, macro ni los símbolos PAPER. El ciclo Exness vuelve antes de `load_snapshot`. El panel no llama a OpenAI para traducir.
+- `AI_FLOOR_LIVE_CHART` exacto `1` abre `/chart/<PAR>.sse` desde el libro de ticks. Apagado, esa ruta es 404. Un fallo del gráfico no entra en órdenes ni frenos.
+- Un timeout de `manage` queda `MANAGE_DEGRADED` y no borra el estado. La firma se hace justo antes del envío.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
 ## 2026-12-12 — v3 del borrador: el día nuevo no hereda el bucket de ayer
 
 - Con las dos claves en `1`, `DAY_TRANSFERS` del día es el total reconstruido de hoy. El valor guardado de ayer no se reutiliza aunque `note_balance` haya corrido antes del primer `evaluate`.

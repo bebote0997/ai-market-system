@@ -34,8 +34,8 @@ def summarize_es(text):
         return None
     if not _ENGLISH.search(text):
         return text
-    from ui.es_translate import translate_es
-    return translate_es(text)
+    # Dashboard copy stays in the Spanish already stored. OpenAI is not called.
+    return text
 
 
 def history_fields(text, at=None):

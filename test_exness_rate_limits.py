@@ -329,7 +329,7 @@ class ErrorDetailTests(unittest.TestCase):
         with self.assertLogs("ai_floor.exness", level="WARNING") as failed:
             session.manage(NOW)
         line = "\n".join(failed.output)
-        self.assertIn("event=MANAGE_FAILED error_type=BrokerUnavailable "
+        self.assertIn("event=MANAGE_DEGRADED error_type=BrokerUnavailable "
                       "detail=RuntimeError:rate_limited:local_block:account", line)
         self._clean(line)
 

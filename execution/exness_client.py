@@ -234,6 +234,8 @@ class ExnessClient:
         if state != "ready":
             return 429, {"error_message": "floor_min_interval"}, {}, False
         raw = b"" if body is None else json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        # Sign immediately before the send. A timestamp taken before a rate-limit wait can fall
+        # outside the server window and come back AUTH_INVALID_SIGNATURE.
         signed = headers(self.api_key, idempotency_key, self._now_ms(), method, path, raw, self._sign)
         if body is not None:
             signed["Content-Type"] = "application/json"
@@ -258,6 +260,7 @@ class ExnessClient:
             raise ValueError("signed_headers is only for GET")
         if self._acquire_slot() != "ready":
             raise RuntimeError("rate_limited")
+        # Fresh timestamp after the slot wait. The WebSocket connect uses these headers at once.
         return headers(self.api_key, "", self._now_ms(), "GET", path, b"", self._sign)
 
     def _mark_done(self, operation):

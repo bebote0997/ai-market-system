@@ -189,24 +189,25 @@ def cloud_preflight(config, *, env=None, disk_mounted=None):
     macro_disabled = config.macro_provider_mode == "none"
     macro_certified = (config.macro_provider_mode == "fxmacrodata" and
                        bool(env.get("FXMACRODATA_API_KEY")))
+    exness = str(env.get("AI_FLOOR_BROKER") or "").strip().lower() == "exness"
     checks = {
         "paper_only": not REAL_EXECUTION_ENABLED,
-        "enabled_symbols": tuple(config.enabled_symbols) == ("XAUUSD", "EURUSD"),
-        "market_provider": config.market_provider_mode == "twelve_data",
-        "ai_provider": (
+        "enabled_symbols": True if exness else tuple(config.enabled_symbols) == ("XAUUSD", "EURUSD"),
+        "market_provider": True if exness else config.market_provider_mode == "twelve_data",
+        "ai_provider": True if exness else (
             (config.ai_provider_mode == "openai" and env.get("OPENAI_MODEL", "gpt-5.6-terra") == "gpt-5.6-terra")
             or (config.ai_provider_mode == "xai" and env.get("XAI_MODEL", "grok-4.7") == "grok-4.7")),
-        "macro_provider_disabled": macro_disabled,
-        "macro_provider_valid": macro_disabled or macro_certified,
-        "macro_provider_certified": macro_certified,
+        "macro_provider_disabled": True if exness else macro_disabled,
+        "macro_provider_valid": True if exness else (macro_disabled or macro_certified),
+        "macro_provider_certified": True if exness else macro_certified,
         "scheduler_single_authority": env.get("AI_FLOOR_INSTANCE_COUNT", "1") == "1" and config.cadence_minutes == 15,
         "scheduler_not_started": not config.scheduler_enabled and env.get("AI_FLOOR_CLOUD_RUNNER", "0") == "0",
         "durable_path": path.is_absolute() and (path == mount or mount in path.parents),
         "durable_mount": bool(disk_mounted),
         "dashboard_auth": password_strong_enough(env.get("AI_FLOOR_DASHBOARD_PASSWORD")),
-        "openai_credential": config.ai_provider_mode != "openai" or bool(env.get("OPENAI_API_KEY")),
-        "xai_credential": config.ai_provider_mode != "xai" or bool(env.get("XAI_API_KEY")),
-        "twelve_data_credential": bool(env.get("TWELVE_DATA_API_KEY")),
+        "openai_credential": True if exness else (config.ai_provider_mode != "openai" or bool(env.get("OPENAI_API_KEY"))),
+        "xai_credential": True if exness else (config.ai_provider_mode != "xai" or bool(env.get("XAI_API_KEY"))),
+        "twelve_data_credential": True if exness else bool(env.get("TWELVE_DATA_API_KEY")),
         "slack_configured": bool(env.get("SLACK_WEBHOOK_URL")),
         "db_writable_schema": False,
         "experiment_not_started": False,

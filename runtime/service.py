@@ -1295,6 +1295,14 @@ class OperationalRuntime:
             if not set(session_names(slot)) & set(self.config.sessions):
                 self._persist("O", lambda: self.store.event(self.clock(), run_id, symbol, "scheduler",
                                                             "DIAGNOSTIC_OUTSIDE_SESSION", "INFO"))
+            if getattr(self, "_exness_selected", False):
+                # Exness orders come from session.manage. This cycle does not load Twelve Data,
+                # the PAPER floor, or macro news, so PROVIDER_FAILURE source=macro_news cannot fire.
+                self._persist("O", lambda: self.store.save_snapshot(
+                    symbol, self._status_snapshot(symbol, slot, "CURRENT", "exness_cycle", run_id)))
+                if not self._persist("L", lambda: self.store.finish(key, self.clock(), "COMPLETED", "EXNESS")):
+                    return "ERROR"
+                return "EXNESS"
             if self.market_provider is None:
                 self._rex_note(rex, "EXIT_NO_PROVIDER", lambda: {"market_provider_configured": False})
                 self._persist("O", lambda: self.store.event(self.clock(), run_id, symbol, "market_data",

@@ -57,6 +57,8 @@ def explicit_non_combo(row):
     text = str(row_field(row, "comment") or "").strip()
     if not text:
         return False
+    if text.startswith("swing-"):
+        return True
     return not combo_comment(text)
 
 

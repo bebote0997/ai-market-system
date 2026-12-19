@@ -316,6 +316,54 @@ def _leg_side(parsed):
     return _one_part(parsed, lambda part: _side(part.get("side") or part.get("direction")))
 
 
+def _deal_open_fields(deals):
+    """``{ticket: (volume, price)}`` from open deals. A missing open deal is left out."""
+    found = {}
+    for deal in deals or ():
+        if not isinstance(deal, dict):
+            continue
+        if str(deal.get("type") or "").strip().lower() != "open":
+            continue
+        ticket = str(deal.get("position_id") or "").strip()
+        if not ticket or ticket in found:
+            continue
+        volume = _money(deal.get("volume"))
+        price = _money(deal.get("price") if deal.get("price") is not None else deal.get("open_price"))
+        if volume is None and price is None:
+            continue
+        found[ticket] = (volume, price)
+    return found
+
+
+def _apply_deal_fills(legs, deals):
+    """Historial lots and entry come from the open deal when that deal is present."""
+    opens = _deal_open_fields(deals)
+    if not opens:
+        return legs
+    for leg in legs:
+        ticket = str(leg.get("position_id") or "").strip()
+        fill = opens.get(ticket)
+        if fill is None:
+            continue
+        volume, price = fill
+        if volume is not None:
+            leg["volume"] = volume
+        if price is not None:
+            leg["entry"] = price
+    return legs
+
+
+def _cached_deal_rows(flags):
+    raw = flags.get("exness_closed_deals") if isinstance(flags, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
 def _leg_row(leg, currency):
     side = leg["side"] or (MISSING, "")
     pnl, tone = _signed(leg["pnl"], currency)
@@ -1776,6 +1824,10 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
             legs = legs + live_rows
     else:
         live_deals = None
+    deal_rows = list(_cached_deal_rows(flags))
+    if live_deals:
+        deal_rows.extend(live_deals)
+    legs = _apply_deal_fills(legs, deal_rows)
     if book is None:
         book = _book_from_marks(flags, now)
     if overnight is not None:

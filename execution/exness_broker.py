@@ -37,6 +37,11 @@ _ROLLOVER_START = datetime_time(16, 58)
 _ROLLOVER_END = datetime_time(17, 15)
 CANDLE_BACKOFF_SECONDS = (0.1, 0.2, 0.4)  # at least the 100 ms Exness gap; not a retry of HTTP 429
 ALLOWED = ("EURUSD", "GBPUSD", "USDJPY")
+
+
+def _allowed_for(env):
+    from execution.account2_controls import allowed_symbols
+    return allowed_symbols(env)
 _SECRET_ENV = ("EXN_PRIVATE_KEY", "EXN_API_KEY", "OANDA_PRACTICE_TOKEN", "OANDA_LIVE_TOKEN")
 
 
@@ -266,7 +271,7 @@ class ExnessBroker:
         numbers. An unknown payload is a gap and is not turned into a bar. No order is sent.
         """
         from execution.exness_m5 import (candle_request_path, candle_spans, floor_m5_utc, parse_candle_payload)
-        if timeframe not in ("5M", "M5") or symbol not in ALLOWED:
+        if timeframe not in ("5M", "M5", "D1", "1D") or symbol not in self._allowed():
             return ()
         now = self._now()
         if end is None:
@@ -325,7 +330,7 @@ class ExnessBroker:
 
     def preview_size(self, symbol, entry, stop, risk_fraction):
         book = self._read()
-        if symbol not in ALLOWED or symbol not in book.instruments or symbol not in book.specs:
+        if symbol not in self._allowed() or symbol not in book.instruments or symbol not in book.specs:
             return Decimal(0), "symbol_unresolved", None
         fraction = _fraction(risk_fraction)
         if fraction is None or book.balance is None:
@@ -333,6 +338,32 @@ class ExnessBroker:
         lots, reason = size_lots(book.balance.balance, fraction, entry, stop, book.specs[symbol],
                                  equity=book.balance.equity, currency=book.balance.currency, env=self._env)
         return lots, reason, book.specs[symbol]
+
+    def _allowed(self):
+        return _allowed_for(self._env)
+
+    def daily_closes(self, symbol="CADJPY", count=160):
+        """Closed D1 bid closes, oldest first. Empty when the read fails. No order is sent."""
+        from execution.exness_m5 import candle_request_path, parse_candle_payload
+        if symbol not in self._allowed():
+            return ()
+        client = getattr(self._transport, "_client", None)
+        if client is None:
+            getter = getattr(self._transport, "daily_closes", None)
+            return tuple(getter(symbol) or ()) if callable(getter) else ()
+        end = self._now().astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=count + 5)
+        path = candle_request_path(client.account_id, symbol, start, end, "D1")
+        try:
+            payload = client.get_json(path)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("component=exness event=D1_GAP symbol=%s error_type=%s detail=%s",
+                        symbol, type(exc).__name__, safe_detail(exc))
+            return ()
+        parsed, reason = parse_candle_payload(payload, symbol)
+        if reason or not parsed:
+            return ()
+        return tuple(bar.close for bar in parsed)
 
     def evaluate_brakes(self, now=None):
         now = self._now() if now is None else now
@@ -508,8 +539,8 @@ class ExnessBroker:
             book = self._read(fresh=True)
         except BrokerUnavailable as exc:
             return SubmitResult(UNKNOWN, client_id, reason=f"read_failed:{exc}")
-        if symbol not in ALLOWED or symbol not in book.instruments:
-            return self._refuse(client_id, "symbol_not_supported" if symbol not in ALLOWED else "symbol_unresolved")
+        if symbol not in self._allowed() or symbol not in book.instruments:
+            return self._refuse(client_id, "symbol_not_supported" if symbol not in self._allowed() else "symbol_unresolved")
         # The quote age is measured when it is checked. ``now`` was taken before the REST read, and a tick
         # that arrived during that read is newer than ``now``: it used to count as stale (negative age).
         if not book.quotes.fresh(self._now(), _stale_seconds(self._env), symbol):
@@ -528,7 +559,13 @@ class ExnessBroker:
         if owned:
             return SubmitResult(ACCEPTED, client_id, broker_ref=owned[0], reason="already_submitted")
         if again.positions or again.orders:
-            return self._refuse(client_id, "position_already_open")
+            from execution.account2_controls import portfolio_enabled, strategy_of
+            if not portfolio_enabled(self._env):
+                return self._refuse(client_id, "position_already_open")
+            wanted = strategy_of(client_id, symbol)
+            if any(strategy_of(getattr(row, "comment", ""), getattr(row, "symbol", None)) == wanted
+                   for row in again.positions):
+                return self._refuse(client_id, "position_already_open")
         if entries_blocked(now):
             return self._refuse(client_id, "friday_close_window")
         minutes = minutes_from_env(self._env)

@@ -381,6 +381,37 @@ class ChartFeedMiddleware:
             await send({"type": "http.response.start", "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": body})
             return
+        if path.startswith("/chart/") and path.endswith(".sse"):
+            from execution.live_chart import LiveChartFeed, live_chart_enabled, sse_lines
+            if not live_chart_enabled(os.environ):
+                await send({"type": "http.response.start", "status": 404, "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"cache-control", b"no-store"),
+                ]})
+                await send({"type": "http.response.body", "body": b'{"error":"not_found"}'})
+                return
+            if str(method or "").upper() != "GET":
+                await send({"type": "http.response.start", "status": 405, "headers": [
+                    (b"content-type", b"application/json; charset=utf-8")]})
+                await send({"type": "http.response.body", "body": b'{"error":"method_not_allowed"}'})
+                return
+            if not authorized(scope.get("headers") or (), os.environ, None):
+                await send({"type": "http.response.start", "status": 401, "headers": [
+                    (b"content-type", b"application/json; charset=utf-8")]})
+                await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
+                return
+            symbol = path[len("/chart/"):-len(".sse")].upper()
+            try:
+                text = sse_lines(LiveChartFeed(), symbol)
+            except Exception:  # noqa: BLE001 - a chart error never reaches the order path
+                text = "event: error\ndata: {\"stale\":true}\n\n"
+            await send({"type": "http.response.start", "status": 200, "headers": [
+                (b"content-type", b"text/event-stream; charset=utf-8"),
+                (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+            ]})
+            await send({"type": "http.response.body", "body": text.encode("utf-8")})
+            return
         if not path.startswith("/chart/"):
             await self.app(scope, receive, send)
             return

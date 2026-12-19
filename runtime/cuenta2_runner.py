@@ -51,7 +51,36 @@ def run_once(env, session, *, now=None, order_for=None):
     signal_result = {"status": "exits"}
     if (env.get(MODE) or "full") == "full":
         signal_result = _consume_signal(env, session, broker, now, order_for)
+        _maybe_swing(env, broker, now)
     return {"signal": signal_result, "managed": managed}
+
+
+def _maybe_swing(env, broker, now):
+    """CADJPY swing. Flag off returns before any quote or order."""
+    from execution.account2_controls import swing_enabled
+    if not swing_enabled(env):
+        return {"status": "off"}
+    from execution.cadjpy_swing import maybe_enter
+    closes = ()
+    reader = getattr(broker, "daily_closes", None)
+    if callable(reader):
+        try:
+            closes = reader("CADJPY") or ()
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("component=cuenta2 event=SWING_BARS_FAILED error_type=%s", type(exc).__name__)
+            return {"status": "no_data"}
+    equity = None
+    try:
+        book = broker._read()
+        equity = None if book.balance is None else book.balance.equity
+    except Exception:  # noqa: BLE001
+        equity = None
+    day = now.date().isoformat() if hasattr(now, "date") else "unknown"
+    try:
+        return maybe_enter(env, broker, closes, day, equity=equity)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("component=cuenta2 event=SWING_FAILED error_type=%s", type(exc).__name__)
+        return {"status": "failed"}
 
 
 def _consume_signal(env, session, broker, now, order_for):

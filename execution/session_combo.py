@@ -67,7 +67,8 @@ FIX_SYMBOLS = ("GBPUSD", "EURUSD")
 _FIELDS = ("status", "client_id", "exit_at", "exited", "symbol", "side", "logged_range",
            "position_id", "volume", "opened_at", "stop", "target", "sltp_sent", "sltp_target",
            "protection_after", "protection_retry_done", "protection_close_done",
-           "protection_miss_reads", "entry", "exit_price", "pnl", "exit_reason", "exit_unknown_seen",
+           "protection_miss_reads", "protection_unknown", "protection_unknown_retries",
+           "entry", "exit_price", "pnl", "exit_reason", "exit_unknown_seen",
            "book_alert", "entry_logged", "close_requested", "overdue_critical")
 _MATCH_SECONDS = 120
 _TERMINAL = ("filled", "skipped", "cancelled", "done", "submitted")
@@ -377,6 +378,52 @@ def london_book_count(state, positions, linked, at, asked=()):
     return matches
 
 
+def fix_book_count(state, positions, linked, at, asked=()):
+    """Fix-leg positions that match the flag. The comment is not required.
+
+    A blank comment is the live Exness snapshot. The open time must sit in the
+    16:00 London window and within two minutes of the flag, or an ``sltp`` order
+    must link the ticket. A ``combo-lon-`` comment is left to the London path.
+    """
+    if not _aware(at) or not isinstance(state, dict):
+        return []
+    symbol = state.get("symbol")
+    side = state.get("side")
+    if symbol not in FIX_SYMBOLS or side not in ("LONG", "SHORT"):
+        return []
+    opened_flag = _parse_stamp(state.get("opened_at"))
+    linked = {str(item) for item in linked or ()}
+    asked = {str(item) for item in asked or ()}
+    matches = []
+    for row in positions or ():
+        row_symbol = row.get("symbol") if isinstance(row, dict) else getattr(row, "symbol", None)
+        row_side = row.get("side") if isinstance(row, dict) else getattr(row, "side", None)
+        ticket = row.get("ticket") if isinstance(row, dict) else getattr(row, "ticket", None)
+        if row_symbol != symbol or row_side != side or str(ticket) in asked:
+            continue
+        comment = str((row.get("comment") if isinstance(row, dict) else getattr(row, "comment", None)) or "")
+        if comment.startswith("combo-lon-"):
+            continue
+        if comment and not comment.startswith("combo-fix-") and not comment.startswith("combo-f"):
+            continue
+        opened = _row_open_time(row)
+        near_flag = False
+        if opened is not None and opened_flag is not None:
+            try:
+                near_flag = abs((opened - opened_flag).total_seconds()) <= _MATCH_SECONDS
+            except (TypeError, OverflowError, ValueError):
+                near_flag = False
+        by_link = str(ticket) in linked
+        in_window = False
+        if opened is not None:
+            local = opened.astimezone(LONDON)
+            start = datetime.combine(local.date(), time(16, 0), tzinfo=LONDON)
+            in_window = start <= local < start + FIX_TOLERANCE
+        if (in_window and (near_flag or by_link)) or (opened is None and by_link):
+            matches.append(row)
+    return matches
+
+
 def _comment_day(comment, marker):
     text = str(comment or "")
     if not text.startswith(marker):
@@ -579,6 +626,11 @@ class SessionCombo:
             state["logged_range"] = bool(state["logged_range"])
             state["protection_retry_done"] = bool(state.get("protection_retry_done"))
             state["protection_close_done"] = bool(state.get("protection_close_done"))
+            state["protection_unknown"] = bool(state.get("protection_unknown"))
+            try:
+                state["protection_unknown_retries"] = int(state.get("protection_unknown_retries") or 0)
+            except (TypeError, ValueError):
+                state["protection_unknown_retries"] = 0
             sent = state.get("sltp_sent")
             if sent:
                 self._sltp_sent.add(sent)
@@ -618,6 +670,7 @@ class SessionCombo:
             if kind == "held":
                 self._settle_fill(state, row)
                 state["status"] = "filled"
+                self._note_ack_adopted(state, row)
                 self._put(key, state)
                 continue
             if kind == "gone":
@@ -652,6 +705,9 @@ class SessionCombo:
         fill = self._fill_price(symbol, side)
         if fill is None:
             return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": "quote_missing"}
+        blocked = self._account2_block(kind, symbol, side)
+        if blocked:
+            return {"status": "rejected", "signal_id": signal.get("signal_id"), "error": blocked}
         if kind == "london":
             high, low = _as_decimal(signal.get("high")), _as_decimal(signal.get("low"))
             if high is None or low is None or high <= low:
@@ -801,6 +857,24 @@ class SessionCombo:
         state["status"] = "skipped"
         state["exit_reason"] = "below_threshold"
         self._put(key, state)
+
+    def _account2_block(self, kind, symbol, side):
+        """Account 2 portfolio caps. Flag off returns None and does not read the book."""
+        from execution.account2_controls import FIX_RISK, entry_block, portfolio_enabled
+        env = getattr(self._broker, "_env", None)
+        if not portfolio_enabled(env):
+            return None
+        try:
+            book = self._broker._read()
+        except Exception:  # noqa: BLE001
+            return "book_unread"
+        equity = None if book.balance is None else book.balance.equity
+        spec = (book.specs or {}).get(symbol)
+        contract = None if spec is None else getattr(spec, "contract_size", None)
+        rate = None if spec is None else getattr(spec, "profit_rate", None)
+        risk = FIX_RISK if kind == "fix" else FIX_RISK
+        return entry_block(env, book.positions, strategy=kind, symbol=symbol, side=side,
+                           new_risk=risk, equity=equity, contract=contract, profit_rate=rate)
 
     def _fill_price(self, symbol, side):
         try:
@@ -1075,7 +1149,14 @@ class SessionCombo:
             result = self._broker.replace_protection(ticket, stop, target, client_id=f"sltp-{ticket}-{attempt}")
         except Exception:  # noqa: BLE001
             return
-        if getattr(result, "status", None) != "REJECTED":
+        status = getattr(result, "status", None)
+        if status == "UNKNOWN":
+            if self._protection_on_book(ticket):
+                _log("PROTECTION_VERIFIED", symbol=state.get("symbol"), ticket=ticket, status="UNKNOWN")
+            else:
+                self._high_alert("EXNESS_PROTECTION_UNKNOWN", "replace_unknown", state.get("symbol"), ticket)
+                return
+        if status != "REJECTED":
             if fix and target is not None:
                 state["sltp_target"] = format(target, "f")
             self._remember_sltp(state, ticket)
@@ -1134,6 +1215,32 @@ class SessionCombo:
         except Exception:  # noqa: BLE001
             pass
 
+    def _note_ack_adopted(self, state, row):
+        """Structured log and HIGH alert when a live ticket is tied to an unconfirmed ack."""
+        ticket = getattr(row, "ticket", None) if row is not None else state.get("position_id")
+        symbol = state.get("symbol") or getattr(row, "symbol", None)
+        side = state.get("side") or getattr(row, "side", None)
+        _log("ACK_ADOPTED", ticket=ticket, symbol=symbol, side=side, reason="ack_unconfirmed")
+        _log("ORPHAN_ADOPTED", ticket=ticket, symbol=symbol, side=side)
+        token = f"ack:{ticket}"
+        if token in self._orphan_alerted:
+            return
+        self._orphan_alerted.add(token)
+        self._high_alert("EXNESS_ACK_ADOPTED", "ack_unconfirmed", symbol, ticket)
+
+    def _protection_on_book(self, ticket):
+        """True when a fresh book read shows a stop on ``ticket``. A failed read is not a verification."""
+        if not ticket:
+            return False
+        try:
+            rows = self._positions(fresh=True)
+        except Exception:  # noqa: BLE001
+            _log("PROTECTION_BOOK", reason="unread", ticket=ticket)
+            return False
+        found = next((row for row in rows if str(getattr(row, "ticket", "")) == str(ticket)), None)
+        stop = getattr(found, "stop", None) if found is not None else None
+        return isinstance(stop, Decimal) and stop.is_finite() and stop > 0
+
     def _high_alert(self, kind, reason, symbol=None, ticket=None):
         """Immediate operator alert. The broker sink delivers it when alerts are on."""
         _log(kind, severity="HIGH", reason=reason, symbol=symbol, ticket=ticket)
@@ -1161,6 +1268,7 @@ class SessionCombo:
             return
         if getattr(row, "stop", None) is not None:
             state["protection_miss_reads"] = 0
+            state["protection_unknown"] = False
             return
         sent = state.get("protection_after")
         if not isinstance(sent, datetime) or not isinstance(at, datetime) or at <= sent:
@@ -1184,9 +1292,25 @@ class SessionCombo:
                     ticket, stop, _as_decimal(state.get("target")), client_id=f"sltp-retry-{ticket}")
             except Exception:  # noqa: BLE001
                 result = None
-            state["protection_retry_done"] = True
-            _log("PROTECTION_REPLACE", symbol=state.get("symbol"), status=getattr(result, "status", None),
+            status = getattr(result, "status", None)
+            _log("PROTECTION_REPLACE", symbol=state.get("symbol"), status=status,
                  reason=getattr(result, "reason", None))
+            verified = self._protection_on_book(ticket)
+            if verified:
+                state["protection_retry_done"] = True
+                state["protection_unknown"] = False
+                state["protection_miss_reads"] = 0
+                _log("PROTECTION_VERIFIED", symbol=state.get("symbol"), ticket=ticket, status=status or "UNKNOWN")
+                return
+            if status == "UNKNOWN" or result is None:
+                state["protection_unknown"] = True
+                retries = int(state.get("protection_unknown_retries") or 0) + 1
+                state["protection_unknown_retries"] = retries
+                self._high_alert("EXNESS_PROTECTION_UNKNOWN", "replace_unknown", state.get("symbol"), ticket)
+                # One more replace on the next manage. After that the miss streak may close.
+                state["protection_retry_done"] = retries >= 2
+                return
+            state["protection_retry_done"] = True
             return
         if misses < 2:
             return
@@ -1224,8 +1348,8 @@ class SessionCombo:
         matches = [row for row in trades if row.symbol == symbol and row.side == side]
         volume = state.get("volume")
         if volume:
-            wanted = Decimal(str(volume))
-            matches = [row for row in matches if row.volume == wanted]
+            wanted = _as_decimal(volume)
+            matches = [row for row in matches if volumes_match(wanted, _as_decimal(getattr(row, "volume", None)))]
         opened = state.get("opened_at")
         if isinstance(opened, datetime):
             timed = []
@@ -1284,6 +1408,7 @@ class SessionCombo:
         self._close_overdue_book(at, asked)
         self._close_london_without_flag(at, asked)
         self._close_london_by_book(at, asked)
+        self._close_fix_by_book(at, asked)
 
     def _reconcile_absent(self):
         """A combo position that left the book is recorded from the closing deal. No order is sent."""
@@ -1430,7 +1555,7 @@ class SessionCombo:
             if day is not None:
                 state["exit_at"] = datetime.combine(day, time(11, 0), tzinfo=NY)
         self._log_fix_entry(state)
-        _log("ORPHAN_ADOPTED", ticket=ticket, symbol=state.get("symbol"), side=state.get("side"))
+        self._note_ack_adopted(state, row)
         try:
             self._ensure_protection(state, row)
         except Exception:  # noqa: BLE001
@@ -1756,6 +1881,66 @@ class SessionCombo:
             if not self._finish_close(row.ticket, "london_1100", row.comment, row.symbol, asked):
                 continue
             self._mark_london_done(row.comment, row.ticket)
+
+    def _close_fix_by_book(self, at, asked):
+        """Fix 30-minute fallback. Close nothing unless exactly one book row matches.
+
+        Same idea as ``_close_london_by_book``: the snapshot comment is often empty, so the
+        match is symbol, side, open window, flag time or a linked ``sltp``. Zero matches or
+        more than one: a HIGH alert, and no close.
+        """
+        if not _aware(at):
+            return
+        local = at.astimezone(LONDON)
+        if local.weekday() >= 5:
+            return
+        key = fix_key(local.date())
+        state = self._leg(key)
+        if state.get("exited") or state.get("status") == "done":
+            return
+        if state.get("status") not in ("filled", "submitted"):
+            return
+        exit_at = state.get("exit_at")
+        if not isinstance(exit_at, datetime):
+            opened = state.get("opened_at")
+            if isinstance(opened, datetime):
+                exit_at = opened + FIX_HOLD
+        if not isinstance(exit_at, datetime) or at < exit_at:
+            return
+        if state.get("side") not in ("LONG", "SHORT") or state.get("symbol") not in FIX_SYMBOLS:
+            self._alert_once(key, state, "EXNESS_FIX_BOOK", "fix_book_count")
+            return
+        try:
+            book = self._broker._read()
+        except Exception:  # noqa: BLE001
+            self._high_alert("EXNESS_FIX_BOOK", "book_unread")
+            return
+        symbol = state.get("symbol")
+        open_ids = {row.ticket for row in book.positions if row.symbol == symbol}
+        stored = state.get("position_id")
+        if stored and stored not in open_ids:
+            return
+        if stored and stored in open_ids and stored in asked:
+            return
+        if stored and stored in open_ids:
+            return
+        linked = set()
+        for item in getattr(book, "sltp_ids", ()) or ():
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                linked.add(str(item[1]))
+        matches = fix_book_count(state, book.positions, linked, at, asked)
+        if len(matches) != 1:
+            self._alert_once(key, state, "EXNESS_FIX_BOOK", "fix_book_count", symbol)
+            return
+        row = matches[0]
+        client = state.get("client_id") or f"combo-fix-{local.date().isoformat()}-{symbol}"
+        if not self._finish_close(row.ticket, "fix_30m", client, row.symbol, asked):
+            return
+        state["exited"] = True
+        state["status"] = "done"
+        state["exit_reason"] = "fix_30m"
+        state["position_id"] = row.ticket
+        self._persist_exit(key, state, row.ticket)
 
     def _close_london_by_book(self, at, asked):
         """11:00 ET fallback. Close nothing when the day is already done.

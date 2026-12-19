@@ -451,16 +451,24 @@ class ExnessSession:
                 self._run_combo(at, bars)
                 return {"_": "quote_stale"}
             results = {}
+            from execution.account2_controls import is_swing_comment, swing_enabled
+            keep_swing = swing_enabled(self._env)
             for position in self.broker.open_trades():
+                if keep_swing and is_swing_comment(getattr(position, "comment", "")):
+                    continue
                 closed = self.broker.close_market(position.ticket, reason=brake.reason or "friday_close",
                                                    client_id=f"flatten-{position.ticket}")
                 results[position.ticket] = closed.status
             self._run_combo(at, bars)
             return results
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("component=exness event=MANAGE_FAILED error_type=%s detail=%s", type(exc).__name__,
-                        safe_detail(exc))
-            return {"_": type(exc).__name__}
+            name = type(exc).__name__
+            detail = safe_detail(exc)
+            if name in ("BrokerUnavailable", "TimeoutError") or "Timeout" in name:
+                LOG.warning("component=exness event=MANAGE_DEGRADED error_type=%s detail=%s", name, detail)
+                return {"_": "degraded", "error": name}
+            LOG.warning("component=exness event=MANAGE_FAILED error_type=%s detail=%s", name, detail)
+            return {"_": name}
 
     def _is_cuenta2(self):
         return str((self._env or {}).get("AI_FLOOR_ACCOUNT_ROLE") or "") == "cuenta2"

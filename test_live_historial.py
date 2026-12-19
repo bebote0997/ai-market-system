@@ -115,6 +115,33 @@ class LiveEightRowsTests(unittest.TestCase):
         self.assertIsNone(__import__("re").search(r"<svg\b", curve))
         self.assertNotIn('height=""', html)
 
+    def test_historial_lots_and_entry_come_from_the_open_deal(self):
+        """A flag with a planned quote still paints the deal volume and the fill price."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        state = Path(folder.name) / "exness_state.db"
+        ticket, symbol, side, lots, entry, exit_price, opened, closed, pnl = DEALS[0]
+        key, raw = _flag(ticket, symbol, side, "9.99", "150.000", exit_price, opened, closed, pnl)
+        cached = _deal(ticket, symbol, side, lots, entry, exit_price, opened, closed, pnl)
+        flags = [
+            (key, raw),
+            ("exness_brake_start", "30086"),
+            ("exness_closed_deals", json.dumps(cached)),
+        ]
+        _store(state, flags)
+        env = {
+            "AI_FLOOR_BROKER": "exness",
+            "AI_FLOOR_EXNESS_STATE_DB_PATH": str(state),
+            "AI_FLOOR_DB_PATH": str(Path(folder.name) / "missing.db"),
+        }
+        view = load(env=env, now=NOW)
+        row = next(item for item in view["history"]["rows"] if item["ticket"] == ticket)
+        self.assertEqual(row["lots"], "0.93")
+        self.assertEqual(row["entry"], "159.15")
+        html = fragment(view, section="Historial")
+        self.assertIn("0.93", html)
+        self.assertIn("159.150", html)
+
     def test_a_flagged_ticket_is_not_added_twice(self):
         view = self._view(DEALS)
         tickets = [row["ticket"] for row in view["history"]["rows"]]
