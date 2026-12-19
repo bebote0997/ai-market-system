@@ -377,7 +377,7 @@ def refresh_live_history(broker, *, now=None, get_json=None, mono=None, ttl=TTL_
         store = getattr(broker, "flag_store", None)
         start, end = _window(store, now)
         deals, complete = fetch_deals_result(
-            client, start, end, get_json=get_json, keep_unpositioned=True, log=True)
+            client, start, end, get_json=get_json, keep_unpositioned=True, log=True, now=now)
     except Exception as exc:  # noqa: BLE001 - the session and the panel keep running
         LOG.warning("component=session_combo event=LIVE_HISTORY status=failed reason=read_failed "
                     "error_type=%s detail=%s", type(exc).__name__, safe_detail(exc))

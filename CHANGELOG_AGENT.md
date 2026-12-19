@@ -1,5 +1,11 @@
 # Agent Changelog
 
+## 2026-12-19 — LIVE_HISTORY y el rango de deals de Exness
+
+- `LIVE_HISTORY` pedía `from` = 14 días antes del 18 nov (4 nov) y `to` = ahora + 1 h. El sábado 19 dic ese intervalo pasa de 45 días y Exness responde `400:3004:REQUEST_INVALID_TIME_RANGE`.
+- El GET compartido de deals lee `history_range_days` y `history_age_days` de `getDealsHistory`, recorta `to` a ahora, adelanta un `from` fuera de edad y parte un rango largo. Si el GET de limits falla, parte a 30 días. El mismo recorte vale para el P/L del ciclo y el backfill.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
 ## 2026-12-19 — reauditoría HQ del borrador #142
 
 - Un `open_market` `REJECTED` no guarda el estado ni la semana NY del swing. Una entrada válida posterior en esa semana sigue permitida.

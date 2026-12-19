@@ -176,8 +176,202 @@ def _fail_read(reason, rows, log):
     return rows, False
 
 
+# Omitted Exness limits are not unlimited. 30 days keeps a Saturday lookback inside a
+# typical history_range_days cap when GET .../limits cannot be read.
+_FALLBACK_RANGE_DAYS = 30
+_AGE_MARGIN = timedelta(minutes=5)
+_LIMITS_ATTR = "_deals_history_limits"
 
-def fetch_deals_result(client, start, end, *, get_json=None, keep_unpositioned=False, log=False):
+
+def _utc(value):
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        return None
+    return value.astimezone(timezone.utc)
+
+
+def _stamp(value):
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _server_now(client, now=None):
+    """Caller clock when it is aware, else wall UTC shifted by the last Exness Date."""
+    stamped = _utc(now)
+    if stamped is not None:
+        return stamped
+    wall = datetime.now(timezone.utc)
+    offset = getattr(client, "_clock_offset_ms", 0) or 0
+    try:
+        return wall + timedelta(milliseconds=int(offset))
+    except (TypeError, ValueError, OverflowError):
+        return wall
+
+
+def _positive_days(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
+def parse_deals_history_limits(payload):
+    """``(history_range_days, history_age_days)`` from GET .../limits. Missing fields stay None."""
+    if not isinstance(payload, dict):
+        return None, None
+    limits = payload.get("limits")
+    rest = limits.get("rest") if isinstance(limits, dict) else None
+    methods = rest.get("methods") if isinstance(rest, dict) else None
+    if not isinstance(methods, list):
+        return None, None
+    for item in methods:
+        if not isinstance(item, dict) or item.get("api_operation_id") != "getDealsHistory":
+            continue
+        shape = item.get("limits")
+        if not isinstance(shape, dict):
+            return None, None
+        return (_positive_days(shape.get("history_range_days")),
+                _positive_days(shape.get("history_age_days")))
+    return None, None
+
+
+def deals_history_limits(client, get_json=None):
+    """Cached ``getDealsHistory`` range and age. A failed limits read stays unknown."""
+    cached = getattr(client, _LIMITS_ATTR, None)
+    if isinstance(cached, tuple) and len(cached) == 2:
+        return cached
+    reader = get_json or getattr(client, "get_json", None)
+    account = getattr(client, "account_id", None)
+    parsed = (None, None)
+    if callable(reader) and account:
+        try:
+            parsed = parse_deals_history_limits(
+                reader("/v1/configuration/accounts/%s/limits" % account))
+        except Exception:  # noqa: BLE001 - a limits miss still allows a clamped deals GET
+            parsed = (None, None)
+    try:
+        setattr(client, _LIMITS_ATTR, parsed)
+    except Exception:  # noqa: BLE001 - a frozen client still uses this read
+        pass
+    return parsed
+
+
+def deal_history_windows(start, end, *, now, range_days=None, age_days=None):
+    """UTC ``(from, to)`` windows Exness will accept for GET .../deals.
+
+    ``from`` stays earlier than ``now``. ``to`` is never after ``now``. A span longer
+    than ``history_range_days`` is split. ``from`` older than ``history_age_days`` is
+    moved forward. An omitted range uses ``_FALLBACK_RANGE_DAYS``.
+    """
+    start, end, now = _utc(start), _utc(end), _utc(now)
+    if start is None or end is None or now is None:
+        return []
+    if end > now:
+        end = now
+    latest_from = now - timedelta(seconds=1)
+    if start >= now:
+        start = latest_from
+    if age_days:
+        oldest = now - timedelta(days=int(age_days)) + _AGE_MARGIN
+        if oldest >= now:
+            oldest = latest_from
+        if start < oldest:
+            start = oldest
+    if start >= end:
+        start = end - timedelta(seconds=1)
+        if start >= now:
+            return []
+    span_days = range_days if range_days else _FALLBACK_RANGE_DAYS
+    span = timedelta(days=int(span_days)) - timedelta(seconds=1)
+    if span < timedelta(seconds=1):
+        span = timedelta(seconds=1)
+    windows = []
+    cursor = start
+    while cursor < end:
+        chunk_end = min(end, cursor + span)
+        if chunk_end <= cursor:
+            break
+        windows.append((cursor, chunk_end))
+        cursor = chunk_end
+        if len(windows) > 400:
+            break
+    return windows
+
+
+def _deal_windows_for(client, start, end, *, get_json=None, now=None):
+    clock = _server_now(client, now)
+    range_days, age_days = deals_history_limits(client, get_json)
+    return deal_history_windows(start, end, now=clock, range_days=range_days, age_days=age_days)
+
+
+def _deal_key(row):
+    if not isinstance(row, dict):
+        return None
+    for field in ("id", "deal_id"):
+        value = row.get(field)
+        if value not in (None, ""):
+            return ("id", str(value))
+    return ("row", row.get("position_id"), row.get("type"), row.get("create_time"),
+            row.get("event_time"), row.get("price"), row.get("volume"))
+
+
+def _remember(rows, seen, row):
+    key = _deal_key(row)
+    if key is not None and key in seen:
+        return
+    if key is not None:
+        seen.add(key)
+    rows.append(row)
+
+
+def _read_deal_window(reader, account, start, end, *, page_cap, parse_row, log=False, strict=False):
+    """One ``from``/``to`` window. ``strict`` returns None on a bad or truncated page."""
+    frm, to = _stamp(start), _stamp(end)
+    if to <= frm:
+        return ([], False) if not strict else None
+    base = "/v1/history/accounts/%s/deals?" % account
+    query = {"from": frm, "to": to, "limit": 200}
+    rows, pages, cursor = [], 0, None
+    while pages < page_cap:
+        path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
+        if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
+            raise RuntimeError("blocked_non_history_get")
+        payload = reader(path)
+        pages += 1
+        if strict:
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                return None
+            for item in items:
+                row = parse_row(item)
+                if row is not None:
+                    rows.append(row)
+            cursor = payload.get("next_cursor") if payload.get("has_more") else None
+            if not cursor:
+                return rows
+            continue
+        if not isinstance(payload, dict):
+            failed, _complete = _fail_read("malformed", rows, log)
+            return failed, False
+        items = payload.get("items")
+        if not isinstance(items, list):
+            failed, _complete = _fail_read("malformed", rows, log)
+            return failed, False
+        for item in items:
+            row = parse_row(item)
+            if row is not None:
+                rows.append(row)
+        has_more = payload.get("has_more") is True
+        cursor = payload.get("next_cursor") if has_more else None
+        if not has_more:
+            return rows, True
+        if not cursor:
+            failed, _complete = _fail_read("malformed", rows, log)
+            return failed, False
+    if strict:
+        return None
+    failed, _complete = _fail_read("truncated", rows, log)
+    return failed, False
+
+
+def fetch_deals_result(client, start, end, *, get_json=None, keep_unpositioned=False, log=False, now=None):
     """GET deal history. Returns ``(rows, complete)``.
 
     ``complete`` is false when the payload is not a deal list, a page is missing, or the
@@ -196,39 +390,31 @@ def fetch_deals_result(client, start, end, *, get_json=None, keep_unpositioned=F
     account = getattr(client, "account_id", None)
     if not account:
         return [], False
-    frm = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    to = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = "/v1/history/accounts/%s/deals?" % account
-    query = {"from": frm, "to": to, "limit": 200}
-    rows, pages, cursor = [], 0, None
-    while pages < DEAL_PAGE_CAP:
-        path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
-        if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
-            raise RuntimeError("blocked_non_history_get")
-        payload = reader(path)
-        pages += 1
-        if not isinstance(payload, dict):
-            return _fail_read("malformed", rows, log)
-        items = payload.get("items")
-        if not isinstance(items, list):
-            return _fail_read("malformed", rows, log)
-        for item in items:
-            row = _deal_node(item)
-            if row is None:
-                continue
-            if keep_unpositioned or row.get("position_id"):
-                rows.append(row)
-        has_more = payload.get("has_more") is True
-        cursor = payload.get("next_cursor") if has_more else None
-        if not has_more:
-            return rows, True
-        if not cursor:
-            return _fail_read("malformed", rows, log)
-    return _fail_read("truncated", rows, log)
+    windows = _deal_windows_for(client, start, end, get_json=get_json, now=now)
+    if not windows:
+        return [], False
+
+    def parse_row(item):
+        row = _deal_node(item)
+        if row is None:
+            return None
+        if keep_unpositioned or row.get("position_id"):
+            return row
+        return None
+
+    rows, seen = [], set()
+    for win_start, win_end in windows:
+        chunk, complete = _read_deal_window(
+            reader, account, win_start, win_end, page_cap=DEAL_PAGE_CAP,
+            parse_row=parse_row, log=log, strict=False)
+        for row in chunk:
+            _remember(rows, seen, row)
+        if not complete:
+            return rows, False
+    return rows, True
 
 
-
-def _fetch_deals_strict(client, start, end, *, get_json=None, keep_cash=False):
+def _fetch_deals_strict(client, start, end, *, get_json=None, keep_cash=False, now=None):
     """Strict 8-page read. None when a page is not a list or the cap still has ``has_more``.
 
     Used by the daily base and the cycle P/L. An incomplete set must not become a base.
@@ -245,34 +431,30 @@ def _fetch_deals_strict(client, start, end, *, get_json=None, keep_cash=False):
     account = getattr(client, "account_id", None)
     if not account:
         return []
-    frm = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    to = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = "/v1/history/accounts/%s/deals?" % account
-    query = {"from": frm, "to": to, "limit": 200}
-    rows, pages, cursor = [], 0, None
-    while pages < _DEAL_PAGES:
-        path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
-        if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
-            raise RuntimeError("blocked_non_history_get")
-        payload = reader(path)
-        pages += 1
-        items = payload.get("items") if isinstance(payload, dict) else None
-        if not isinstance(items, list):
-            return None
-        for item in items:
-            row = _deal_node(item)
-            if row is not None and (row.get("position_id") or keep_cash):
-                rows.append(row)
-        cursor = payload.get("next_cursor") if payload.get("has_more") else None
-        if not cursor:
-            break
-    else:
-        # The page cap stopped the read while another page was still advertised.
+    windows = _deal_windows_for(client, start, end, get_json=get_json, now=now)
+    if not windows:
+        return []
+
+    def parse_row(item):
+        row = _deal_node(item)
+        if row is not None and (row.get("position_id") or keep_cash):
+            return row
         return None
+
+    rows, seen = [], set()
+    for win_start, win_end in windows:
+        chunk = _read_deal_window(
+            reader, account, win_start, win_end, page_cap=_DEAL_PAGES,
+            parse_row=parse_row, strict=True)
+        if chunk is None:
+            return None
+        for row in chunk:
+            _remember(rows, seen, row)
     return rows
 
 
-def fetch_deals(client, start, end, *, get_json=None, keep_unpositioned=False, keep_cash=False, strict=False):
+def fetch_deals(client, start, end, *, get_json=None, keep_unpositioned=False, keep_cash=False,
+                strict=False, now=None):
     """GET deal history in ``[start, end]``. Never calls ``mutate``. Does not log the path.
 
     ``keep_cash`` and ``keep_unpositioned`` also return rows with no position id.
@@ -282,14 +464,13 @@ def fetch_deals(client, start, end, *, get_json=None, keep_unpositioned=False, k
     """
     keep = bool(keep_unpositioned or keep_cash)
     if strict:
-        return _fetch_deals_strict(client, start, end, get_json=get_json, keep_cash=keep)
+        return _fetch_deals_strict(client, start, end, get_json=get_json, keep_cash=keep, now=now)
     rows, _complete = fetch_deals_result(
-        client, start, end, get_json=get_json, keep_unpositioned=keep, log=False)
+        client, start, end, get_json=get_json, keep_unpositioned=keep, log=False, now=now)
     return rows
 
 
-
-def fetch_transfer_deals(client, start, end, *, get_json=None):
+def fetch_transfer_deals(client, start, end, *, get_json=None, now=None):
     """Live deal pages for transfer detection. Rows without a position id stay.
 
     Returns ``(rows, complete)``. ``complete`` is false when a further page was still
@@ -307,37 +488,34 @@ def fetch_transfer_deals(client, start, end, *, get_json=None):
     account = getattr(client, "account_id", None)
     if not account:
         return [], False
-    frm = start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    to = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = "/v1/history/accounts/%s/deals?" % account
-    query = {"from": frm, "to": to, "limit": 200}
-    rows, pages, cursor = [], 0, None
-    while pages < _DEAL_PAGES:
-        path = base + urlencode({"cursor": cursor, "limit": 200} if cursor else query)
-        if not path.startswith("/v1/history/accounts/") or "/deals" not in path.split("?", 1)[0]:
-            raise RuntimeError("blocked_non_history_get")
-        payload = reader(path)
-        pages += 1
-        items = payload.get("items") if isinstance(payload, dict) else None
-        if not isinstance(items, list):
+    windows = _deal_windows_for(client, start, end, get_json=get_json, now=now)
+    if not windows:
+        return [], False
+
+    def parse_row(item):
+        if not isinstance(item, dict):
+            return None
+        row = _deal_node(item)
+        if row is None:
+            return None
+        raw_id = item.get("id") or item.get("deal_id")
+        inner = item.get("deal") if isinstance(item.get("deal"), dict) else None
+        if raw_id in (None, "") and inner is not None:
+            raw_id = inner.get("id") or inner.get("deal_id")
+        if raw_id not in (None, ""):
+            row["deal_id"] = str(raw_id)
+        return row
+
+    rows, seen = [], set()
+    for win_start, win_end in windows:
+        chunk, complete = _read_deal_window(
+            reader, account, win_start, win_end, page_cap=_DEAL_PAGES,
+            parse_row=parse_row, log=False, strict=False)
+        for row in chunk:
+            _remember(rows, seen, row)
+        if not complete:
             return rows, False
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            row = _deal_node(item)
-            if row is None:
-                continue
-            raw_id = item.get("id") or item.get("deal_id")
-            inner = item.get("deal") if isinstance(item.get("deal"), dict) else None
-            if raw_id in (None, "") and inner is not None:
-                raw_id = inner.get("id") or inner.get("deal_id")
-            if raw_id not in (None, ""):
-                row["deal_id"] = str(raw_id)
-            rows.append(row)
-        cursor = payload.get("next_cursor") if payload.get("has_more") else None
-        if not cursor:
-            return rows, True
-    return rows, False
+    return rows, True
 
 
 def _deal_side(direction):
@@ -1176,7 +1354,8 @@ def refresh_cycle_deals(broker, now):
     if store is None or client is None or not isinstance(now, datetime) or now.tzinfo is None:
         return False
     try:
-        rows = fetch_deals(client, cache_deals_from(), now + timedelta(hours=1), keep_cash=True, strict=True)
+        rows = fetch_deals(client, cache_deals_from(), now + timedelta(hours=1), keep_cash=True,
+                           strict=True, now=now)
     except Exception as exc:  # noqa: BLE001 - the host stays out of the log
         _log("skip", reason="cycle_deals_unread", error_type=type(exc).__name__)
         _stamp_deals(store, now, incomplete=True)
