@@ -355,12 +355,15 @@ class RestExnessTransport:
         instruments = tuple(item for item in names if isinstance(item, str))
         specs = {}
         jpy = _jpy_price(self.quotes)
+        from execution.account2_controls import allowed_symbols
+        allowed = allowed_symbols(getattr(self._client, "_env", None))
         for name in instruments:
-            if name not in ("EURUSD", "GBPUSD", "USDJPY"):
+            if name not in allowed:
                 continue
             payload = self._client.get_json(
                 f"/v1/configuration/accounts/{account_id}/instruments/{name}/conditions")
-            spec, _reason = spec_from_conditions(payload, currency, jpy if name == "USDJPY" else None)
+            spec, _reason = spec_from_conditions(
+                payload, currency, jpy if str(name).endswith("JPY") else None)
             if spec is not None:
                 specs[name] = spec
         positions, orders = [], []

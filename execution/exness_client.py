@@ -214,6 +214,10 @@ class ExnessClient:
         self._sent = {}
         self._recent = {}
         self._lock = Lock()
+        # Server Date minus local clock, in milliseconds. AUTH_INVALID_SIGNATURE includes a
+        # timestamp outside the server window, so later signatures follow the last Date header.
+        self._clock_offset_ms = 0
+        self._last_sign_ms = None
         key = env.get("EXN_API_KEY")
         account = env.get("EXN_ACCOUNT_ID")
         gateway = normalize_gateway(env.get("EXN_DISCOVERY_BASE_URL"))
@@ -234,7 +238,9 @@ class ExnessClient:
         if state != "ready":
             return 429, {"error_message": "floor_min_interval"}, {}, False
         raw = b"" if body is None else json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        signed = headers(self.api_key, idempotency_key, self._now_ms(), method, path, raw, self._sign)
+        # Sign immediately before the send. A timestamp taken before a rate-limit wait can fall
+        # outside the server window and come back AUTH_INVALID_SIGNATURE.
+        signed = headers(self.api_key, idempotency_key, self._sign_ms(), method, path, raw, self._sign)
         if body is not None:
             signed["Content-Type"] = "application/json"
         operation = operation_limit(method, path)
@@ -242,6 +248,7 @@ class ExnessClient:
             status, payload, response_headers = self._caller(method, base + path, signed, raw)
         finally:
             self._mark_done(operation)
+        self._note_server_date(response_headers)
         if status == 429:
             retry = response_headers.get("Retry-After") if isinstance(response_headers, dict) else None
             wait = int(retry) if isinstance(retry, str) and retry.isdigit() else 1
@@ -258,7 +265,47 @@ class ExnessClient:
             raise ValueError("signed_headers is only for GET")
         if self._acquire_slot() != "ready":
             raise RuntimeError("rate_limited")
-        return headers(self.api_key, "", self._now_ms(), "GET", path, b"", self._sign)
+        # Fresh timestamp after the slot wait. The WebSocket connect uses these headers at once.
+        return headers(self.api_key, "", self._sign_ms(), "GET", path, b"", self._sign)
+
+    def _sign_ms(self):
+        """Unix milliseconds for EXN-TIMESTAMP: server-aligned and strictly increasing."""
+        local = int(self._now_ms()) + int(self._clock_offset_ms)
+        with self._lock:
+            # Same millisecond, or a sub-second jitter: stay strictly increasing.
+            # A wall-clock step of a second or more is signed as the new wall time.
+            if (self._last_sign_ms is not None and local <= self._last_sign_ms
+                    and self._last_sign_ms - local < 1000):
+                local = self._last_sign_ms + 1
+            self._last_sign_ms = local
+        return local
+
+    def _note_server_date(self, response_headers):
+        """Learn the server clock from an HTTP Date header. A missing Date leaves the offset."""
+        if not isinstance(response_headers, dict):
+            return
+        raw = None
+        for key, value in response_headers.items():
+            if str(key).lower() == "date":
+                raw = value
+                break
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        try:
+            from email.utils import parsedate_to_datetime
+            server = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return
+        if server.tzinfo is None:
+            server = server.replace(tzinfo=timezone.utc)
+        server_ms = int(server.timestamp() * 1000)
+        local_ms = int(self._now_ms())
+        offset = server_ms - local_ms
+        # A cached or stale Date must not move every later signature. ±30 s covers
+        # ordinary skew; anything larger is ignored and the previous offset stays.
+        if abs(offset) > 30_000:
+            return
+        self._clock_offset_ms = offset
 
     def _mark_done(self, operation):
         """Move this call's window stamp from the send time to the response time.

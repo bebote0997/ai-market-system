@@ -1,8 +1,11 @@
 """Precio y P/L flotante de solo lectura. Como mucho un GET cada 30 s, detrás de la clave del panel."""
 from datetime import datetime, timezone
 import json
+import logging
 from threading import Lock
 import time
+
+LOG = logging.getLogger("ai_floor.panel")
 
 TTL = 30.0
 _LOCK = Lock()
@@ -105,9 +108,20 @@ def _marks_from_snapshot(payload):
 
 
 def panel_marks(env, now=None, *, reader=None, mono=None):
-    """Marcas frescas del ciclo, o un GET cacheado. Con el mercado cerrado no llama al broker."""
+    """Marcas frescas del ciclo, o un GET cacheado. Con el mercado cerrado no llama al broker.
+
+    ``AI_FLOOR_PANEL_POLISH=1`` reads only the service snapshot. It does not call Exness.
+    A failed snapshot read is logged. The flag off keeps the cached GET.
+    """
+    from execution.panel_polish import polish_enabled
     from execution.trade_duration import entries_blocked
     now = now or datetime.now(timezone.utc)
+    if polish_enabled(env):
+        try:
+            return stored_marks(env, now)
+        except Exception as exc:  # noqa: BLE001 - the panel keeps the cycle photo
+            LOG.warning("component=panel event=SNAPSHOT_READ_FAILED error_type=%s", type(exc).__name__)
+            return None
     try:
         closed = entries_blocked(now) is True
     except Exception:  # noqa: BLE001

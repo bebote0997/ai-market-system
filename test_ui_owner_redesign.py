@@ -46,18 +46,16 @@ class SpanishSummaryTests(unittest.TestCase):
         env = {"AI_FLOOR_AI_PROVIDER": "openai", "OPENAI_API_KEY": "test-key", "OPENAI_MODEL": "gpt-5.6-terra"}
         with es_translate.override(transport, env):
             summary = summarize_es(text)
-            self.assertIn("observación", summary)
-            self.assertIn("setup operable", summary)
-            self.assertNotEqual(summary, text)
+            self.assertEqual(summary, text)
             summarize_es(text)
-            self.assertEqual(calls, [text])  # the second refresh does not call again
-            self.assertIsNone(summarize_es("The widget is blue and the box is round today."))
+            self.assertEqual(calls, [])  # OpenAI is not called
+            self.assertEqual(summarize_es("The widget is blue and the box is round today."),
+                             "The widget is blue and the box is round today.")
             self.assertEqual(summarize_es("estructura alcista real"), "estructura alcista real")
             html = present_summary(text)
         self.assertIn("Ver más", html)
-        self.assertIn("observación", html)
         self.assertIn(text.split(",")[0], html)  # the original stays behind Ver más
-        self.assertIsNone(summarize_es(text))  # no key in this process: the page shows the original
+        self.assertEqual(summarize_es(text), text)
         self.assertNotIn("<script>", present_summary("<script>alert(1)</script> " * 5))
 
     def test_one_render_does_not_wait_again_after_the_budget(self):

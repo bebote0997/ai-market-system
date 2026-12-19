@@ -1,5 +1,7 @@
 # Fase 10 — Command Center / Display V2
 
+**Adenda 2026-12-12 (presentación, no recertifica):** la reconciliación viva de deals queda detrás de `AI_FLOOR_LIVE_HISTORY` exacto `1`. Apagada, el Historial no cambia. Encendida, un cierre huérfano entra con origen «manual/huérfana»; una lectura incompleta no pisa el snapshot anterior; un ticket aún abierto no se lista como cierre. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.
+
 **Adenda 2026-12-02 (presentación, no recertifica):** en Detalle de operaciones, entrada y salida se muestran con 3 decimales si el símbolo contiene JPY y con 5 en el resto (medio hacia arriba). La tabla, la tarjeta móvil, el CSV y las últimas de Inicio leen ese texto. El número guardado no cambia. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.
 
 **Adenda 2026-11-28 (presentación, gráfica G3, no recertifica):** los scripts de `/liquid-assets/` se piden con un hash de contenido porque se cachean 24 h. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render env.

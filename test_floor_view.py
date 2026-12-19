@@ -138,7 +138,7 @@ class FloorPayloadTests(unittest.TestCase):
             payload = self.build()
         history = payload["agents"]["Structure"]["history"]
         self.assertEqual(len(history), HISTORY_LIMIT)
-        self.assertEqual(len(calls), HISTORY_LIMIT)  # the other 18 notes are not sent to the model
+        self.assertEqual(calls, [])  # OpenAI is not called; the stored note stays as written
 
     def test_no_database_is_all_none(self):
         payload = self.build(sample_mode=False)

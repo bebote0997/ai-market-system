@@ -53,9 +53,10 @@ def candles_path(account_id):
     return CANDLES_PATH.format(account_id=account_id)
 
 
-def candle_query(symbol, start, end):
-    """Live query: ``instrument``, ``timeframe=M5``, ``price_type=bid``, ``from`` inclusive, ``to`` exclusive."""
-    return {"instrument": symbol, "timeframe": "M5", "price_type": "bid",
+def candle_query(symbol, start, end, timeframe="M5"):
+    """Live query: ``instrument``, timeframe, ``price_type=bid``, ``from`` inclusive, ``to`` exclusive."""
+    frame = "D1" if timeframe in ("D1", "1D") else "M5"
+    return {"instrument": symbol, "timeframe": frame, "price_type": "bid",
             "from": start.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "to": end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
@@ -73,9 +74,9 @@ def candle_spans(start, end):
     return tuple(spans)
 
 
-def candle_request_path(account_id, symbol, start, end):
+def candle_request_path(account_id, symbol, start, end, timeframe="M5"):
     """Path plus query, encoded once. The signature uses this exact string."""
-    return candles_path(account_id) + "?" + urlencode(candle_query(symbol, start, end))
+    return candles_path(account_id) + "?" + urlencode(candle_query(symbol, start, end, timeframe))
 
 
 def _price(value):

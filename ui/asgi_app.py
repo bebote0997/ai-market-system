@@ -7,8 +7,11 @@ from starlette.middleware import Middleware
 
 from ui.demo_refresher import lifespan
 from ui.liquid.chart_feed import ChartFeedMiddleware
+from ui.liquid.close_feed import CloseFeedMiddleware
 from ui.security_headers import SecurityHeadersMiddleware
 
 # Security headers stay outside the chart route, so a chart response gets them too.
-app = st.App("app.py", middleware=[Middleware(SecurityHeadersMiddleware), Middleware(ChartFeedMiddleware)],
+# The close route answers 404 while cuenta 2 is off and does not handle /chart/.
+app = st.App("app.py", middleware=[Middleware(SecurityHeadersMiddleware), Middleware(ChartFeedMiddleware),
+                                   Middleware(CloseFeedMiddleware)],
              lifespan=lifespan)

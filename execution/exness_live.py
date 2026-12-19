@@ -4,41 +4,56 @@
 ``requirements.txt`` and in the hash-locked ``requirements-ci.txt`` that Render installs.
 Without it, building the live transport fails closed.
 """
+import http.client
 import json
-import urllib.error
-import urllib.request
+from urllib.parse import urlsplit
 
 from execution.broker_port import BrokerGuardError
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def urllib_caller(method, url, headers, body, timeout=10):
-    request = urllib.request.Request(url, data=body or None, method=method, headers=headers)
-    opener = urllib.request.build_opener(_NoRedirect)
+    """Send one request. Header names stay exactly as signed.
+
+    ``urllib.request`` retitles ``EXN-API-KEY`` to ``Exn-Api-Key`` in ``do_open``.
+    The official signing notes say the transmitted headers must keep the EXN-* spelling.
+    Redirects are not followed, so a signed header is never replayed to another host.
+    """
+    parts = urlsplit(url if isinstance(url, str) else "")
+    if parts.scheme not in ("https", "http") or not parts.hostname:
+        raise RuntimeError("URLError")
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    factory = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = None
     try:
-        with opener.open(request, timeout=timeout) as response:
-            raw = response.read()
-            payload = json.loads(raw.decode("utf-8")) if raw else {}
-            return response.status, payload if isinstance(payload, dict) else {}, dict(response.headers)
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
+        conn = factory(parts.hostname, parts.port, timeout=timeout)
+        conn.putrequest(method, path)
+        for key, value in dict(headers or {}).items():
+            conn.putheader(key, "" if value is None else str(value))
+        raw_body = body or None
+        if raw_body:
+            conn.putheader("Content-Length", str(len(raw_body)))
+        conn.endheaders(raw_body)
+        response = conn.getresponse()
+        raw = response.read()
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
         except (UnicodeError, json.JSONDecodeError):
             payload = {}
-        return exc.code, payload if isinstance(payload, dict) else {}, dict(exc.headers or {})
-    except urllib.error.URLError as exc:
-        from execution.exness_client import network_detail
-        raise RuntimeError(network_detail(exc) or "URLError") from None
+        return response.status, payload if isinstance(payload, dict) else {}, dict(response.headers)
     except TimeoutError:
         raise RuntimeError("TimeoutError") from None
-    except ConnectionError as exc:
+    except OSError as exc:
         name = type(exc).__name__
-        raise RuntimeError(name if name.isidentifier() else "ConnectionError") from None
+        if name == "timeout" or "timed out" in str(exc).lower():
+            raise RuntimeError("TimeoutError") from None
+        raise RuntimeError(f"URLError({name})" if name.isidentifier() else "URLError") from None
+    except http.client.HTTPException:
+        raise RuntimeError("URLError") from None
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def signer_from_env(env):

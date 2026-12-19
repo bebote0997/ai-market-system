@@ -62,6 +62,27 @@ def last_candle_time(candles):
     return getattr(last, "time", None)
 
 
+def read_hhmm(value):
+    """``HH:MM`` in America/New_York. Empty when the instant cannot be read."""
+    try:
+        moment = _as_datetime(value)
+    except (ValueError, OSError, OverflowError):
+        return ""
+    if moment is None:
+        return ""
+    return f"{moment.astimezone(ET):%H:%M}"
+
+
+def exness_source_line(*, readable, last_read=None):
+    """An empty book is not this line. An unreadable source names the last read."""
+    if readable:
+        return ""
+    clock = read_hhmm(last_read)
+    if clock:
+        return f"Sin conexión con Exness · última lectura {clock}"
+    return "Sin conexión con Exness"
+
+
 def chart_status(*, candles, stale, last_update, now):
     """Panel status line. ``sin datos`` only when there are no candles."""
     if not candles:

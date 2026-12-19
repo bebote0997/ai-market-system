@@ -110,6 +110,22 @@ def daily_loss_status(e0, nav, transfers, planned_risk=None, fraction=LIMIT_FRAC
     return DailyLossStatus(pnl, limit_amount, floor, remaining, False, True, None)
 
 
+def trading_pnl(nav, base, transfers=0):
+    """Trading P/L with deposits (+) and withdrawals (−) removed.
+
+    Same identity as ``daily_loss_status``: ``nav - base - transfers``.
+    A missing transfer total is zero. Invalid nav, base, or transfers returns None.
+    """
+    nav_d, base_d = _positive(nav), _positive(base)
+    if transfers in (None, ""):
+        moved = Decimal(0)
+    else:
+        moved = _dec(transfers)
+    if nav_d is None or base_d is None or moved is None:
+        return None
+    return nav_d - base_d - moved
+
+
 @dataclass(frozen=True)
 class DrawdownStatus:
     valid: bool

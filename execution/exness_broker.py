@@ -37,6 +37,21 @@ _ROLLOVER_START = datetime_time(16, 58)
 _ROLLOVER_END = datetime_time(17, 15)
 CANDLE_BACKOFF_SECONDS = (0.1, 0.2, 0.4)  # at least the 100 ms Exness gap; not a retry of HTTP 429
 ALLOWED = ("EURUSD", "GBPUSD", "USDJPY")
+
+
+def _allowed_for(env):
+    from execution.account2_controls import allowed_symbols
+    return allowed_symbols(env)
+
+
+def _session_bar(rows, opened, symbol):
+    """One D1 bar from the M5 rows of a 17:00 NY session. None when the session is empty."""
+    if not rows:
+        return None
+    from execution.session_combo import M5Bar
+    high = max(row.high for row in rows)
+    low = min(row.low for row in rows)
+    return M5Bar(opened, rows[0].open, high, low, rows[-1].close, symbol)
 _SECRET_ENV = ("EXN_PRIVATE_KEY", "EXN_API_KEY", "OANDA_PRACTICE_TOKEN", "OANDA_LIVE_TOKEN")
 
 
@@ -266,7 +281,7 @@ class ExnessBroker:
         numbers. An unknown payload is a gap and is not turned into a bar. No order is sent.
         """
         from execution.exness_m5 import (candle_request_path, candle_spans, floor_m5_utc, parse_candle_payload)
-        if timeframe not in ("5M", "M5") or symbol not in ALLOWED:
+        if timeframe not in ("5M", "M5", "D1", "1D") or symbol not in self._allowed():
             return ()
         now = self._now()
         if end is None:
@@ -325,20 +340,144 @@ class ExnessBroker:
 
     def preview_size(self, symbol, entry, stop, risk_fraction):
         book = self._read()
-        if symbol not in ALLOWED or symbol not in book.instruments or symbol not in book.specs:
+        if symbol not in self._allowed() or symbol not in book.instruments or symbol not in book.specs:
             return Decimal(0), "symbol_unresolved", None
         fraction = _fraction(risk_fraction)
         if fraction is None or book.balance is None:
             return Decimal(0), "sizing_invalid", book.specs.get(symbol)
-        lots, reason = size_lots(book.balance.balance, fraction, entry, stop, book.specs[symbol])
+        lots, reason = size_lots(book.balance.balance, fraction, entry, stop, book.specs[symbol],
+                                 equity=book.balance.equity, currency=book.balance.currency, env=self._env)
         return lots, reason, book.specs[symbol]
+
+    def _allowed(self):
+        return _allowed_for(self._env)
+
+    def daily_closes(self, symbol="CADJPY", count=160):
+        """Closed D1 bid closes, oldest first. Empty when the read fails. No order is sent."""
+        closes = []
+        for bar in self.daily_bars(symbol, count):
+            closes.append(getattr(bar, "close", bar))
+        return tuple(closes)
+
+    def daily_bars(self, symbol="CADJPY", count=160):
+        """Closed D1 OHLC, oldest first. Empty when the read fails. No order is sent.
+
+        Live bars are built from M5 and aligned to 17:00 America/New_York. A fake
+        transport may supply ``daily_bars`` directly.
+        """
+        if symbol not in self._allowed():
+            return ()
+        getter = getattr(self._transport, "daily_bars", None)
+        client = getattr(self._transport, "_client", None)
+        if client is None:
+            if callable(getter):
+                return tuple(getter(symbol) or ())
+            closes = getattr(self._transport, "daily_closes", None)
+            if callable(closes):
+                return tuple(closes(symbol) or ())
+            return ()
+        return self._ny_daily_bars(client, symbol, count)
+
+    def _ny_daily_bars(self, client, symbol, count):
+        """Aggregate M5 into closed 17:00–17:00 NY sessions."""
+        from execution.cadjpy_swing import NY
+        from execution.exness_m5 import candle_request_path, candle_spans, parse_candle_payload
+        end = self._now().astimezone(timezone.utc)
+        start = end - timedelta(days=count + 5)
+        found = []
+        for span_start, span_end in candle_spans(start, end):
+            path = candle_request_path(client.account_id, symbol, span_start, span_end, "M5")
+            try:
+                payload = client.get_json(path)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("component=exness event=D1_GAP symbol=%s error_type=%s detail=%s",
+                            symbol, type(exc).__name__, safe_detail(exc))
+                return ()
+            parsed, reason = parse_candle_payload(payload, symbol)
+            if reason:
+                return ()
+            found.extend(parsed)
+        found.sort(key=lambda bar: bar.open_time)
+        sessions = []
+        current = None
+        bucket = []
+        for bar in found:
+            local = bar.open_time.astimezone(NY)
+            session = local.replace(hour=17, minute=0, second=0, microsecond=0)
+            if local < session:
+                session = session - timedelta(days=1)
+            if current is None:
+                current = session
+            if session != current:
+                built = _session_bar(bucket, current, symbol)
+                if built is not None:
+                    sessions.append(built)
+                bucket = []
+                current = session
+            bucket.append(bar)
+        if current is not None and self._now().astimezone(NY) >= current + timedelta(days=1):
+            built = _session_bar(bucket, current, symbol)
+            if built is not None:
+                sessions.append(built)
+        return tuple(sessions[-count:])
 
     def evaluate_brakes(self, now=None):
         now = self._now() if now is None else now
         book = self._read()
         balance = book.balance
-        return self._brakes.evaluate(None if balance is None else balance.equity,
-                                     None if balance is None else balance.currency, now)
+        return self._evaluate_saved(None if balance is None else balance.equity,
+                                    None if balance is None else balance.currency, now,
+                                    None if balance is None else balance.balance)
+
+    def _evaluate_saved(self, equity, currency, now, balance_amount):
+        """Same three-argument evaluate unless the daily-base flag is exactly ``1``.
+
+        The deals GET runs only then, and only when this trading day has no stored base.
+        """
+        from execution.exness_brakes import DAILY_BASE_ENV, day_base_missing, flag_is_on
+        if not flag_is_on(self._env, DAILY_BASE_ENV):
+            return self._brakes.evaluate(equity, currency, now)
+        if not day_base_missing(self._brakes._store, now):
+            return self._brakes.evaluate(equity, currency, now, env=self._env)
+        flows = self._flows_since_rollover(now)
+        closed = transfers = None
+        transfer_deals = ()
+        if flows is not None:
+            closed, transfers, transfer_deals = flows
+        return self._brakes.evaluate(equity, currency, now, env=self._env, balance=balance_amount,
+                                     closed_pnl=closed, transfers=transfers, transfer_deals=transfer_deals)
+
+    def _flows_since_rollover(self, now):
+        """Closed net and confirmed transfers since 17:00 ET. None when the read is incomplete.
+
+        A failed or 8-page truncated read backs off for 60s. That partial page set is not a base.
+        """
+        from execution.combo_history import fetch_deals, history_client
+        from execution.daily_loss_limit import day_key
+        from execution.exness_brakes import summarize_day_flows
+        hold = getattr(self, "_deal_backoff_until", None)
+        if isinstance(hold, datetime) and hold.tzinfo is not None and now < hold:
+            return None
+        try:
+            since = datetime.fromisoformat(day_key(now.astimezone(timezone.utc)))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if since.tzinfo is None or since.utcoffset() is None or now < since:
+            return None
+        client = history_client(self)
+        if client is None:
+            return None
+        try:
+            rows = fetch_deals(client, since, now + timedelta(seconds=1), keep_cash=True, strict=True)
+        except Exception as exc:  # noqa: BLE001 - the host stays out of the log; the base is not invented
+            LOG.warning("component=exness event=DAILY_BASE_DEALS_FAILED error_type=%s", type(exc).__name__)
+            self._deal_backoff_until = now + timedelta(seconds=60)
+            return None
+        if rows is None:
+            self._deal_backoff_until = now + timedelta(seconds=60)
+            return None
+        self._deal_backoff_until = None
+        return summarize_day_flows(rows, since)
 
     def _entry_blocked(self, plan, book, now):
         if plan.symbol not in ALLOWED or plan.symbol not in book.instruments:
@@ -362,8 +501,12 @@ class ExnessBroker:
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return "friday_close_window"
-        brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
-                                      again.balance.currency if again.balance else None, now)
+        blocked = self._brakes.entry_block_reason()
+        if blocked:
+            return blocked
+        brake = self._evaluate_saved(again.balance.equity if again.balance else None,
+                                     again.balance.currency if again.balance else None, now,
+                                     again.balance.balance if again.balance else None)
         if not brake.entry_allowed:
             if brake.flatten:
                 self._alert("EXNESS_BRAKE_HALT", {"reason": brake.reason})
@@ -403,7 +546,8 @@ class ExnessBroker:
         spec = book.specs.get(plan.symbol)
         if spec is None or book.balance is None or slot is None or slot.bid is None:
             return self._refuse(plan.client_id, "sizing_invalid")
-        lots, why = size_lots(book.balance.balance, fraction, plan.planned_entry, plan.stop, spec)
+        lots, why = size_lots(book.balance.balance, fraction, plan.planned_entry, plan.stop, spec,
+                              equity=book.balance.equity, currency=book.balance.currency, env=self._env)
         if why or plan.quantity > lots or not on_step(plan.quantity, spec):
             return self._refuse(plan.client_id, why or ("above_risk" if plan.quantity > lots else "volume_step"))
         try:
@@ -451,8 +595,8 @@ class ExnessBroker:
             book = self._read(fresh=True)
         except BrokerUnavailable as exc:
             return SubmitResult(UNKNOWN, client_id, reason=f"read_failed:{exc}")
-        if symbol not in ALLOWED or symbol not in book.instruments:
-            return self._refuse(client_id, "symbol_not_supported" if symbol not in ALLOWED else "symbol_unresolved")
+        if symbol not in self._allowed() or symbol not in book.instruments:
+            return self._refuse(client_id, "symbol_not_supported" if symbol not in self._allowed() else "symbol_unresolved")
         # The quote age is measured when it is checked. ``now`` was taken before the REST read, and a tick
         # that arrived during that read is newer than ``now``: it used to count as stale (negative age).
         if not book.quotes.fresh(self._now(), _stale_seconds(self._env), symbol):
@@ -471,14 +615,24 @@ class ExnessBroker:
         if owned:
             return SubmitResult(ACCEPTED, client_id, broker_ref=owned[0], reason="already_submitted")
         if again.positions or again.orders:
-            return self._refuse(client_id, "position_already_open")
+            from execution.account2_controls import portfolio_enabled, strategy_of
+            if not portfolio_enabled(self._env):
+                return self._refuse(client_id, "position_already_open")
+            wanted = strategy_of(client_id, symbol)
+            if any(strategy_of(getattr(row, "comment", ""), getattr(row, "symbol", None)) == wanted
+                   for row in again.positions):
+                return self._refuse(client_id, "position_already_open")
         if entries_blocked(now):
             return self._refuse(client_id, "friday_close_window")
         minutes = minutes_from_env(self._env)
         if minutes is not None and friday_window(now, minutes) != OPEN:
             return self._refuse(client_id, "friday_close_window")
-        brake = self._brakes.evaluate(again.balance.equity if again.balance else None,
-                                      again.balance.currency if again.balance else None, now)
+        blocked = self._brakes.refuse_new_entry()
+        if blocked:
+            return SubmitResult(REJECTED, client_id, reason=blocked)
+        brake = self._evaluate_saved(again.balance.equity if again.balance else None,
+                                     again.balance.currency if again.balance else None, now,
+                                     again.balance.balance if again.balance else None)
         if not brake.entry_allowed:
             if brake.flatten:
                 self._alert("EXNESS_BRAKE_HALT", {"reason": brake.reason})
@@ -489,7 +643,8 @@ class ExnessBroker:
         cap = None if again.balance is None else account_risk_cap(again.balance.currency, self._env)
         if spec is None or again.balance is None or price is None or cap is None:
             return self._refuse(client_id, "sizing_invalid" if cap is not None else "currency_unsupported")
-        allowed, why = capped_lots(again.balance.equity, again.balance.balance, price, stop, spec, fraction, cap)
+        allowed, why = capped_lots(again.balance.equity, again.balance.balance, price, stop, spec, fraction, cap,
+                                   currency=again.balance.currency, env=self._env)
         if why:
             return self._refuse(client_id, why)
         if not on_step(quantity, spec):

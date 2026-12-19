@@ -56,6 +56,28 @@ def demo_day_from_epoch(epoch, now):
     return (now.astimezone(NEW_YORK).date() - epoch.astimezone(NEW_YORK).date()).days + 1
 
 
+def demo_day_from_rollover(epoch, now):
+    """Day count on the 17:00 America/New_York boundary, the same edge as daily P/L.
+
+    Day 1 is the session that contains ``epoch``. The count rolls at 17:00 ET, not at
+    midnight. ``None`` on the same unknown or naive inputs as ``demo_day_from_epoch``.
+    This function does not read the environment; the caller decides when to use it.
+    """
+    if not isinstance(epoch, datetime) or not isinstance(now, datetime):
+        return None
+    if epoch.tzinfo is None or now.tzinfo is None or epoch.utcoffset() is None or now.utcoffset() is None:
+        return None
+    if now < epoch:
+        return None
+    try:
+        from execution.daily_loss_limit import day_key
+        start = datetime.fromisoformat(day_key(epoch))
+        end = datetime.fromisoformat(day_key(now))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return (end.date() - start.date()).days + 1
+
+
 def demo_start_equity(env=None):
     """Positive Decimal; ``AI_FLOOR_DEMO_START_EQUITY`` override when valid, else the NAV at the epoch. Never raises."""
     try:

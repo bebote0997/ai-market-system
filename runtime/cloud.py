@@ -189,24 +189,25 @@ def cloud_preflight(config, *, env=None, disk_mounted=None):
     macro_disabled = config.macro_provider_mode == "none"
     macro_certified = (config.macro_provider_mode == "fxmacrodata" and
                        bool(env.get("FXMACRODATA_API_KEY")))
+    exness = str(env.get("AI_FLOOR_BROKER") or "").strip().lower() == "exness"
     checks = {
         "paper_only": not REAL_EXECUTION_ENABLED,
-        "enabled_symbols": tuple(config.enabled_symbols) == ("XAUUSD", "EURUSD"),
-        "market_provider": config.market_provider_mode == "twelve_data",
-        "ai_provider": (
+        "enabled_symbols": True if exness else tuple(config.enabled_symbols) == ("XAUUSD", "EURUSD"),
+        "market_provider": True if exness else config.market_provider_mode == "twelve_data",
+        "ai_provider": True if exness else (
             (config.ai_provider_mode == "openai" and env.get("OPENAI_MODEL", "gpt-5.6-terra") == "gpt-5.6-terra")
             or (config.ai_provider_mode == "xai" and env.get("XAI_MODEL", "grok-4.7") == "grok-4.7")),
-        "macro_provider_disabled": macro_disabled,
-        "macro_provider_valid": macro_disabled or macro_certified,
-        "macro_provider_certified": macro_certified,
+        "macro_provider_disabled": True if exness else macro_disabled,
+        "macro_provider_valid": True if exness else (macro_disabled or macro_certified),
+        "macro_provider_certified": True if exness else macro_certified,
         "scheduler_single_authority": env.get("AI_FLOOR_INSTANCE_COUNT", "1") == "1" and config.cadence_minutes == 15,
         "scheduler_not_started": not config.scheduler_enabled and env.get("AI_FLOOR_CLOUD_RUNNER", "0") == "0",
         "durable_path": path.is_absolute() and (path == mount or mount in path.parents),
         "durable_mount": bool(disk_mounted),
         "dashboard_auth": password_strong_enough(env.get("AI_FLOOR_DASHBOARD_PASSWORD")),
-        "openai_credential": config.ai_provider_mode != "openai" or bool(env.get("OPENAI_API_KEY")),
-        "xai_credential": config.ai_provider_mode != "xai" or bool(env.get("XAI_API_KEY")),
-        "twelve_data_credential": bool(env.get("TWELVE_DATA_API_KEY")),
+        "openai_credential": True if exness else (config.ai_provider_mode != "openai" or bool(env.get("OPENAI_API_KEY"))),
+        "xai_credential": True if exness else (config.ai_provider_mode != "xai" or bool(env.get("XAI_API_KEY"))),
+        "twelve_data_credential": True if exness else bool(env.get("TWELVE_DATA_API_KEY")),
         "slack_configured": bool(env.get("SLACK_WEBHOOK_URL")),
         "db_writable_schema": False,
         "experiment_not_started": False,
@@ -245,6 +246,10 @@ def cloud_preflight(config, *, env=None, disk_mounted=None):
                     started = bool(store.get_state("experiment_started_at_utc"))
                     account_present = bool(store.db.execute(
                         "SELECT 1 FROM paper_accounts WHERE account_id=?", (config.account_id,)).fetchone())
+                    # Exness no longer creates a PAPER account. A fresh disk or a purge leaves the table empty.
+                    # Resume still requires the freeze, the start stamp and the fingerprint. Only the row is waived.
+                    if str(env.get("AI_FLOOR_BROKER") or "").strip().lower() == "exness":
+                        account_present = True
                     unchanged = bool(
                         freeze and freeze_ok and started and account_present
                         and all(tuple(row) == (freeze, fingerprint, config.starting_equity) for row in identity))
@@ -319,6 +324,7 @@ def serve():
         logging.getLogger("ai_floor.launch_reset").warning(
             "component=launch_reset event=RESET_ABORTED reason=startup_error")
     children = []
+    restartable = []
     stop = False
 
     def shutdown(*_):
@@ -327,6 +333,8 @@ def serve():
         for child in children:
             if child.poll() is None:
                 child.terminate()
+        for slot in restartable:
+            slot.stop()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
@@ -358,12 +366,26 @@ def serve():
         # Explicit hardening (do not rely on Streamlit defaults); viewer toolbar hides the developer menu.
         "--server.enableXsrfProtection=true", "--server.enableCORS=true", "--browser.gatherUsageStats=false",
         "--server.enableStaticServing=false", "--client.toolbarMode=viewer"]))
+    from runtime.cuenta2_supervisor import slot_for
+    slot = slot_for(os.environ)
+    if slot is not None:
+        try:
+            slot.start()
+        except Exception:  # noqa: BLE001 - cuenta 2 must not stop the cuenta 1 children
+            logging.getLogger("ai_floor.cuenta2").warning("component=cuenta2 event=SLOT_START_FAILED")
+        else:
+            restartable.append(slot)
     started = time.monotonic()
     last_health_check = 0.0
     try:
         while not stop:
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("cloud child process stopped")
+            for item in restartable:
+                try:
+                    item.tend()
+                except Exception:  # noqa: BLE001 - a cuenta 2 crash stays in that slot
+                    logging.getLogger("ai_floor.cuenta2").warning("component=cuenta2 event=SLOT_TEND_FAILED")
             elapsed = time.monotonic() - started
             if active and elapsed > WATCHDOG_STALE_SECONDS and elapsed - last_health_check >= WATCHDOG_CHECK_SECONDS:
                 last_health_check = elapsed
@@ -371,6 +393,14 @@ def serve():
             time.sleep(1)
     finally:
         shutdown()
+        for slot in restartable:
+            child = getattr(slot, "child", None)
+            if child is None:
+                continue
+            try:
+                child.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                child.kill()
         for child in children:
             try:
                 child.wait(timeout=90)

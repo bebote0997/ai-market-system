@@ -77,6 +77,17 @@ class ExistingExperimentPreflight(unittest.TestCase):
             store.db.commit()
         self.assertFalse(cloud_preflight(self.config, env=self.env, disk_mounted=True).experiment_ready)
 
+    def test_exness_resume_does_not_require_a_paper_account(self):
+        with closing(Store(self.path)) as store:
+            store.db.execute("DELETE FROM paper_accounts")
+            store.db.commit()
+        blocked = cloud_preflight(self.config, env=self.env, disk_mounted=True)
+        self.assertFalse(blocked.checks["experiment_resumable"])
+        ready = cloud_preflight(
+            self.config, env={**self.env, "AI_FLOOR_BROKER": "exness"}, disk_mounted=True)
+        self.assertTrue(ready.checks["experiment_resumable"])
+        self.assertTrue(ready.experiment_ready)
+
     def test_scheduler_flag_facts_documented_in_the_sunday_runbook(self):
         """docs/runbooks/sunday_restart_2026-10-25.md: scheduler_enabled is in the fingerprint, experiment_resumable
         forces it True, only both-0 passes scheduler_not_started, and a cycle run with the scheduler OFF poisons

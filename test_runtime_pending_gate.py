@@ -16,6 +16,7 @@ from data.market_evidence import MarketEvidenceEngine
 from execution.contracts import PaperAccount, PaperOrder, PaperPosition
 from execution.paper_broker import PaperBroker
 from execution.pending_order_gate import CurrentCycleGate
+import execution.pending_order_gate as pending_gate
 from runtime.service import EVIDENCE_UNAVAILABLE, STALE_PAPER_STATE
 from storage.database import Store
 from storage.evidence_store import EvidenceStore
@@ -103,13 +104,13 @@ class GateCase(CatchUpCase):
             values.update(forced)
             built.append(CurrentCycleGate(**values))
             return built[-1]
-        return built, patch.object(service, "CurrentCycleGate", side_effect=factory)
+        return built, patch.object(pending_gate, "CurrentCycleGate", side_effect=factory)
 
 
 class WiringTests(GateCase):
     def test_1_gate_built_from_real_cycle_values(self):
         seed(self.db)
-        with patch.object(service, "gate_pending_orders", wraps=service.gate_pending_orders) as gate_call:
+        with patch.object(pending_gate, "gate_pending_orders", wraps=pending_gate.gate_pending_orders) as gate_call:
             runtime, status = self.cycle()
         gate = gate_call.call_args.kwargs["gate"]
         run = runtime.store.latest_run("XAUUSD")
@@ -232,7 +233,7 @@ class FailClosedTests(GateCase):
                     noise(other)
             return original(store, broker, **kwargs)
         with patch.object(Store, "save_paper", racing), \
-                patch.object(service, "gate_pending_orders", wraps=service.gate_pending_orders) as gate_call:
+                patch.object(pending_gate, "gate_pending_orders", wraps=pending_gate.gate_pending_orders) as gate_call:
             self.cycle()
         self.assertEqual((len(raced), gate_call.call_count), (2, 2))  # STALE once, fresh retry once.
         self.assertEqual(fills_of(self.db), [(T4, 100.0)])
