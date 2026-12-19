@@ -1,5 +1,12 @@
 # Agent Changelog
 
+## 2026-12-19 — reauditoría HQ del borrador #142
+
+- Un `open_market` `REJECTED` no guarda el estado ni la semana NY del swing. Una entrada válida posterior en esa semana sigue permitida.
+- `swing_ticket` se actualiza al ticket real de la posición CADJPY en el libro, también con comentario vacío. El `operation_id` no se guarda como ticket.
+- Un `Date` del servidor a más de 30 segundos del reloj local se ignora y no desplaza `EXN-TIMESTAMP`.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
 ## 2026-12-19 — auditoría HQ del borrador #142
 
 - `PROTECTION_REPLACE` en `UNKNOWN` sin stop ya no vuelve antes de guardar `protection_after`. El seguimiento reintenta y, si el stop sigue ausente, cierra por `protection_missing`.

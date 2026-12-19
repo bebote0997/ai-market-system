@@ -60,7 +60,8 @@ def _maybe_swing(env, broker, now):
     from execution.account2_controls import swing_enabled
     if not swing_enabled(env):
         return {"status": "off"}
-    from execution.cadjpy_swing import maybe_enter, maybe_exit
+    from execution.cadjpy_swing import maybe_enter, maybe_exit, sync_swing_ticket
+    sync_swing_ticket(broker)
     bars = ()
     reader = getattr(broker, "daily_bars", None) or getattr(broker, "daily_closes", None)
     if callable(reader):

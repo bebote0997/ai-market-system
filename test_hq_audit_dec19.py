@@ -10,7 +10,7 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from execution.account2_controls import entry_block, is_swing_position
-from execution.cadjpy_swing import atr, in_rollover, maybe_enter, maybe_exit, swing_exit
+from execution.cadjpy_swing import atr, in_rollover, maybe_enter, maybe_exit, swing_exit, sync_swing_ticket
 from execution.exness_client import ExnessClient
 from execution.exness_live import urllib_caller
 from execution.exness_transport import CommandResult, FakeExnessTransport, Position
@@ -141,6 +141,36 @@ class AuthSignatureTests(unittest.TestCase):
         client.discover()
         client.get_json("/v1/configuration/accounts/100/account")
         self.assertGreaterEqual(seen[-1] - int(local.timestamp() * 1000), 29_000)
+
+    def test_extreme_server_date_header_does_not_shift_the_signature(self):
+        local = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+        server = local + timedelta(hours=3)
+        seen = []
+
+        def caller(method, url, headers, body):
+            del method, body
+            seen.append(int(headers["EXN-TIMESTAMP"]))
+            date = format_datetime(server, usegmt=True)
+            if "access-point" in url:
+                return 200, {"access_point": "https://ap.example"}, {"Date": date}
+            return 200, {"ok": True}, {"Date": date}
+
+        mono = [0]
+
+        def sleep(seconds):
+            mono[0] += int(seconds * 1000) + 1
+
+        client = ExnessClient(
+            {"EXN_API_KEY": "test-key", "EXN_ACCOUNT_ID": "100",
+             "EXN_DISCOVERY_BASE_URL": "https://gateway.example"},
+            caller=caller, sign=lambda data: b"sig",
+            now_ms=lambda: int(local.timestamp() * 1000),
+            sleep=sleep, clock=lambda: local, monotonic_ms=lambda: mono[0])
+        client.discover()
+        client.get_json("/v1/configuration/accounts/100/account")
+        local_ms = int(local.timestamp() * 1000)
+        self.assertLess(abs(seen[-1] - local_ms), 5_000)
+        self.assertEqual(client._clock_offset_ms, 0)
 
     def test_candle_query_is_signed_exactly_as_the_url_transmits_it(self):
         seen = []
@@ -279,6 +309,58 @@ class SwingRiskAndGuardTests(unittest.TestCase):
         bars = [_Bar("100", high="101", low="99") for _ in range(21)]
         self.assertEqual(atr(bars), Decimal("2"))
 
+    def test_rejected_open_does_not_lock_the_ny_week(self):
+        bars = _long_entry_bars()
+        broker = _EntryBroker(status="REJECTED", broker_ref="op-reject")
+        at = datetime(2026, 12, 18, 18, 5, tzinfo=NY)
+        first = maybe_enter(ENV2, broker, [bar.close for bar in bars], "2026-12-18",
+                            equity=Decimal("30000"), now=at, bars=bars)
+        self.assertEqual(first["status"], "REJECTED")
+        self.assertIsNone(broker.flag_store.get_flag("swing_state"))
+        self.assertIsNone(broker.flag_store.get_flag("swing_ticket"))
+        broker.status = "UNKNOWN"
+        broker.broker_ref = "op-later"
+        second = maybe_enter(ENV2, broker, [bar.close for bar in bars], "2026-12-18",
+                             equity=Decimal("30000"), now=at, bars=bars)
+        self.assertEqual(second["status"], "UNKNOWN")
+        saved = json.loads(broker.flag_store.get_flag("swing_state"))
+        self.assertEqual(saved["week"], "2026-12-13")
+        self.assertEqual(broker.flag_store.get_flag("swing_ticket"), "845999")
+
+    def test_swing_ticket_syncs_to_the_live_book_ticket_when_comment_is_empty(self):
+        broker = _EntryBroker(status="UNKNOWN", broker_ref="op-77")
+        broker.flag_store.set_flag("swing_state", json.dumps({"side": "LONG", "week": "2026-12-13"}))
+        broker.flag_store.set_flag("swing_ticket", "op-77")
+        broker._open = [Position(
+            "845999", "CADJPY", "LONG", Decimal("0.10"), Decimal("110"),
+            comment="", opened_at=datetime(2026, 12, 18, 23, 5, tzinfo=timezone.utc))]
+        self.assertEqual(sync_swing_ticket(broker), "845999")
+        self.assertEqual(broker.flag_store.get_flag("swing_ticket"), "845999")
+        saved = json.loads(broker.flag_store.get_flag("swing_state"))
+        self.assertEqual(saved["ticket"], "845999")
+        row = broker._open[0]
+        self.assertTrue(is_swing_position(row, ENV2, tickets=("845999",)))
+
+    def test_one_entry_per_ny_week_blocks_a_second_and_allows_the_next_week(self):
+        bars = _long_entry_bars()
+        broker = _EntryBroker(status="UNKNOWN", broker_ref="op-week")
+        friday = datetime(2026, 12, 18, 18, 5, tzinfo=NY)
+        first = maybe_enter(ENV2, broker, [bar.close for bar in bars], "2026-12-18",
+                            equity=Decimal("30000"), now=friday, bars=bars)
+        self.assertEqual(first["status"], "UNKNOWN")
+        broker._open = []
+        again = maybe_enter(ENV2, broker, [bar.close for bar in bars], "2026-12-18",
+                            equity=Decimal("30000"), now=friday, bars=bars)
+        self.assertEqual(again["status"], "week_limit")
+        self.assertEqual(len(broker.opened), 1)
+        monday = datetime(2026, 12, 21, 18, 5, tzinfo=NY)
+        nxt = maybe_enter(ENV2, broker, [bar.close for bar in bars], "2026-12-21",
+                          equity=Decimal("30000"), now=monday, bars=bars)
+        self.assertEqual(nxt["status"], "UNKNOWN")
+        self.assertEqual(len(broker.opened), 2)
+        saved = json.loads(broker.flag_store.get_flag("swing_state"))
+        self.assertEqual(saved["week"], "2026-12-20")
+
 
 class PolishTests(unittest.TestCase):
     def test_normal_orphan_adoption_does_not_alert_ack_adopted(self):
@@ -362,6 +444,30 @@ def _flat_bars(count, price):
     start = datetime(2026, 8, 1, 17, 0, tzinfo=NY)
     return [_Bar(price, high=price + 1, low=price - 1, open_time=start + timedelta(days=i))
             for i in range(count)]
+
+
+def _long_entry_bars():
+    start = datetime(2026, 8, 1, 17, 0, tzinfo=NY)
+    closes = [Decimal(100 + i) for i in range(110)]
+    closes += [closes[-1] - Decimal(3), closes[-1] - Decimal(6)]
+    return [_Bar(close, high=close + 1, low=close - 1, open_time=start + timedelta(days=i))
+            for i, close in enumerate(closes)]
+
+
+class _EntryBroker(_SwingBroker):
+    def __init__(self, status="UNKNOWN", broker_ref="op-77"):
+        super().__init__()
+        self._open = []
+        self.status = status
+        self.broker_ref = broker_ref
+
+    def open_market(self, **kwargs):
+        self.opened.append(kwargs)
+        if self.status != "REJECTED":
+            self._open = [Position(
+                "845999", "CADJPY", kwargs["side"], kwargs["quantity"], kwargs["entry"],
+                comment="", opened_at=datetime(2026, 12, 18, 23, 5, tzinfo=timezone.utc))]
+        return type("R", (), {"status": self.status, "broker_ref": self.broker_ref})()
 
 
 if __name__ == "__main__":

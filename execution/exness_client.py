@@ -300,7 +300,12 @@ class ExnessClient:
             server = server.replace(tzinfo=timezone.utc)
         server_ms = int(server.timestamp() * 1000)
         local_ms = int(self._now_ms())
-        self._clock_offset_ms = server_ms - local_ms
+        offset = server_ms - local_ms
+        # A cached or stale Date must not move every later signature. ±30 s covers
+        # ordinary skew; anything larger is ignored and the previous offset stays.
+        if abs(offset) > 30_000:
+            return
+        self._clock_offset_ms = offset
 
     def _mark_done(self, operation):
         """Move this call's window stamp from the send time to the response time.

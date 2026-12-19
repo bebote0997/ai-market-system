@@ -189,6 +189,35 @@ def _write_state(broker, state):
         pass
 
 
+def sync_swing_ticket(broker):
+    """Store the live CADJPY position ticket. ``broker_ref`` is an operation id, not that ticket.
+
+    A single CADJPY row is enough, including when the snapshot comment is empty.
+    Zero rows or two rows leave the stored ticket unchanged.
+    """
+    try:
+        opens = list(broker.open_trades())
+    except Exception:  # noqa: BLE001
+        return None
+    held = [row for row in opens if str(getattr(row, "symbol", "") or "").upper() == "CADJPY"]
+    if len(held) != 1:
+        return None
+    ticket = getattr(held[0], "ticket", None)
+    if ticket is None or str(ticket).strip() == "":
+        return None
+    ticket = str(ticket).strip()
+    state = _read_state(broker)
+    state["ticket"] = ticket
+    _write_state(broker, state)
+    return ticket
+
+
+def _order_kept(opened):
+    """True when the order was accepted or left unconfirmed. A reject does not count."""
+    status = str(getattr(opened, "status", None) or "").upper()
+    return status in ("ACCEPTED", "UNKNOWN")
+
+
 def _bars_of(broker, bars):
     if bars:
         return list(bars)
@@ -205,6 +234,7 @@ def maybe_exit(env, broker, bars, now):
     """Close a swing on the EMA(5) rule or after 10 D1 bars. Flag off sends nothing."""
     if not swing_enabled(env):
         return {"status": "off"}
+    sync_swing_ticket(broker)
     if in_rollover(now):
         return {"status": "rollover"}
     if now.astimezone(NY).time() < time(18, 0):
@@ -249,6 +279,7 @@ def maybe_enter(env, broker, closes, day, *, equity=None, now=None, bars=None):
     """Open at most one CADJPY swing. Flag off returns immediately and sends nothing."""
     if not swing_enabled(env):
         return {"status": "off"}
+    sync_swing_ticket(broker)
     at = now
     if at is None:
         clock = getattr(broker, "_now", None)
@@ -301,8 +332,10 @@ def maybe_enter(env, broker, closes, day, *, equity=None, now=None, bars=None):
     opened = broker.open_market(symbol="CADJPY", side=side, quantity=lots, entry=entry, stop=stop,
                                 client_id=swing_comment(day), source_run_id="swing",
                                 risk_fraction=SWING_RISK)
-    ticket = getattr(opened, "broker_ref", None)
-    saved = {"side": side, "bars_held": 0, "week": ny_week(at) if at is not None else day,
-             "ticket": None if ticket is None else str(ticket)}
+    status = getattr(opened, "status", None)
+    if not _order_kept(opened):
+        return {"status": status or "REJECTED", "side": side, "lots": lots}
+    saved = {"side": side, "bars_held": 0, "week": ny_week(at) if at is not None else day}
     _write_state(broker, saved)
-    return {"status": getattr(opened, "status", None) or "sent", "side": side, "lots": lots}
+    sync_swing_ticket(broker)
+    return {"status": status or "sent", "side": side, "lots": lots}
