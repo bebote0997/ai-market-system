@@ -420,6 +420,14 @@ def fix_book_count(state, positions, linked, at, asked=()):
             start = datetime.combine(local.date(), time(16, 0), tzinfo=LONDON)
             in_window = start <= local < start + FIX_TOLERANCE
         if (in_window and (near_flag or by_link)) or (opened is None and by_link):
+            # When the flag stored a volume, a different lot size is a different ticket.
+            # A missing flag volume cannot invent a size; the window and the link still match.
+            wanted = _as_decimal(state.get("volume"))
+            if wanted is not None:
+                raw = row.get("volume") if isinstance(row, dict) else getattr(row, "volume", None)
+                have = raw if isinstance(raw, Decimal) else _as_decimal(raw)
+                if not volumes_match(wanted, have):
+                    continue
             matches.append(row)
     return matches
 
@@ -1155,7 +1163,7 @@ class SessionCombo:
                 _log("PROTECTION_VERIFIED", symbol=state.get("symbol"), ticket=ticket, status="UNKNOWN")
             else:
                 self._high_alert("EXNESS_PROTECTION_UNKNOWN", "replace_unknown", state.get("symbol"), ticket)
-                return
+                # Keep going: ``protection_after`` is what lets ``_protect_followup`` retry and close.
         if status != "REJECTED":
             if fix and target is not None:
                 state["sltp_target"] = format(target, "f")
@@ -1176,8 +1184,17 @@ class SessionCombo:
     def _remember_sltp(self, state, ticket):
         self._sltp_sent.add(ticket)
         state["sltp_sent"] = ticket
-        if state.get("protection_after") is None and isinstance(state.get("opened_at"), datetime):
-            state["protection_after"] = state["opened_at"]
+        if state.get("protection_after") is None:
+            opened = state.get("opened_at")
+            if isinstance(opened, datetime):
+                state["protection_after"] = opened
+            else:
+                clock = getattr(self._broker, "_now", None)
+                if callable(clock):
+                    try:
+                        state["protection_after"] = clock()
+                    except Exception:  # noqa: BLE001 - a missing clock leaves the follow-up idle
+                        pass
         try:
             self._store.set_flag(f"sltp_sent_{ticket}", "1")
         except Exception:  # noqa: BLE001 - the leg flag still carries sltp_sent
@@ -1227,6 +1244,13 @@ class SessionCombo:
             return
         self._orphan_alerted.add(token)
         self._high_alert("EXNESS_ACK_ADOPTED", "ack_unconfirmed", symbol, ticket)
+
+    def _note_orphan_adopted(self, state, row):
+        """A normal orphan adoption. This is not an ``ack_unconfirmed`` recovery."""
+        ticket = getattr(row, "ticket", None) if row is not None else state.get("position_id")
+        symbol = state.get("symbol") or getattr(row, "symbol", None)
+        side = state.get("side") or getattr(row, "side", None)
+        _log("ORPHAN_ADOPTED", ticket=ticket, symbol=symbol, side=side)
 
     def _protection_on_book(self, ticket):
         """True when a fresh book read shows a stop on ``ticket``. A failed read is not a verification."""
@@ -1555,7 +1579,7 @@ class SessionCombo:
             if day is not None:
                 state["exit_at"] = datetime.combine(day, time(11, 0), tzinfo=NY)
         self._log_fix_entry(state)
-        self._note_ack_adopted(state, row)
+        self._note_orphan_adopted(state, row)
         try:
             self._ensure_protection(state, row)
         except Exception:  # noqa: BLE001

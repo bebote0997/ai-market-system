@@ -60,15 +60,19 @@ def _maybe_swing(env, broker, now):
     from execution.account2_controls import swing_enabled
     if not swing_enabled(env):
         return {"status": "off"}
-    from execution.cadjpy_swing import maybe_enter
-    closes = ()
-    reader = getattr(broker, "daily_closes", None)
+    from execution.cadjpy_swing import maybe_enter, maybe_exit
+    bars = ()
+    reader = getattr(broker, "daily_bars", None) or getattr(broker, "daily_closes", None)
     if callable(reader):
         try:
-            closes = reader("CADJPY") or ()
+            bars = reader("CADJPY") or ()
         except Exception as exc:  # noqa: BLE001
             LOG.warning("component=cuenta2 event=SWING_BARS_FAILED error_type=%s", type(exc).__name__)
             return {"status": "no_data"}
+    try:
+        maybe_exit(env, broker, bars, now)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("component=cuenta2 event=SWING_EXIT_FAILED error_type=%s", type(exc).__name__)
     equity = None
     try:
         book = broker._read()
@@ -76,8 +80,9 @@ def _maybe_swing(env, broker, now):
     except Exception:  # noqa: BLE001
         equity = None
     day = now.date().isoformat() if hasattr(now, "date") else "unknown"
+    closes = tuple(getattr(bar, "close", bar) for bar in bars)
     try:
-        return maybe_enter(env, broker, closes, day, equity=equity)
+        return maybe_enter(env, broker, closes, day, equity=equity, now=now, bars=bars)
     except Exception as exc:  # noqa: BLE001
         LOG.warning("component=cuenta2 event=SWING_FAILED error_type=%s", type(exc).__name__)
         return {"status": "failed"}

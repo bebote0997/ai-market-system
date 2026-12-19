@@ -42,6 +42,16 @@ ALLOWED = ("EURUSD", "GBPUSD", "USDJPY")
 def _allowed_for(env):
     from execution.account2_controls import allowed_symbols
     return allowed_symbols(env)
+
+
+def _session_bar(rows, opened, symbol):
+    """One D1 bar from the M5 rows of a 17:00 NY session. None when the session is empty."""
+    if not rows:
+        return None
+    from execution.session_combo import M5Bar
+    high = max(row.high for row in rows)
+    low = min(row.low for row in rows)
+    return M5Bar(opened, rows[0].open, high, low, rows[-1].close, symbol)
 _SECRET_ENV = ("EXN_PRIVATE_KEY", "EXN_API_KEY", "OANDA_PRACTICE_TOKEN", "OANDA_LIVE_TOKEN")
 
 
@@ -344,26 +354,72 @@ class ExnessBroker:
 
     def daily_closes(self, symbol="CADJPY", count=160):
         """Closed D1 bid closes, oldest first. Empty when the read fails. No order is sent."""
-        from execution.exness_m5 import candle_request_path, parse_candle_payload
+        closes = []
+        for bar in self.daily_bars(symbol, count):
+            closes.append(getattr(bar, "close", bar))
+        return tuple(closes)
+
+    def daily_bars(self, symbol="CADJPY", count=160):
+        """Closed D1 OHLC, oldest first. Empty when the read fails. No order is sent.
+
+        Live bars are built from M5 and aligned to 17:00 America/New_York. A fake
+        transport may supply ``daily_bars`` directly.
+        """
         if symbol not in self._allowed():
             return ()
+        getter = getattr(self._transport, "daily_bars", None)
         client = getattr(self._transport, "_client", None)
         if client is None:
-            getter = getattr(self._transport, "daily_closes", None)
-            return tuple(getter(symbol) or ()) if callable(getter) else ()
-        end = self._now().astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            if callable(getter):
+                return tuple(getter(symbol) or ())
+            closes = getattr(self._transport, "daily_closes", None)
+            if callable(closes):
+                return tuple(closes(symbol) or ())
+            return ()
+        return self._ny_daily_bars(client, symbol, count)
+
+    def _ny_daily_bars(self, client, symbol, count):
+        """Aggregate M5 into closed 17:00–17:00 NY sessions."""
+        from execution.cadjpy_swing import NY
+        from execution.exness_m5 import candle_request_path, candle_spans, parse_candle_payload
+        end = self._now().astimezone(timezone.utc)
         start = end - timedelta(days=count + 5)
-        path = candle_request_path(client.account_id, symbol, start, end, "D1")
-        try:
-            payload = client.get_json(path)
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("component=exness event=D1_GAP symbol=%s error_type=%s detail=%s",
-                        symbol, type(exc).__name__, safe_detail(exc))
-            return ()
-        parsed, reason = parse_candle_payload(payload, symbol)
-        if reason or not parsed:
-            return ()
-        return tuple(bar.close for bar in parsed)
+        found = []
+        for span_start, span_end in candle_spans(start, end):
+            path = candle_request_path(client.account_id, symbol, span_start, span_end, "M5")
+            try:
+                payload = client.get_json(path)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("component=exness event=D1_GAP symbol=%s error_type=%s detail=%s",
+                            symbol, type(exc).__name__, safe_detail(exc))
+                return ()
+            parsed, reason = parse_candle_payload(payload, symbol)
+            if reason:
+                return ()
+            found.extend(parsed)
+        found.sort(key=lambda bar: bar.open_time)
+        sessions = []
+        current = None
+        bucket = []
+        for bar in found:
+            local = bar.open_time.astimezone(NY)
+            session = local.replace(hour=17, minute=0, second=0, microsecond=0)
+            if local < session:
+                session = session - timedelta(days=1)
+            if current is None:
+                current = session
+            if session != current:
+                built = _session_bar(bucket, current, symbol)
+                if built is not None:
+                    sessions.append(built)
+                bucket = []
+                current = session
+            bucket.append(bar)
+        if current is not None and self._now().astimezone(NY) >= current + timedelta(days=1):
+            built = _session_bar(bucket, current, symbol)
+            if built is not None:
+                sessions.append(built)
+        return tuple(sessions[-count:])
 
     def evaluate_brakes(self, now=None):
         now = self._now() if now is None else now

@@ -47,13 +47,26 @@ def combo_comment(text):
     return False
 
 
-def explicit_non_combo(row):
+def explicit_non_combo(row, env=None, swing_tickets=()):
     """True when the comment names something other than a combo client id.
 
     A blank comment is not this exclusion: the 10 Dec fill had none.
     A truncated ``combo-f`` / ``combo-fi`` stays eligible for a symbol, side,
     volume and time match. ``desk-note``, ``manual`` and ``other-desk`` stay out.
+    CADJPY is never a combo orphan: the combo symbols are USDJPY, GBPUSD and EURUSD.
+    A tracked swing ticket stays out even when the snapshot comment is empty.
     """
+    ticket = position_ticket(row)
+    tracked = {str(item) for item in swing_tickets or () if item}
+    if ticket and ticket in tracked:
+        return True
+    symbol = str(row_field(row, "symbol") or "").upper()
+    if symbol == "CADJPY":
+        return True
+    if env is not None:
+        from execution.account2_controls import swing_enabled
+        if swing_enabled(env) and symbol == "CADJPY":
+            return True
     text = str(row_field(row, "comment") or "").strip()
     if not text:
         return False

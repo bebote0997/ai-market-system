@@ -43,6 +43,22 @@ def is_swing_comment(comment):
     return str(comment or "").startswith(SWING_PREFIX)
 
 
+SWING_TICKET_FLAG = "swing_ticket"
+
+
+def is_swing_position(row, env, tickets=()):
+    """True for a CADJPY swing, including a snapshot whose comment is empty."""
+    comment = getattr(row, "comment", None) if not isinstance(row, dict) else row.get("comment")
+    if is_swing_comment(comment):
+        return True
+    ticket = getattr(row, "ticket", None) if not isinstance(row, dict) else row.get("ticket")
+    tracked = {str(item) for item in tickets or () if item}
+    if ticket is not None and str(ticket) in tracked:
+        return True
+    symbol = getattr(row, "symbol", None) if not isinstance(row, dict) else row.get("symbol")
+    return swing_enabled(env) and str(symbol or "").upper() == "CADJPY"
+
+
 def strategy_of(comment, symbol=None):
     text = str(comment or "")
     if text.startswith(SWING_PREFIX) or str(symbol or "").upper() == "CADJPY":
@@ -126,15 +142,16 @@ def entry_block(env, positions, *, strategy, symbol, side, new_risk, equity, con
 
 
 def _cash_risk(row, contract, profit_rate):
+    """Cash risk in the same unit as equity. Missing contract or profit rate is unread."""
     raw = position_risk(row, Decimal(1))
-    if raw is None:
+    if raw is None or contract is None or profit_rate is None:
         return None
-    factor = Decimal(1)
-    if contract is not None and profit_rate is not None:
-        try:
-            factor = Decimal(contract) * Decimal(profit_rate)
-        except Exception:  # noqa: BLE001
-            return None
+    try:
+        factor = Decimal(contract) * Decimal(profit_rate)
+    except Exception:  # noqa: BLE001
+        return None
+    if factor <= 0 or not factor.is_finite():
+        return None
     return raw * factor
 
 

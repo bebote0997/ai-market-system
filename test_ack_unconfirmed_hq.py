@@ -129,7 +129,7 @@ class AckUnconfirmedHqTests(unittest.TestCase):
         fake.push_tick(Decimal("1.27406"), Decimal("1.27416"), at, symbol="GBPUSD")
         fake.set_flag(fix_key(at.date()), json.dumps({
             "status": "submitted", "exited": False, "symbol": "GBPUSD", "side": "LONG",
-            "client_id": "combo-fix-2026-12-16-GBPUSD", "volume": "0.10", "position_id": None,
+            "client_id": "combo-fix-2026-12-16-GBPUSD", "volume": "0.97", "position_id": None,
             "opened_at": at.isoformat(), "exit_at": (at + FIX_HOLD).isoformat()}))
         fake.positions = [Position(
             "845182", "GBPUSD", "LONG", Decimal("0.97"), Decimal("1.27416"),

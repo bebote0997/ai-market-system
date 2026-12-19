@@ -99,9 +99,15 @@ class ExnessSession:
         def handshake():
             point = client.discover()
             path = stream.handshake_path(client.account_id)
-            return ws_url(point, path), client.signed_headers("GET", path)
+            return ws_url(point, path), path
 
-        self._runner = LiveTickRunner(stream, connect_ticks, handshake, clock=self._clock)
+        def connect(url, path):
+            # Sign immediately before the socket opens. A timestamp taken before connect can
+            # age out of the server window and come back AUTH_INVALID_SIGNATURE.
+            headers = path if isinstance(path, dict) else client.signed_headers("GET", path)
+            return connect_ticks(url, headers)
+
+        self._runner = LiveTickRunner(stream, connect, handshake, clock=self._clock)
         self._runner.start()
 
     def _history(self, at):
@@ -451,10 +457,18 @@ class ExnessSession:
                 self._run_combo(at, bars)
                 return {"_": "quote_stale"}
             results = {}
-            from execution.account2_controls import is_swing_comment, swing_enabled
+            from execution.account2_controls import SWING_TICKET_FLAG, is_swing_position, swing_enabled
             keep_swing = swing_enabled(self._env)
+            tickets = ()
+            if keep_swing:
+                try:
+                    stored = self.broker.flag_store.get_flag(SWING_TICKET_FLAG)
+                except Exception:  # noqa: BLE001
+                    stored = None
+                if stored:
+                    tickets = (str(stored),)
             for position in self.broker.open_trades():
-                if keep_swing and is_swing_comment(getattr(position, "comment", "")):
+                if keep_swing and is_swing_position(position, self._env, tickets):
                     continue
                 closed = self.broker.close_market(position.ticket, reason=brake.reason or "friday_close",
                                                    client_id=f"flatten-{position.ticket}")

@@ -2,6 +2,8 @@
 
 **Estado:** STARTED 2026-10-14 08:29 ET (DEC-13.1, opción B).
 
+2026-12-19, auditoría HQ del borrador #142 (sin merge ni deploy): un replace de protección en `UNKNOWN` deja `protection_after` y el seguimiento puede cerrar. La firma Exness sigue el `Date` del servidor y manda las cabeceras `EXN-*` sin retitular. El swing CADJPY, apagado salvo `1`, sale por EMA(5) o 10 velas y no se aplana con comentario vacío. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+
 2026-12-12, A-7 v2 (borrador, sin merge ni deploy): `runtime/paper_contracts.py` queda byte-idéntico a `main`. La pausa de símbolo sigue en el ciclo Exness. El preflight Exness no exige cuenta PAPER. Sin cambio de estrategia, frenos, env ni `render.yaml`.
 
 2026-12-12, A-7 (borrador, sin merge ni deploy): inventario de dependencias PAPER en `docs/a7_paper_removal_inventory.md`. Con el broker Exness el ciclo no carga el motor PAPER. El nombre del servicio en `render.yaml` no se toca. Sin cambio de estrategia, frenos ni env.

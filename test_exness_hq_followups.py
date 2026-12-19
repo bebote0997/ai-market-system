@@ -95,7 +95,10 @@ class NetworkDetailTests(unittest.TestCase):
                 del request, timeout
                 raise URLError(cause)
 
-        with patch("execution.exness_live.urllib.request.build_opener", return_value=Boom()):
+        def boom(*_args, **_kwargs):
+            raise ConnectionResetError("reset by 203.0.113.5 " + host)
+
+        with patch("execution.exness_live.http.client.HTTPSConnection", side_effect=boom):
             with self.assertRaises(RuntimeError) as caught:
                 urllib_caller("GET", host, {"EXN-API-KEY": "super-secret-key"}, b"")
         text = str(caught.exception)

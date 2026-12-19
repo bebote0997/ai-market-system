@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-19 — auditoría HQ del borrador #142
+
+- `PROTECTION_REPLACE` en `UNKNOWN` sin stop ya no vuelve antes de guardar `protection_after`. El seguimiento reintenta y, si el stop sigue ausente, cierra por `protection_missing`.
+- La firma Exness alinea `EXN-TIMESTAMP` con el `Date` de la respuesta, no repite ni atrasa el timestamp, y el transporte manda `EXN-API-KEY` y el resto sin retitular. El socket de ticks firma justo antes de conectar. La query firmada es la misma que viaja en la URL.
+- Swing CADJPY: RSI(2) de Wilder, EMA(100), salida por EMA(5) o 10 velas D1, stop 3×ATR(20), riesgo 0,25%, una entrada por semana NY, nada entre 16:55 y 18:00 NY. Los topes 2% y 1,5% pasan contrato y profit rate. Un CADJPY con comentario vacío no se aplana ni entra como huérfano.
+- `EXNESS_ACK_ADOPTED` solo cuando la pata venía de `ack_unconfirmed`. El cierre de respaldo del Fix exige el volumen guardado.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`. Los módulos PAPER/OANDA siguen en el repo.
+
 ## 2026-12-19 — paquete del fin de semana sobre el borrador #142
 
 - Un `ack_unconfirmed` con ticket vivo y comentario vacío se liga con `ACK_ADOPTED` y alerta `EXNESS_ACK_ADOPTED`. El Fix tiene respaldo de libro, como Londres. `PROTECTION_REPLACE` en `UNKNOWN` relee el stop en el libro.
