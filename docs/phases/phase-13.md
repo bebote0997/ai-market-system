@@ -2,7 +2,7 @@
 
 **Estado:** STARTED 2026-10-14 08:29 ET (DEC-13.1, opción B).
 
-2026-12-21, swing CADJPY de la cuenta 2 (borrador, sin merge ni deploy): las velas D1 de CADJPY se parsean sin `ValueError`. El session combo no incorpora CADJPY. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+2026-12-21, swing CADJPY de la cuenta 2 (borrador, sin merge ni deploy): las velas D1 de CADJPY se parsean sin `ValueError`. El session combo no incorpora CADJPY. `AI_FLOOR_LAUNCH_RESET_TOKEN_2` reinicia solo el estado de la cuenta 2, una vez, con equity vivo positivo. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 
 2026-12-19, rango de deals de `LIVE_HISTORY` (borrador, sin merge ni deploy): el GET compartido recorta `to` a ahora y parte un lookback más largo que el tope de Exness. El sábado 19 dic el pedido crudo devolvía `REQUEST_INVALID_TIME_RANGE`. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 

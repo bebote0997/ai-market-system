@@ -1,6 +1,6 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-12-21 (rama `cursor/cadjpy-daily-bars-326f`, borrador, sin merge ni deploy). `daily_bars("CADJPY")` ya no levanta `ValueError` al parsear velas Exness: `M5Bar` acepta CADJPY para el swing D1 de la cuenta 2. `PIP` del session combo sigue en USDJPY, EURUSD y GBPUSD. Un símbolo no soportado sigue rechazado. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+_Última actualización: 2026-12-21 (rama `cursor/cadjpy-daily-bars-326f`, borrador, sin merge ni deploy). `daily_bars("CADJPY")` ya no levanta `ValueError` al parsear velas Exness: `M5Bar` acepta CADJPY para el swing D1 de la cuenta 2. `PIP` del session combo sigue en USDJPY, EURUSD y GBPUSD. Un símbolo no soportado sigue rechazado. `AI_FLOOR_LAUNCH_RESET_TOKEN_2` reinicia solo la cuenta 2, una vez, si el equity vivo es positivo; el token de la cuenta 1 no entra en ese proceso. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 
 _Anterior: 2026-12-19 (rama `cursor/dashboard-visual-polish-63c2`, borrador, sin merge ni deploy). El refresco vivo no pisa «sin datos» cuando el P/L por deals está incompleto. El respaldo equity − inicio resta transferencias. El P/L flotante separa USC y USD, y Estadísticas clave no parte `n` en móvil. El panel sigue con contraste alto, sans-serif, fechas por defecto y el selector de cuentas. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 

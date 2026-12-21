@@ -211,6 +211,12 @@ def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
     env = os.environ if environ is None else environ
     if env.get("AI_FLOOR_ACCOUNT_ROLE") != "cuenta2":
         raise RuntimeError("cuenta2 runner")
+    try:  # Opt-in Account 2 launch reset. Unset token: no-op. Never touches Account 1.
+        from execution.launch_reset import apply_launch_reset
+        apply_launch_reset(env)
+    except Exception:  # noqa: BLE001 - the reset must not take the account down
+        logging.getLogger("ai_floor.launch_reset").warning(
+            "component=launch_reset event=RESET_ABORTED reason=startup_error")
     stop = False
 
     def _stop(signum, _frame):
