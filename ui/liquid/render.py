@@ -247,9 +247,20 @@ def _value(text):
     return _e(raw)
 
 
+def _kpi_minor(item):
+    """USD equivalent once. Drop it when the main figure already carries that amount."""
+    minor = item.get("minor") if isinstance(item, dict) else ""
+    if not minor:
+        return ""
+    main = str(item.get("main") or item.get("text") or "")
+    if str(minor) in main:
+        return ""
+    return f'<div class="minor">{_e(minor)}</div>'
+
+
 def _kpi(label, item, key=""):
     tone = item.get("tone") if item.get("tone") in ("pos", "neg") else ""
-    minor = f'<div class="minor">{_e(item.get("minor"))}</div>' if item.get("minor") else ""
+    minor = _kpi_minor(item)
     note = f'<div class="hint">{_e(item["note"])}</div>' if item.get("note") else ""
     marker = f' data-kpi="{_e(key)}"' if key else ""
     bind = f' data-bind="kpi.{_e(key)}"' if key else ""
@@ -663,7 +674,9 @@ def _positions_body(view):
 
 def _positions_page(view, chart_symbol=None, chart_tf=None):
     block = view["positions"]
-    head = (f'<div class="kpis three">{_kpi("P/L flotante", {"text": block["floating"], "main": block["floating"], "sub": "Suma de las abiertas", "tone": block["floating_tone"], "minor": ""}, "positions-floating")}'
+    floating = str(block.get("floating") or "")
+    float_main, float_minor = floating.split(" · ", 1) if " · " in floating else (floating, "")
+    head = (f'<div class="kpis three">{_kpi("P/L flotante", {"text": floating, "main": float_main, "sub": "Suma de las abiertas", "tone": block["floating_tone"], "minor": float_minor}, "positions-floating")}'
             f'{_kpi("Operaciones activas", {"text": view["active"], "main": view["active"], "sub": "Libro del panel", "tone": "", "minor": ""}, "active")}</div>')
     return head + _live_chart_card(view, chart_symbol, chart_tf) + _live_slot("positions", view, _positions_body(view))
 
@@ -678,14 +691,12 @@ def _cycle_stats(view):
     count = stats.get("count")
     if count in (None, "", "0", MISSING):
         return ""
-    warn = ""
-    if stats.get("sample_warning"):
-        warn = f'<p class="hint sample">{_e(stats["sample_warning"])}</p>'
+    sample = f'<span class="sample-inline">{_e(stats["sample_warning"])}</span>' if stats.get("sample_warning") else ""
     return (f'<div class="stats cycle-stats" data-n="{_e(count)}">'
             f'{_stat("Tasa de acierto", stats.get("win_pct"))}'
             f'{_stat("Profit factor", stats.get("profit_factor"))}'
             f'{_stat("Expectativa", stats.get("expectancy_r"))}'
-            f'{_stat("n", count)}{warn}</div>')
+            f'<div class="stat stat-n"><span>n</span><b>{_e(count)}</b>{sample}</div></div>')
 
 
 def _summary_table(headers, rows, cells):
@@ -734,6 +745,23 @@ def _live_history_cards(view):
     return f'{_journal_card(view)}{_months_card(view)}{_reconcile_note(view)}'
 
 
+def _history_inputs(view):
+    """ISO dates for Desde / Hasta. Empty strings stay empty only when the clock is missing."""
+    desde = view.get("history_from") if isinstance(view, dict) else None
+    hasta = view.get("history_to") if isinstance(view, dict) else None
+    if isinstance(desde, str) and isinstance(hasta, str) and desde and hasta:
+        return _e(desde), _e(hasta)
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    raw = view.get("now_epoch") if isinstance(view, dict) else None
+    try:
+        now = datetime.fromtimestamp(int(raw), timezone.utc)
+    except (TypeError, ValueError, OSError):
+        now = datetime.now(timezone.utc)
+    today = now.astimezone(ZoneInfo("America/New_York")).date()
+    return today.replace(day=1).isoformat(), today.isoformat()
+
+
 def _history_page(view):
     stats = view["history"]["stats"]
     has_curve = view["curve"].get("state") == "ok"
@@ -750,11 +778,12 @@ def _history_page(view):
                f'{_stat("Pérdida total", stats["gross_loss"])}{_stat("Beneficio neto", stats["net"], stats["net_tone"])}</div>')
     clave = (f'{_cycle_stats(view)}<div class="stats">{_stat("Profit factor", stats["profit_factor"])}{_stat("Drawdown máximo", stats["drawdown"])}'
              f'{_stat("Promedio ganancia", stats["avg_win"])}{_stat("Promedio pérdida", stats["avg_loss"])}</div>')
+    desde, hasta = _history_inputs(view)
     return (f'<button type="button" class="back only-mob" data-nav="Inicio">← Historial</button>'
             f'{_kpis(view, ("balance", "equity", "total", "trades"))}'
             f'<article class="card"><h2>Rendimiento</h2><div class="filters">{ranges}</div>'
-            f'<label class="hint">Desde <input type="date" data-from aria-label="Desde"></label> '
-            f'<label class="hint">Hasta <input type="date" data-to aria-label="Hasta"></label>'
+            f'<label class="hint">Desde <input type="date" data-from aria-label="Desde" value="{desde}"></label> '
+            f'<label class="hint">Hasta <input type="date" data-to aria-label="Hasta" value="{hasta}"></label>'
             f'{charts}{custom}</article>'
             f'<article class="card"><h2>Resumen del historial</h2>{resumen}</article>'
             f'<article class="card"><h2>Detalle de operaciones</h2>'
@@ -835,14 +864,17 @@ def _polish_css(view):
         ".aif-polish-mobile,.lg,.shell,.main,.card,.row-cards,.mini,.table-wrap{max-width:100%;min-width:0}"
         ".table-wrap{overflow-x:auto}"
         ".mini,.row-cards,.kv-row{max-width:100%}"
-        ".mini .kv-row b,.kv-row b,.kpi .value{min-width:0;max-width:100%;overflow-wrap:anywhere}"
-        ".kpi .value{white-space:normal}"
+        ".mini .kv-row b,.kv-row b{min-width:0;max-width:100%;overflow-wrap:anywhere}"
+        ".kpi .value{white-space:normal;overflow-wrap:normal;word-break:normal}"
+        ".kpi .value .unit{white-space:nowrap}"
         "table{max-width:100%}"
+        ".main{padding-bottom:calc(128px + env(safe-area-inset-bottom))}"
         "}"
     )
 
 
-def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=None):
+def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=None,
+             account_bar="", account_extra=""):
     """One self-contained panel. ``theme`` is only for a labelled screenshot."""
     chosen = section if section in SECTIONS else "Inicio"
     panels = {"Inicio": _inicio(view), "Posiciones": _positions_page(view, chart_symbol, chart_tf), "Historial": _history_page(view),
@@ -871,7 +903,9 @@ def fragment(view, *, section="Inicio", theme=None, chart_symbol=None, chart_tf=
         f'<header class="desk-head"><div class="brand-row">{_mark("page")}'
         f'{_header_when(view)}</div>'
         f'<div class="tools"><span class="{live}">{_e(view["safety_short"])}</span>'
-        f'</div></header>{body}'
+        f'</div></header>'
+        f'{(f"<div class=\"acct-wrap\">{account_bar}</div>" if account_bar else "")}'
+        f'{account_extra}{body}'
         f'<p class="hint">Solo lectura. Este panel no cierra operaciones ni cambia frenos.</p>'
         f'</div></div><nav class="tabs" aria-label="Secciones">{nav}</nav><script>{_script()}</script>'
         f'{_snap(view)}<script src="{asset_src("lightweight-charts.js")}"></script>'

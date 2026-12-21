@@ -257,11 +257,40 @@ function aifAgedSnapshot(snap, nowMs, receivedAt) {
   function writeTone(selector, value) {
     if (value == null) return;
     var text = String(value);
-    var tone = aifTone(text);
+    var cut = text.indexOf(" · ");
+    var main = cut < 0 ? text : text.slice(0, cut);
+    var minor = cut < 0 ? "" : text.slice(cut + 3);
+    var tone = aifTone(main);
     root().querySelectorAll(selector).forEach(function (node) {
-      if (node.textContent !== text) node.textContent = text;
+      var unit = "";
+      var figure = main;
+      if (main.slice(-4) === " USC") { unit = "USC"; figure = main.slice(0, -4); }
+      else if (main.slice(-4) === " USD") { unit = "USD"; figure = main.slice(0, -4); }
+      if (unit) {
+        node.textContent = "";
+        node.appendChild(document.createTextNode(figure));
+        var span = document.createElement("span");
+        span.className = "unit";
+        span.textContent = unit;
+        node.appendChild(span);
+      } else if (node.textContent !== main) {
+        node.textContent = main;
+      }
       node.classList.remove("pos", "neg", "flat");
       node.classList.add(tone);
+      var card = node.closest ? node.closest(".kpi") : null;
+      var line = card ? card.querySelector(".minor") : null;
+      if (minor) {
+        if (!line && card) {
+          line = document.createElement("div");
+          line.className = "minor";
+          if (node.nextSibling) card.insertBefore(line, node.nextSibling);
+          else card.appendChild(line);
+        }
+        if (line && line.textContent !== minor) line.textContent = minor;
+      } else if (line) {
+        line.textContent = "";
+      }
     });
   }
 

@@ -238,6 +238,7 @@ class LiveHistoryTests(unittest.TestCase):
                 self.account_id = "10001"
                 self.paths = []
                 self.payload = {"items": gbp_deals(), "has_more": False}
+                self._deals_history_limits = (365, 365)
 
             def get_json(self, path):
                 self.paths.append(path)
@@ -386,6 +387,7 @@ class LiveHistoryTests(unittest.TestCase):
                 self.account_id = "10001"
                 self.paths = []
                 self.pages = list(pages)
+                self._deals_history_limits = (365, 365)
 
             def get_json(self, path):
                 self.paths.append(path)

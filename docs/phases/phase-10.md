@@ -1,5 +1,9 @@
 # Fase 10 — Command Center / Display V2
 
+**Adenda 2026-12-19 (presentación, no recertifica):** el panel pinta contraste alto en claro y oscuro, títulos sans-serif, USC/USD una vez por tarjeta, P/L total de respaldo, fechas Desde/Hasta por defecto y el selector de cuentas en la cabecera. El refresco vivo no sustituye un P/L de deals incompleto, y el respaldo equity − inicio resta transferencias. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.
+
+**Adenda 2026-12-19 (lectura de deals, no recertifica):** el GET de `LIVE_HISTORY` respeta el rango y la edad de deals de Exness. Un `to` futuro o un lookback más largo que `history_range_days` se recorta o se parte antes de la petición. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.
+
 **Adenda 2026-12-12 (presentación, no recertifica):** la reconciliación viva de deals queda detrás de `AI_FLOOR_LIVE_HISTORY` exacto `1`. Apagada, el Historial no cambia. Encendida, un cierre huérfano entra con origen «manual/huérfana»; una lectura incompleta no pisa el snapshot anterior; un ticket aún abierto no se lista como cierre. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.
 
 **Adenda 2026-12-02 (presentación, no recertifica):** en Detalle de operaciones, entrada y salida se muestran con 3 decimales si el símbolo contiene JPY y con 5 en el resto (medio hacia arriba). La tabla, la tarjeta móvil, el CSV y las últimas de Inicio leen ese texto. El número guardado no cambia. No cambia el estado CERTIFIED, ni órdenes, ni frenos, ni Render.

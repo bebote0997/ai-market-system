@@ -954,6 +954,82 @@ def _gap(now):
     return CLOSED if _market_closed(now) else MISSING
 
 
+def _history_bounds(flags, now):
+    """Desde / Hasta in New York dates. Cycle start when known, otherwise the month start."""
+    today = now.astimezone(NY).date()
+    start = _aware(flags.get("exness_launch_start")) if isinstance(flags, dict) else None
+    if start is not None:
+        day = start.astimezone(NY).date()
+        if day <= today:
+            return day.isoformat(), today.isoformat()
+    return today.replace(day=1).isoformat(), today.isoformat()
+
+
+def _panel_flags(env):
+    """Stored flags for the live panel. A missing file is an empty map."""
+    try:
+        from ui.exness_present import _flags
+        found = _flags(env if env is not None else {})
+    except Exception:  # noqa: BLE001 - a failed flag read stays empty
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _deals_cycle_blocked(env, flags):
+    """True when deals-based cycle P/L is on and the deals reading cannot be used."""
+    if not flag_is_on(env or {}, CYCLE_PNL_ENV):
+        return False
+    from execution.combo_history import DEALS_INCOMPLETE_FLAG
+    if isinstance(flags, dict) and flags.get(DEALS_INCOMPLETE_FLAG) == "1":
+        return True
+    return cycle_closed_pnl(flags) is None
+
+
+def live_cycle_pl(account, env=None):
+    """Cycle P/L the live snapshot may paint. None means leave the card unchanged.
+
+    Deals mode with an incomplete reading stays empty, matching the first paint.
+    The equity − start fallback subtracts cycle transfers, and only when deals mode is off.
+    """
+    account = account if isinstance(account, dict) else {}
+    env = {} if env is None else env
+    flags = _panel_flags(env)
+    if _deals_cycle_blocked(env, flags):
+        return None
+    cycle = _money(account.get("cycle_pl"))
+    if cycle is not None:
+        return cycle
+    if flag_is_on(env, CYCLE_PNL_ENV):
+        return None
+    equity = _money(account.get("equity_live"))
+    start = _money(account.get("brake_start"))
+    if equity is None or start is None:
+        return None
+    from ui.exness_present import brake_view
+    try:
+        moves = _transfer_amount(brake_view(env, flags).get("cycle_transfers"))
+    except Exception:  # noqa: BLE001 - an unreadable transfer flag counts as zero, same as the brakes
+        moves = Decimal(0)
+    return equity - start - moves
+
+
+def _cycle_pnl_fallback(equity, brakes, cycle_moves, flags, book):
+    """Cycle P/L from equity − brake_start, else closed deals plus floating. None if neither is known."""
+    start = _money((brakes or {}).get("brake_start")) if isinstance(brakes, dict) else None
+    if equity is not None and start is not None:
+        moves = cycle_moves if cycle_moves is not None else Decimal(0)
+        return equity - start - moves
+    closed = cycle_closed_pnl(flags)
+    if closed is None:
+        return None
+    floating = book_floating(book)
+    if floating is None and isinstance(book, dict) and book.get("positions") == []:
+        floating = Decimal(0)
+    if floating is None:
+        return None
+    return closed + floating
+
+
 def _when(stamp):
     parsed = _aware(stamp)
     if parsed is None:
@@ -1264,7 +1340,7 @@ def panel_payload(snap, now, env=None):
     equity = _money(account.get("equity_live"))
     balance = _money(account.get("balance"))
     today = _money(account.get("today_pl"))
-    cycle = _money(account.get("cycle_pl"))
+    cycle = live_cycle_pl(account, env)
     if equity is not None:
         display["equity"] = money_line(equity, currency)
     if balance is not None:
@@ -1401,7 +1477,11 @@ def apply_panel_state(view, raw, now=None, env=None):
     _overlay_money(view, "equity", _money(account.get("equity_live")), currency, signed=False)
     _overlay_money(view, "balance", _money(account.get("balance")), currency, signed=False)
     _overlay_money(view, "today", _money(account.get("today_pl")), currency, signed=True)
-    _overlay_money(view, "total", _money(account.get("cycle_pl")), currency, signed=True)
+    cycle = live_cycle_pl(account, env)
+    if cycle is not None:
+        _overlay_money(view, "total", cycle, currency, signed=True)
+        if isinstance(view.get("kpis"), dict) and isinstance(view["kpis"].get("total"), dict):
+            view["kpis"]["total"]["sub"] = "Desde el inicio del ciclo"
     _overlay_positions(view, snap, currency)
     _mark_desync(view, snap)
     return view
@@ -1839,6 +1919,16 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         total_text, total_tone = _signed(total_amount, currency)
         if total_amount is None:
             total_text, total_tone = _gap(now), ""
+    # Deal-based cycle P/L stays missing when that read is incomplete. Equity − start
+    # is the fallback only on the path that already uses that formula.
+    if total_amount is None and not deal_pnl:
+        equity_now = known
+        if equity_now is None and account.get("kind") != "day" and account.get("balance") is not None:
+            equity_now = account.get("equity")
+        recovered = _cycle_pnl_fallback(equity_now, brakes, cycle_moves, flags, book)
+        if recovered is not None:
+            total_amount = recovered
+            total_text, total_tone = _signed(total_amount, currency)
     # desk_from_book (execution/exness_desk.py) stores current equity at the cycle
     # read time; attach_desk appends those points to ui_snapshots.curve. Prefer the
     # realized series at each close so Rendimiento is not that flat sample.
@@ -1956,6 +2046,7 @@ def build_dashboard(*, env=None, now=None, flags=None, account_reader=None, book
         "title": title, "version": VERSION, "safety": live_badge(env) or OFF_SAFETY,
         "live": armed, "safety_short": "Ejecución real activa" if armed else "Ejecución real desactivada",
         "clock": long_date_et(now), "now_epoch": str(int(now.timestamp())), "currency": currency,
+        "history_from": _history_bounds(flags, now)[0], "history_to": _history_bounds(flags, now)[1],
         "kpis": {
             "balance": _kpi(balance_text, "Saldo de la cuenta" if account.get("balance") is not None else (read_at or _gap(now))),
             "equity": _kpi(equity_text, equity_sub),

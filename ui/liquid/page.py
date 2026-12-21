@@ -87,6 +87,8 @@ html .stApp.aif-nav-open .block-container,
 html .stApp .block-container,
 html [data-testid="stMainBlockContainer"]{
 padding:0 !important;max-width:100% !important}
+.stApp, .stApp h1, .stApp h2, .stApp h3, .stApp p, .stApp button, .stApp input, .stApp label {
+font-family: Inter, "Segoe UI", system-ui, sans-serif !important}
 </style>"""
 
 
