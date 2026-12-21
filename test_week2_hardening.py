@@ -138,6 +138,7 @@ class _History:
         self.paths = []
         self.items = [] if items is None else items
         self.fail = fail
+        self._deals_history_limits = (365, 365)
 
     def get_json(self, path):
         self.paths.append(path)
@@ -346,6 +347,7 @@ class _Pages:
     def __init__(self):
         self.account_id = "99"
         self.n = 0
+        self._deals_history_limits = (365, 365)
 
     def get_json(self, path):
         self.n += 1

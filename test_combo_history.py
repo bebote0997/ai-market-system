@@ -66,6 +66,8 @@ class FakeHistoryClient:
         self.error = error
         self.paths = []
         self.mutated = 0
+        # Existing historial tests keep a single deals GET. Production reads the live cap.
+        self._deals_history_limits = (365, 365)
 
     def get_json(self, path):
         self.paths.append(path)

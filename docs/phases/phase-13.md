@@ -2,6 +2,8 @@
 
 **Estado:** STARTED 2026-10-14 08:29 ET (DEC-13.1, opción B).
 
+2026-12-19, rango de deals de `LIVE_HISTORY` (borrador, sin merge ni deploy): el GET compartido recorta `to` a ahora y parte un lookback más largo que el tope de Exness. El sábado 19 dic el pedido crudo devolvía `REQUEST_INVALID_TIME_RANGE`. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+
 2026-12-19, reauditoría HQ del borrador #142 (sin merge ni deploy): un rechazo no consume la semana del swing, el ticket guardado es el del libro, y un `Date` a más de 30 s no mueve la firma. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 
 2026-12-19, auditoría HQ del borrador #142 (sin merge ni deploy): un replace de protección en `UNKNOWN` deja `protection_after` y el seguimiento puede cerrar. La firma Exness sigue el `Date` del servidor y manda las cabeceras `EXN-*` sin retitular. El swing CADJPY, apagado salvo `1`, sale por EMA(5) o 10 velas y no se aplana con comentario vacío. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
