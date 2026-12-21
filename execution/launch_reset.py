@@ -57,7 +57,23 @@ def state_db_path(env=None):
     return _path(env, "AI_FLOOR_EXNESS_STATE_DB_PATH", "data/runtime/exness_state.db")
 
 
+def _cuenta2(env):
+    try:
+        return str(_env(env).get("AI_FLOOR_ACCOUNT_ROLE") or "") == "cuenta2"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _backup_folder(env):
+    """Account 2 keeps its copies beside its own state file, never in Account 1's ``launch_backups``."""
+    name = "launch_backups_2" if _cuenta2(env) else "launch_backups"
+    return state_db_path(env).parent / name
+
+
 def _sources(env):
+    """Account 2 copies only its own Exness state DB. Account 1 still copies trading, broker and Exness."""
+    if _cuenta2(env):
+        return (("exness", state_db_path(env)),)
     return (
         ("trading", _path(env, "AI_FLOOR_DB_PATH", "data/runtime/trading_floor.db")),
         ("broker", _path(env, "AI_FLOOR_BROKER_STATE_DB_PATH", "data/runtime/broker_state.db")),
@@ -321,7 +337,7 @@ def effective_since(since, env=None):
 def _backup(env, now, token):
     """Copy existing source databases. Returns the backup paths. Raises on any failed copy."""
     from execution.fs_security import private_state_dir, secure_sqlite_files
-    folder = state_db_path(env).parent / "launch_backups"
+    folder = _backup_folder(env)
     private_state_dir(folder)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = now.strftime("%Y%m%dT%H%M%S%fZ")
@@ -407,7 +423,7 @@ def _fresh_equity(env, reader):
 
 def _pending_path(env, token):
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
-    return state_db_path(env).parent / "launch_backups" / f"launch_{digest}.pending"
+    return _backup_folder(env) / f"launch_{digest}.pending"
 
 
 def _load_pending(path):

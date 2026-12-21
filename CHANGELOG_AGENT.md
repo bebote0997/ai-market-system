@@ -1,5 +1,17 @@
 # Agent Changelog
 
+## 2026-12-21 — CADJPY D1 del swing de la cuenta 2
+
+- `daily_bars("CADJPY")` parsea las velas M5 de Exness y arma las sesiones 17:00 NY. `M5Bar` acepta CADJPY; `PIP` sigue en USDJPY, EURUSD y GBPUSD, así el session combo no cambia.
+- Un símbolo fuera de esa lista sigue levantando `ValueError('symbol')`. La cuenta 1, sin el swing, no pide CADJPY.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
+## 2026-12-21 — reinicio de lanzamiento de la cuenta 2
+
+- `AI_FLOOR_LAUNCH_RESET_TOKEN_2` vacío no hace nada. El hijo de la cuenta 2 no recibe el token de la cuenta 1. Con un token nuevo, el arranque de la cuenta 2 lee el equity vivo y, solo si es positivo, copia únicamente su propio fichero de estado.
+- El mismo token no se repite. Un halt dejado por equity 0 o por una base no positiva se levanta. Un halt de pérdida diaria o de drawdown con base positiva se queda. Equity ≤ 0 no guarda el token.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
 ## 2026-12-19 — el refresco vivo no pisa un P/L de ciclo incompleto
 
 - Si `AI_FLOOR_CYCLE_PNL_FROM_DEALS` está en `1` y la lectura de deals está incompleta, `apply_panel_state` y `panel_payload` dejan el P/L total en «sin datos». No lo sustituyen por equity − inicio.
