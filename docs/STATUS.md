@@ -1,6 +1,8 @@
 # STATUS — AI Trading Floor V2
 
-_Última actualización: 2026-12-19 (rama `cursor/dashboard-visual-polish-63c2`, borrador, sin merge ni deploy). El refresco vivo no pisa «sin datos» cuando el P/L por deals está incompleto. El respaldo equity − inicio resta transferencias. El P/L flotante separa USC y USD, y Estadísticas clave no parte `n` en móvil. El panel sigue con contraste alto, sans-serif, fechas por defecto y el selector de cuentas. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+_Última actualización: 2026-12-21 (rama `cursor/cadjpy-daily-bars-326f`, borrador, sin merge ni deploy). `daily_bars("CADJPY")` ya no levanta `ValueError` al parsear velas Exness: `M5Bar` acepta CADJPY para el swing D1 de la cuenta 2. `PIP` del session combo sigue en USDJPY, EURUSD y GBPUSD. Un símbolo no soportado sigue rechazado. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+
+_Anterior: 2026-12-19 (rama `cursor/dashboard-visual-polish-63c2`, borrador, sin merge ni deploy). El refresco vivo no pisa «sin datos» cuando el P/L por deals está incompleto. El respaldo equity − inicio resta transferencias. El P/L flotante separa USC y USD, y Estadísticas clave no parte `n` en móvil. El panel sigue con contraste alto, sans-serif, fechas por defecto y el selector de cuentas. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 
 _Última actualización: 2026-12-19 (rama `cursor/fix-live-history-deals-range-6127`, borrador, sin merge ni deploy). `LIVE_HISTORY` ya no pide a Exness un `from`/`to` fuera de `history_range_days` / `history_age_days`: el GET de deals recorta `to` a ahora, adelanta un `from` demasiado viejo y parte un rango largo. El sábado 19 dic el lookback desde el 4 nov más `to = ahora + 1 h` devolvía `400:3004:REQUEST_INVALID_TIME_RANGE`. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 

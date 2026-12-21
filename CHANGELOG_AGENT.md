@@ -1,5 +1,11 @@
 # Agent Changelog
 
+## 2026-12-21 — CADJPY D1 del swing de la cuenta 2
+
+- `daily_bars("CADJPY")` parsea las velas M5 de Exness y arma las sesiones 17:00 NY. `M5Bar` acepta CADJPY; `PIP` sigue en USDJPY, EURUSD y GBPUSD, así el session combo no cambia.
+- Un símbolo fuera de esa lista sigue levantando `ValueError('symbol')`. La cuenta 1, sin el swing, no pide CADJPY.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`.
+
 ## 2026-12-19 — el refresco vivo no pisa un P/L de ciclo incompleto
 
 - Si `AI_FLOOR_CYCLE_PNL_FROM_DEALS` está en `1` y la lectura de deals está incompleta, `apply_panel_state` y `panel_payload` dejan el P/L total en «sin datos». No lo sustituyen por equity − inicio.

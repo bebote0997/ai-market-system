@@ -62,6 +62,8 @@ FIX_SL_PIPS = Decimal("30")
 FIX_HOLD = timedelta(minutes=30)
 FIX_TOLERANCE = timedelta(minutes=5)
 PIP = {"USDJPY": Decimal("0.01"), "EURUSD": Decimal("0.0001"), "GBPUSD": Decimal("0.0001")}
+# Combo pip math stays on PIP. CADJPY bars are Account 2 D1 only; M5Bar still rejects anything else.
+BAR_SYMBOLS = frozenset(PIP) | {"CADJPY"}
 LONDON_SYMBOL = "USDJPY"
 FIX_SYMBOLS = ("GBPUSD", "EURUSD")
 _FIELDS = ("status", "client_id", "exit_at", "exited", "symbol", "side", "logged_range",
@@ -116,7 +118,7 @@ class M5Bar:
     def __init__(self, open_time, open_, high, low, close, symbol):
         if not _aware(open_time):
             raise ValueError("bar open_time must be timezone-aware")
-        if symbol not in PIP:
+        if symbol not in BAR_SYMBOLS:
             raise ValueError("symbol")
         self.open_time = open_time
         self.open = open_
