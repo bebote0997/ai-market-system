@@ -35,6 +35,9 @@ OPERATION_WINDOW_MS = 1050  # 1 s window plus a margin for clock jitter between 
 # The 2/s operations (candles, snapshot, instruments, limits) get 150 ms of margin for a server clock offset.
 TWO_PER_SECOND_WINDOW_MS = 1150
 MAX_WAIT_STEP_MS = TWO_PER_SECOND_WINDOW_MS  # one sleep never exceeds one window; the slot is re-checked after it
+# A GET may wait out a short local block after HTTP 429. The blocked request was never sent, so this is
+# not a retry of REQUEST_RATE_LIMIT. Orders stay fail-closed and do not wait.
+GET_BLOCK_WAIT_MS = 2000
 _OPERATION_LIMITS = (
     (re.compile(r"^/v1/market-data/accounts/[0-9]+/candles(?:\?|$)"), "candles", 2),
     (re.compile(r"^/v1/trading/accounts/[0-9]+/snapshot(?:\?|$)"), "snapshot", 2),
@@ -232,7 +235,8 @@ class ExnessClient:
         self.gateway = gateway
 
     def _request(self, base, method, path, body=None, idempotency_key=""):
-        state = self._acquire_slot(operation_limit(method, path))
+        wait_block = str(method).upper() == "GET"
+        state = self._acquire_slot(operation_limit(method, path), wait_block=wait_block)
         if state == "blocked":
             return 429, {"error_message": "REQUEST_RATE_LIMIT"}, {}, False
         if state != "ready":
@@ -263,7 +267,7 @@ class ExnessClient:
         """
         if method.upper() != "GET":
             raise ValueError("signed_headers is only for GET")
-        if self._acquire_slot() != "ready":
+        if self._acquire_slot(wait_block=True) != "ready":
             raise RuntimeError("rate_limited")
         # Fresh timestamp after the slot wait. The WebSocket connect uses these headers at once.
         return headers(self.api_key, "", self._sign_ms(), "GET", path, b"", self._sign)
@@ -327,7 +331,7 @@ class ExnessClient:
         """``("blocked"|"ready"|"wait", wait_ms)``. Called with the lock held; never sleeps."""
         now = self._mono_ms()
         if self._blocked_until_ms is not None and now < self._blocked_until_ms:
-            return "blocked", 0
+            return "blocked", self._blocked_until_ms - now
         elapsed = None if self._last_ms is None else now - self._last_ms
         wait = 0 if elapsed is None or elapsed >= self._interval else self._interval - elapsed
         recent = None
@@ -344,17 +348,25 @@ class ExnessClient:
             return "ready", 0
         return "wait", min(wait, MAX_WAIT_STEP_MS)
 
-    def _acquire_slot(self, operation=None):
+    def _acquire_slot(self, operation=None, *, wait_block=False):
         """``"ready"`` once the local gap and the operation window allow a call.
 
         The wait is computed under the lock and slept outside it, then the slot is checked again, so the tick
-        handshake is never stuck behind a sleeping candle call. A server 429 returns ``"blocked"`` at once:
-        REQUEST_RATE_LIMIT is not retried, and an order that gets it stays REJECTED.
+        handshake is never stuck behind a sleeping candle call. A server 429 still does not retry that
+        request. A GET may wait out a short local block (``wait_block``) and then send a new read.
+        An order that meets the block stays REJECTED.
         """
         while True:
             with self._lock:
                 state, wait = self._slot_wait_locked(operation)
                 before = self._mono_ms()
+            if state == "blocked":
+                if not wait_block or wait <= 0 or wait > GET_BLOCK_WAIT_MS:
+                    return "blocked"
+                self._sleep(min(wait, MAX_WAIT_STEP_MS) / 1000)
+                if self._mono_ms() <= before:
+                    return "stalled"
+                continue
             if state != "wait":
                 return state
             self._sleep(wait / 1000)

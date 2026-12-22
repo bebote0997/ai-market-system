@@ -52,7 +52,34 @@ def run_once(env, session, *, now=None, order_for=None):
     if (env.get(MODE) or "full") == "full":
         signal_result = _consume_signal(env, session, broker, now, order_for)
         _maybe_swing(env, broker, now)
+    _refresh_link(session, broker, now)
     return {"signal": signal_result, "managed": managed}
+
+
+def _refresh_link(session, broker, now):
+    """Keep ``exness_link_at`` current from in-memory quotes. No extra GET."""
+    refresh = getattr(session, "refresh_link", None)
+    if callable(refresh):
+        try:
+            refresh(now)
+        except Exception as exc:  # noqa: BLE001 - the panel must not stop the poll
+            LOG.warning("component=cuenta2 event=LINK_REFRESH_FAILED error_type=%s", type(exc).__name__)
+        return
+    transport = getattr(broker, "_transport", None)
+    quotes = getattr(transport, "quotes", None)
+    if quotes is None or not hasattr(quotes, "fresh"):
+        return
+    try:
+        from execution.exness_brakes import touch_link
+        from execution.exness_broker import _stale_seconds
+        limit = _stale_seconds(getattr(broker, "_env", {}) or {})
+        fresh = bool(limit) and quotes.fresh(now, limit) is True
+        store = getattr(getattr(broker, "_brakes", None), "_store", None)
+        if store is None:
+            return
+        touch_link(store, fresh=fresh, at=now)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("component=cuenta2 event=LINK_REFRESH_FAILED error_type=%s", type(exc).__name__)
 
 
 def _maybe_swing(env, broker, now):
