@@ -174,6 +174,55 @@ class LinkRefreshAndDashboardTests(unittest.TestCase):
         self.assertEqual(store.get_flag(LINK_AT_FLAG), now.astimezone(timezone.utc).isoformat())
         self.assertEqual(reads["n"], 0)
 
+    def test_a_slow_cuenta2_cycle_keeps_the_link_up_when_ticks_arrive_during_the_cycle(self):
+        start = datetime(2026, 12, 21, 18, 5, tzinfo=NY).astimezone(timezone.utc)
+        clock = [start]
+        fake, broker = _broker(start, _session_candles(start, 3))
+        broker._clock = lambda: clock[0]
+        fake._clock = lambda: clock[0]
+        fake.push_tick(Decimal("110.20"), Decimal("110.22"), start, symbol="CADJPY")
+        session = ExnessSession.__new__(ExnessSession)
+        session.broker = broker
+        session._clock = lambda: clock[0]
+        session._env = dict(SWING_ENV)
+        session.refresh_chart = lambda at: None
+
+        def manage(at):
+            del at
+            clock[0] = start + timedelta(seconds=8)
+            fake.push_tick(Decimal("110.21"), Decimal("110.23"), clock[0], symbol="CADJPY")
+            return {"ok": True}
+
+        session.manage = manage
+        session.refresh_link = lambda at: ExnessSession.refresh_link(session, at)
+        run_once(dict(SWING_ENV, AI_FLOOR_ACCOUNT_2_MODE="exits"), session, now=start)
+        store = broker._brakes._store
+        self.assertEqual(store.get_flag(LINK_FLAG), "1")
+        self.assertEqual(store.get_flag(LINK_AT_FLAG), clock[0].isoformat())
+        self.assertNotEqual(store.get_flag(LINK_AT_FLAG), start.isoformat())
+
+    def test_a_slow_cuenta2_cycle_marks_the_link_down_when_quotes_stay_stale(self):
+        start = datetime(2026, 12, 21, 18, 5, tzinfo=NY).astimezone(timezone.utc)
+        clock = [start]
+        fake, broker = _broker(start, [])
+        broker._clock = lambda: clock[0]
+        fake.push_tick(Decimal("110.20"), Decimal("110.22"), start, symbol="CADJPY")
+        session = ExnessSession.__new__(ExnessSession)
+        session.broker = broker
+        session._clock = lambda: clock[0]
+        session.refresh_chart = lambda at: None
+
+        def manage(at):
+            del at
+            clock[0] = start + timedelta(seconds=8)
+            return {"ok": True}
+
+        session.manage = manage
+        session.refresh_link = lambda at: ExnessSession.refresh_link(session, at)
+        run_once(dict(SWING_ENV, AI_FLOOR_ACCOUNT_2_MODE="exits"), session, now=start)
+        self.assertEqual(broker._brakes._store.get_flag(LINK_FLAG), "0")
+        self.assertEqual(broker._brakes._store.get_flag(LINK_AT_FLAG), clock[0].isoformat())
+
     def test_stale_quotes_mark_the_cuenta2_link_down(self):
         now = datetime(2026, 12, 21, 18, 5, tzinfo=NY)
         fake, broker = _broker(now, [])

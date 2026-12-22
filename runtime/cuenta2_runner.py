@@ -52,16 +52,38 @@ def run_once(env, session, *, now=None, order_for=None):
     if (env.get(MODE) or "full") == "full":
         signal_result = _consume_signal(env, session, broker, now, order_for)
         _maybe_swing(env, broker, now)
-    _refresh_link(session, broker, now)
+    _refresh_link(session, broker)
     return {"signal": signal_result, "managed": managed}
 
 
-def _refresh_link(session, broker, now):
+def _link_refresh_at(session, broker):
+    """UTC instant of this refresh. Never the ``now`` captured at the start of the cycle.
+
+    ``quotes.fresh`` treats a tick more than 2 s ahead of ``now`` as not fresh. A cycle that
+    lasts longer than that leaves live ticks in the future of the start stamp, and writing
+    that stamp would set ``exness_link`` to ``0``. The session clock, then the broker clock,
+    then the wall clock, is the time of the refresh itself. Tests inject the first two.
+    """
+    for owner in (session, broker):
+        clock = getattr(owner, "_clock", None)
+        if not callable(clock):
+            continue
+        try:
+            current = clock()
+        except Exception:  # noqa: BLE001 - a broken clock falls through to the next source
+            continue
+        if isinstance(current, datetime) and current.tzinfo is not None and current.utcoffset() is not None:
+            return current.astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def _refresh_link(session, broker):
     """Keep ``exness_link_at`` current from in-memory quotes. No extra GET."""
+    at = _link_refresh_at(session, broker)
     refresh = getattr(session, "refresh_link", None)
     if callable(refresh):
         try:
-            refresh(now)
+            refresh(at)
         except Exception as exc:  # noqa: BLE001 - the panel must not stop the poll
             LOG.warning("component=cuenta2 event=LINK_REFRESH_FAILED error_type=%s", type(exc).__name__)
         return
@@ -73,11 +95,11 @@ def _refresh_link(session, broker, now):
         from execution.exness_brakes import touch_link
         from execution.exness_broker import _stale_seconds
         limit = _stale_seconds(getattr(broker, "_env", {}) or {})
-        fresh = bool(limit) and quotes.fresh(now, limit) is True
+        fresh = bool(limit) and quotes.fresh(at, limit) is True
         store = getattr(getattr(broker, "_brakes", None), "_store", None)
         if store is None:
             return
-        touch_link(store, fresh=fresh, at=now)
+        touch_link(store, fresh=fresh, at=at)
     except Exception as exc:  # noqa: BLE001
         LOG.warning("component=cuenta2 event=LINK_REFRESH_FAILED error_type=%s", type(exc).__name__)
 

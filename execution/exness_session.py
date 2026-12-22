@@ -181,7 +181,8 @@ class ExnessSession:
         """Rewrite the Exness link from quotes already in memory. No broker GET.
 
         Cuenta 1 does the same after each 30 s tick. Cuenta 2 has no cloud tick, so the
-        poll calls this even when ``manage`` could not publish state.
+        poll calls this even when ``manage`` could not publish state. ``at`` is the clock
+        at the moment of the refresh, not the stamp captured when the cycle started.
         """
         broker = self.broker
         transport = getattr(broker, "_transport", None)
