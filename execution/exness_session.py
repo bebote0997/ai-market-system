@@ -177,6 +177,31 @@ class ExnessSession:
             return
         publish_open_tickets(store, rows)
 
+    def refresh_link(self, at):
+        """Rewrite the Exness link from quotes already in memory. No broker GET.
+
+        Cuenta 1 does the same after each 30 s tick. Cuenta 2 has no cloud tick, so the
+        poll calls this even when ``manage`` could not publish state. ``at`` is the clock
+        at the moment of the refresh, not the stamp captured when the cycle started.
+        """
+        broker = self.broker
+        transport = getattr(broker, "_transport", None)
+        quotes = getattr(transport, "quotes", None)
+        if quotes is None or not hasattr(quotes, "fresh"):
+            return None
+        from execution.exness_brakes import touch_link
+        from execution.exness_broker import _stale_seconds
+        limit = _stale_seconds(getattr(broker, "_env", {}) or {})
+        try:
+            fresh = bool(limit) and quotes.fresh(at, limit) is True
+        except Exception:  # noqa: BLE001
+            return None
+        store = getattr(getattr(broker, "_brakes", None), "_store", None)
+        if store is None:
+            return None
+        touch_link(store, fresh=fresh, at=at)
+        return fresh
+
     def refresh_chart(self, at):
         """One closed-candle GET, at most every 30 s, on the cycle's client. No order is sent.
 

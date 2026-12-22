@@ -152,6 +152,7 @@ class ExnessBroker:
         self._stale_alerted = False
         self._cache_reads = False
         self._read_cache = None
+        self._daily_bars_cache = None
         _install_redaction(env)
 
     def __repr__(self):
@@ -376,7 +377,26 @@ class ExnessBroker:
             if callable(closes):
                 return tuple(closes(symbol) or ())
             return ()
-        return self._ny_daily_bars(client, symbol, count)
+        # Closed 17:00 NY sessions do not change until the next 17:00. Rebuilding 160 D1
+        # bars from M5 is ~53 candle GETs; doing that every poll saturates the 2/s candle
+        # window and stretches the cuenta 2 cycle.
+        stamp = self._closed_d1_session(self._now())
+        cached = self._daily_bars_cache
+        if (cached is not None and cached[0] == symbol and cached[1] == count and cached[2] == stamp
+                and cached[3]):
+            return cached[3]
+        bars = self._ny_daily_bars(client, symbol, count)
+        if bars:
+            self._daily_bars_cache = (symbol, count, stamp, bars)
+        return bars
+
+    def _closed_d1_session(self, now):
+        """Open of the current 17:00 NY session. Cache key for closed D1 bars."""
+        local = now.astimezone(_NY)
+        opened = local.replace(hour=17, minute=0, second=0, microsecond=0)
+        if local < opened:
+            opened -= timedelta(days=1)
+        return opened
 
     def _ny_daily_bars(self, client, symbol, count):
         """Aggregate M5 into closed 17:00–17:00 NY sessions."""

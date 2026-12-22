@@ -22,6 +22,10 @@ CLOSED = "mercado cerrado"
 VERSION = "V2.1"
 # The session reads the book at most every 15 minutes. Older than this, the flag is not a live book.
 _BOOK_FRESH_SECONDS = 45 * 60
+# Cuenta 1 renews the link every 30 s tick. Cuenta 2 used to rewrite it only at the end of
+# ``manage``, and a D1 rebuild could stretch that poll to ~88–90 s. 180 s covers two slow
+# polls; ``exness_link == "0"`` is still an immediate disconnect.
+LINK_FRESH_SECONDS = 180
 _STATUSES = ("pending", "armed", "submitted", "filled", "skipped", "cancelled", "done")
 _LEG_TEXT = {
     "pending": "Esperando", "armed": "Armada", "submitted": "Enviada", "filled": "Abierta",
@@ -1113,7 +1117,7 @@ def _connection(flags, health, now):
     if link not in ("0", "1") or at is None:
         return MISSING
     age = (now - at).total_seconds()
-    if not (link == "1" and 0 <= age <= 90):
+    if not (link == "1" and 0 <= age <= LINK_FRESH_SECONDS):
         return "Sin conexión"
     if not _heartbeat_fresh(health, now, 90):
         return "Sin latido"
