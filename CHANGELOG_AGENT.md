@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-22 — límites REST en paralelo y falso «Sin conexión» de la cuenta 2
+
+- El swing CADJPY reconstruía 160 sesiones D1 desde M5 en cada sondeo (~53 GET de velas). Esas barras cerradas no cambian hasta las 17:00 NY; ahora se reutilizan hasta ese corte. Un fallo no se guarda.
+- Tras un HTTP 429 el cliente bloqueaba 1 s y el siguiente GET (cuenta o velas) salía `rate_limited:local_block:…` sin enviarse: `MANAGE_DEGRADED` y `D1_GAP CADJPY`. Un GET espera ese bloqueo corto y manda una lectura nueva. La petición que recibió 429 no se reintenta. Una orden sigue `REJECTED` / `rate_limited` sin esperar.
+- La cuenta 2 no tenía el refresco de enlace del tick de 30 s de la cuenta 1. Cada sondeo reescribe `exness_link_at` con las cotizaciones ya en memoria, sin GET. Esa reescritura usa la hora del reloj al terminar el ciclo, no la hora capturada al empezarlo: un ciclo de más de 2 s dejaba los ticks en vivo «en el futuro» y marcaba `exness_link=0`.
+- El panel acepta un enlace de hasta 180 s. `exness_link == "0"` sigue siendo «Sin conexión» al momento. El latido sigue en 90 s.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`. Sin cambio de estrategia ni de ejecución de órdenes.
+
 ## 2026-12-21 — CADJPY D1 del swing de la cuenta 2
 
 - `daily_bars("CADJPY")` parsea las velas M5 de Exness y arma las sesiones 17:00 NY. `M5Bar` acepta CADJPY; `PIP` sigue en USDJPY, EURUSD y GBPUSD, así el session combo no cambia.

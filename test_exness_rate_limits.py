@@ -291,7 +291,11 @@ class ErrorDetailTests(unittest.TestCase):
         self.assertEqual(str(first.exception), "read_failed:429:3015:REQUEST_RATE_LIMIT:candles")
         with self.assertRaises(RuntimeError) as second:
             client.get_json("/v1/trading/accounts/123456/snapshot")
-        self.assertEqual(str(second.exception), "rate_limited:local_block:snapshot")
+        # The GET waited out the 1 s block, then the server answered 429 again. That is a new read,
+        # not a retry of the first request, and not a local_block.
+        self.assertEqual(str(second.exception), "read_failed:429:3015:REQUEST_RATE_LIMIT:snapshot")
+        blocked = client._acquire_slot(wait_block=False)
+        self.assertEqual(blocked, "blocked")
 
     def test_an_unexpected_body_never_reaches_the_message(self):
         client = self._client(lambda url: (500, {"code": "x y", "error_message": "see https://ap.example/123456"}, {}))
@@ -326,11 +330,12 @@ class ErrorDetailTests(unittest.TestCase):
         self._clean(line)
         from execution.exness_session import ExnessSession
         session = ExnessSession(broker, env=ENV, clock=lambda: NOW)
-        with self.assertLogs("ai_floor.exness", level="WARNING") as failed:
-            session.manage(NOW)
-        line = "\n".join(failed.output)
-        self.assertIn("event=MANAGE_DEGRADED error_type=BrokerUnavailable "
-                      "detail=RuntimeError:rate_limited:local_block:account", line)
+        with self.assertLogs("ai_floor.exness", level="WARNING") as managed_logs:
+            managed = session.manage(NOW)
+        line = "\n".join(managed_logs.output)
+        self.assertNotIn("MANAGE_DEGRADED", line)
+        self.assertNotIn("local_block:account", line)
+        self.assertNotEqual((managed or {}).get("_"), "degraded")
         self._clean(line)
 
 
