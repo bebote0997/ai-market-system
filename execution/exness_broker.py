@@ -788,8 +788,8 @@ class ExnessBroker:
                                                  "symbol": match.symbol})
             return sent
         self._drop_previous_sltp(position_ref, client_id, previous)
-        # ACK is not a fill. If the fresh book still has no stop, place the sltp again in this step.
-        if not self._stop_visible(position_ref):
+        # ACK is not a fill. Retry in this step only when a complete orders snapshot shows no sltp.
+        if self._confirmed_missing_sltp(position_ref):
             retry_id = f"{client_id}-same"
             try:
                 again = self._read(fresh=True)
@@ -809,36 +809,109 @@ class ExnessBroker:
         return self._send(Command(f"modify-{position_ref}-{client_id}", "MODIFY", "", stop=stop_r, target=target_r,
                                  position_ref=str(position_ref)), client_id, ModifyResult)
 
-    def _stop_visible(self, position_ref):
-        """True only when a fresh read shows a stop on ``position_ref``. A failed read is not a missing stop."""
+    def _orders_book(self):
+        """Fresh book only when the snapshot carries a real orders list. Missing orders is not 'no sltp'."""
         try:
             book = self._read(fresh=True)
         except BrokerUnavailable:
-            return True
+            return None
+        if getattr(book, "orders_present", True) is False:
+            return None
+        if not isinstance(getattr(book, "orders", None), (list, tuple)):
+            return None
+        return book
+
+    def _confirmed_missing_sltp(self, position_ref):
+        """True only when orders are present and no sltp is linked to ``position_ref``.
+
+        A snapshot without ``orders`` is not proof the stop is gone. A Fake position that already
+        carries a stop is also not retried: the live book maps that stop from the sltp order.
+        """
+        book = self._orders_book()
+        if book is None:
+            return False
+        if _sltp_ids(book, position_ref):
+            return False
         match = next((row for row in book.positions if row.ticket == str(position_ref)), None)
         stop = getattr(match, "stop", None) if match is not None else None
-        return isinstance(stop, Decimal) and stop.is_finite() and stop > 0
+        return not (isinstance(stop, Decimal) and stop.is_finite() and stop > 0)
+
+    def _pending_key(self, position_ref):
+        return f"sltp_prev_{position_ref}"
+
+    def _remember_pending_sltp(self, position_ref, previous):
+        ids = [str(order_id) for order_id in previous if order_id]
+        if not ids:
+            return
+        try:
+            self.flag_store.set_flag(self._pending_key(position_ref), ",".join(ids))
+        except Exception:  # noqa: BLE001 - a missed flag still leaves the live book as the source of truth
+            pass
+
+    def _pending_sltp(self, position_ref):
+        try:
+            raw = self.flag_store.get_flag(self._pending_key(position_ref))
+        except Exception:  # noqa: BLE001
+            return []
+        if not raw:
+            return []
+        return [item for item in str(raw).split(",") if item]
+
+    def _clear_pending_sltp(self, position_ref):
+        try:
+            self.flag_store.set_flag(self._pending_key(position_ref), "")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def reconcile_sltp(self, position_ref, *, client_id="sltp-reconcile"):
+        """Cancel leftover sltp ids once a new order id is visible. Never cancels the last remaining stop."""
+        book = self._orders_book()
+        if book is None:
+            return
+        current = _sltp_ids(book, position_ref)
+        pending = self._pending_sltp(position_ref)
+        pending_set = set(pending)
+        new_ids = [order_id for order_id in current if order_id not in pending_set]
+        if pending and new_ids:
+            self._cancel_sltp_ids(position_ref, client_id, [order_id for order_id in pending if order_id in current])
+            book = self._orders_book()
+            if book is None:
+                return
+            current = _sltp_ids(book, position_ref)
+            new_ids = [order_id for order_id in current if order_id not in pending_set]
+        if len(current) > 1:
+            keep = new_ids[0] if new_ids else current[0]
+            self._cancel_sltp_ids(position_ref, client_id, [order_id for order_id in current if order_id != keep])
+            book = self._orders_book()
+            current = [] if book is None else _sltp_ids(book, position_ref)
+        if pending and not any(order_id in current for order_id in pending):
+            self._clear_pending_sltp(position_ref)
+
+    def _cancel_sltp_ids(self, position_ref, client_id, order_ids):
+        for order_id in order_ids:
+            self._send(Command(f"cancel-sltp-{order_id}-{client_id}", "CANCEL", "", position_ref=str(order_id)),
+                       client_id, ModifyResult)
 
     def _drop_previous_sltp(self, position_ref, client_id, previous):
         """Cancel previous sltp orders only when a fresh read shows a new, different sltp order id.
 
         The Exness ACK ``broker_ref`` is the operation_id, not the new order id, so it is never used as keep.
-        If no new sltp is visible, the previous orders stay and follow-up handles the rest.
+        If no new sltp is visible, the previous orders stay and the pending ids are kept for a later manage.
         """
-        try:
-            book = self._read(fresh=True)
-        except BrokerUnavailable:
+        book = self._orders_book()
+        if book is None:
+            self._remember_pending_sltp(position_ref, previous)
             return
         current = _sltp_ids(book, position_ref)
         previous_set = {str(order_id) for order_id in previous}
         new_ids = [order_id for order_id in current if order_id not in previous_set]
         if not new_ids:
+            self._remember_pending_sltp(position_ref, previous)
             return
-        current_set = set(current)
-        for order_id in previous:
-            if str(order_id) in current_set:
-                self._send(Command(f"cancel-sltp-{order_id}-{client_id}", "CANCEL", "", position_ref=str(order_id)),
-                           client_id, ModifyResult)
+        keep = new_ids[0]
+        doomed = [order_id for order_id in current if order_id != keep]
+        self._cancel_sltp_ids(position_ref, client_id, doomed)
+        self.reconcile_sltp(position_ref, client_id=client_id)
 
     def connectivity_report(self):
         book = self._read()

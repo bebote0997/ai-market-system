@@ -244,10 +244,8 @@ class ProtectionTests(unittest.TestCase):
         fake.submit = submit
         result = broker.replace_protection("4", Decimal("149.80"), Decimal("151.00"), client_id="sltp-4-2")
         self.assertEqual(result.broker_ref, "new")
-        kept = [o.ticket for o in fake.orders if getattr(o, "kind", "") == "sltp"]
-        self.assertIn("new", kept)
-        self.assertNotIn("old", kept)
-        self.assertEqual([c.position_ref for c in fake.commands if c.kind == "CANCEL"], ["old"])
+        self.assertEqual([o.ticket for o in fake.orders if getattr(o, "kind", "") == "sltp"], ["new"])
+        self.assertEqual([c.position_ref for c in fake.commands if c.kind == "CANCEL"], ["old", "zzz"])
 
 
 class CloseAckTests(unittest.TestCase):

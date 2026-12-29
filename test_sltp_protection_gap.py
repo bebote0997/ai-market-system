@@ -20,12 +20,18 @@ ROOT = Path(__file__).resolve().parent
 class SltpLiveTransport(FakeExnessTransport):
     """Live-like book: SL/TP live on ``sltp`` orders. ACK ``broker_ref`` is the operation_id."""
 
-    def __init__(self, *, clock=None, show_new_sltp=False, slip=None):
+    def __init__(self, *, clock=None, show_new_sltp=False, slip=None, late_sltp=False):
         super().__init__(clock=clock)
         self.show_new_sltp = show_new_sltp
+        self.late_sltp = late_sltp
         self.slip = slip
         self._op = 0
         self.naked = []
+        self._late_orders = []
+
+    def reveal_late_sltp(self):
+        self.orders.extend(self._late_orders)
+        self._late_orders = []
 
     def _operation_id(self):
         self._op += 1
@@ -73,12 +79,15 @@ class SltpLiveTransport(FakeExnessTransport):
                                             "sltp", ref))
             result = CommandResult("UNKNOWN", command.idempotency_key, self._operation_id(), "accepted")
         elif command.kind == "MODIFY":
-            if self.show_new_sltp:
-                held = next((row for row in self.positions if row.ticket == command.position_ref), None)
-                if held is not None:
-                    self.orders.append(WorkingOrder(
-                        f"sltp-new-{ref}", held.symbol, held.side, held.volume,
-                        command.stop or held.price, command.stop, command.target, "sltp", held.ticket))
+            held = next((row for row in self.positions if row.ticket == command.position_ref), None)
+            if held is not None and (self.show_new_sltp or self.late_sltp):
+                order = WorkingOrder(
+                    f"sltp-new-{ref}", held.symbol, held.side, held.volume,
+                    command.stop or held.price, command.stop, command.target, "sltp", held.ticket)
+                if self.late_sltp:
+                    self._late_orders.append(order)
+                else:
+                    self.orders.append(order)
             result = CommandResult("UNKNOWN", command.idempotency_key, self._operation_id(), "accepted")
         elif command.kind == "CANCEL":
             before = len(self.orders)
@@ -310,7 +319,131 @@ class SameStepReplaceTests(unittest.TestCase):
                 self.assertNotEqual(result.status, "REJECTED")
                 self.assertGreaterEqual(seen["n"], 2)
                 self.assertIsNotNone(fake._mapped_positions()[0].stop)
+                self.assertEqual(len([order for order in fake.orders if order.kind == "sltp"]), 1)
                 self.assertEqual(_cancels(fake), [])
+
+
+def _sltp_count(fake):
+    return len([order for order in fake.orders if getattr(order, "kind", "") == "sltp"])
+
+
+class LateSltpCleanupTests(unittest.TestCase):
+    def _assert_never_naked_after_stop(self, fake):
+        self.assertEqual(fake.naked, [])
+
+    def _late_replace(self, role, kind):
+        if kind == "fix":
+            at = lon(2026, 12, 29, 16, 0)
+            clock, fake, broker, combo = _live_world(at, role=role, late_sltp=True, slip=Decimal("0.00010"))
+            fake.push_tick(Decimal("1.25150"), Decimal("1.25160"), at, symbol="GBPUSD")
+            combo.tick(at, fix_bars("GBPUSD", "1.25150", at))
+            held = fake._mapped_positions()[0]
+            key_stop = fake._sltp_for(held.ticket).stop
+            new_target = target_at_two_r(held.price, key_stop, held.side)
+        else:
+            at = ny(2026, 12, 29, 2, 10)
+            clock, fake, broker, combo = _live_world(at, role=role, late_sltp=True)
+            fake.push_tick(Decimal("150.19"), Decimal("150.20"), at)
+            combo.tick(at, range_pair(at.date()) + [bar(at, "150.18", "150.25", "150.12", "150.22")])
+            key_stop = fake._sltp_for(fake.positions[0].ticket).stop
+            new_target = Decimal("150.90")
+        self.assertEqual(len(fake.positions), 1)
+        ticket = fake.positions[0].ticket
+        original = _original_sltp(fake, ticket)
+        self._assert_never_naked_after_stop(fake)
+        broker.replace_protection(ticket, key_stop, new_target, client_id=f"sltp-{ticket}-late")
+        self.assertEqual(_sltp_count(fake), 1)
+        self.assertTrue(any(order.ticket == original for order in fake.orders))
+        self._assert_never_naked_after_stop(fake)
+        fake.reveal_late_sltp()
+        self.assertEqual(_sltp_count(fake), 2)
+        later = at + timedelta(minutes=1)
+        clock.at = later
+        if kind == "fix":
+            fake.push_tick(Decimal("1.25140"), Decimal("1.25155"), later, symbol="GBPUSD")
+        else:
+            fake.push_tick(Decimal("150.19"), Decimal("150.20"), later)
+        combo.tick(later, [])
+        self.assertEqual(_sltp_count(fake), 1)
+        self.assertFalse(any(order.ticket == original for order in fake.orders))
+        self._assert_never_naked_after_stop(fake)
+        self.assertIsNotNone(fake._mapped_positions()[0].stop)
+
+    def _late_retry(self, role, kind):
+        if kind == "fix":
+            at = lon(2026, 12, 29, 16, 1)
+            clock, fake, broker, combo = _live_world(at, role=role, late_sltp=True)
+            fake.push_tick(Decimal("1.27406"), Decimal("1.27416"), at, symbol="GBPUSD")
+            ticket, symbol, side, price, stop, target, comment = (
+                "845182", "GBPUSD", "LONG", Decimal("1.27416"), Decimal("1.27108"),
+                Decimal("1.28024"), "combo-fix-2026-12-29-GBPUSD")
+            state_key = "combo_fix_2026-12-29"
+            state = {
+                "status": "filled", "client_id": comment, "exit_at": (at + FIX_HOLD).isoformat(),
+                "exited": False, "symbol": symbol, "side": side, "position_id": ticket,
+                "stop": format(stop, "f"), "target": format(target, "f"), "opened_at": at.isoformat(),
+                "volume": "0.01"}
+        else:
+            at = ny(2026, 12, 29, 2, 10)
+            clock, fake, broker, combo = _live_world(at, role=role, late_sltp=True)
+            fake.push_tick(Decimal("150.200"), Decimal("150.202"), at)
+            ticket, symbol, side, price, stop, target, comment = (
+                "4", "USDJPY", "LONG", Decimal("150.20"), Decimal("149.80"),
+                Decimal("151.00"), "combo-lon-2026-12-29-LONG")
+            state_key = london_key(at.date())
+            state = {
+                "status": "filled", "client_id": comment,
+                "exit_at": ny(2026, 12, 29, 11, 0).isoformat(), "exited": False,
+                "symbol": symbol, "side": side, "position_id": ticket, "stop": format(stop, "f"),
+                "target": format(target, "f"), "opened_at": at.isoformat(), "volume": "0.01"}
+        fake.positions.append(Position(ticket, symbol, side, Decimal("0.01"), price,
+                                       comment=comment, opened_at=at))
+        fake.set_flag(state_key, json.dumps(state))
+        broker.replace_protection(ticket, stop, target, client_id=f"sltp-{ticket}-retry")
+        fake.reveal_late_sltp()
+        later = at + timedelta(minutes=1)
+        clock.at = later
+        if kind == "fix":
+            fake.push_tick(Decimal("1.27406"), Decimal("1.27416"), later, symbol="GBPUSD")
+        else:
+            fake.push_tick(Decimal("150.200"), Decimal("150.202"), later)
+        combo.tick(later, [])
+        self.assertEqual(_sltp_count(fake), 1)
+        self.assertIsNotNone(fake._mapped_positions()[0].stop)
+
+    def test_late_replace_fix_cuenta1_ends_with_one_sltp(self):
+        self._late_replace("cuenta1", "fix")
+
+    def test_late_replace_fix_cuenta2_ends_with_one_sltp(self):
+        self._late_replace("cuenta2", "fix")
+
+    def test_late_replace_london_cuenta1_ends_with_one_sltp(self):
+        self._late_replace("cuenta1", "london")
+
+    def test_late_replace_london_cuenta2_ends_with_one_sltp(self):
+        self._late_replace("cuenta2", "london")
+
+    def test_late_retry_fix_cuenta1_ends_with_one_sltp(self):
+        self._late_retry("cuenta1", "fix")
+
+    def test_late_retry_fix_cuenta2_ends_with_one_sltp(self):
+        self._late_retry("cuenta2", "fix")
+
+    def test_late_retry_london_cuenta1_ends_with_one_sltp(self):
+        self._late_retry("cuenta1", "london")
+
+    def test_late_retry_london_cuenta2_ends_with_one_sltp(self):
+        self._late_retry("cuenta2", "london")
+
+    def test_missing_orders_snapshot_does_not_retry_the_replace(self):
+        at = ny(2026, 12, 29, 2, 10)
+        _clock, fake, broker, _combo = _live_world(at, role="cuenta1", show_new_sltp=False)
+        fake.push_tick(Decimal("150.200"), Decimal("150.202"), at)
+        fake.positions.append(Position("4", "USDJPY", "LONG", Decimal("0.01"), Decimal("150.20"),
+                                       comment="combo-lon-2026-12-29-LONG", opened_at=at))
+        fake.orders_present = False
+        broker.replace_protection("4", Decimal("149.80"), Decimal("151.00"), client_id="sltp-4-absent")
+        self.assertEqual(len([command for command in fake.commands if command.kind == "MODIFY"]), 1)
 
 
 class ProtectionLogFormatTests(unittest.TestCase):

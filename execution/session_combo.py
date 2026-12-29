@@ -1193,6 +1193,7 @@ class SessionCombo:
             if fix and target is not None:
                 state["sltp_target"] = format(target, "f")
             self._remember_sltp(state, ticket)
+            self._reconcile_sltp(row if row is not None else ticket)
 
     def _sltp_remembered(self, ticket):
         """True when this process, or a previous one, already accepted an ``sltp`` for ``ticket``."""
@@ -1277,6 +1278,17 @@ class SessionCombo:
         side = state.get("side") or getattr(row, "side", None)
         _log("ORPHAN_ADOPTED", ticket=ticket, symbol=symbol, side=side)
 
+    def _reconcile_sltp(self, row_or_ticket):
+        """Ask the broker to drop leftover sltp ids once a new order id is on the book."""
+        ticket = row_or_ticket if isinstance(row_or_ticket, str) else getattr(row_or_ticket, "ticket", None)
+        reconcile = getattr(self._broker, "reconcile_sltp", None)
+        if not ticket or not callable(reconcile):
+            return
+        try:
+            reconcile(ticket)
+        except Exception:  # noqa: BLE001 - a failed cleanup never removes the live stop
+            return
+
     def _protection_on_book(self, ticket):
         """True when a fresh book read shows a stop on ``ticket``. A failed read is not a verification."""
         if not ticket:
@@ -1346,6 +1358,8 @@ class SessionCombo:
             verified = self._protection_on_book(ticket)
             _log("PROTECTION_REPLACE", ack=status or "UNKNOWN", verified="yes" if verified else "no",
                  status=status, reason=getattr(result, "reason", None), **fields)
+            self._reconcile_sltp(ticket)
+            verified = self._protection_on_book(ticket)
             if verified:
                 state["protection_retry_done"] = True
                 state["protection_unknown"] = False
@@ -1433,6 +1447,7 @@ class SessionCombo:
                 except Exception:  # noqa: BLE001
                     if not state.get("position_id"):
                         state["position_id"] = row.ticket
+                self._reconcile_sltp(row)
                 self._ensure_protection(state, row)
                 self._protect_followup(key, state, row, at, asked)
                 if state.get("exited"):

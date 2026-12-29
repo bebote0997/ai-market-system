@@ -2,7 +2,7 @@
 
 **Estado:** STARTED 2026-10-14 08:29 ET (DEC-13.1, opción B).
 
-2026-12-29, protección SL/TP del session combo (borrador, sin merge ni deploy): el Fix no reemplaza un SL ya correcto solo porque el TP a 2R difiere. El replace no cancela el `sltp` anterior sin un order id nuevo visible. Si la relectura no ve stop, se recoloca en el mismo paso. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
+2026-12-29, protección SL/TP del session combo (borrador, sin merge ni deploy): el Fix no reemplaza un SL ya correcto solo porque el TP a 2R difiere. El replace no cancela el `sltp` anterior sin un order id nuevo visible. El reintento del mismo paso exige `orders` presente y ningún `sltp` ligado. Si el nuevo aparece tarde, el manage siguiente cancela el anterior. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 
 2026-12-22, límites REST y enlace de la cuenta 2 (borrador, sin merge ni deploy): las velas D1 cerradas se reutilizan hasta las 17:00 NY. Un GET espera un bloqueo local corto tras un 429; una orden no. La cuenta 2 renueva el enlace en cada sondeo con la hora del reloj al terminar el ciclo. El panel marca «Sin conexión» a los 180 s, o al momento si el enlace está en `0`. `runtime/paper_contracts.py` sigue byte-idéntico a `main`. Sin cambio de `render.yaml`.
 

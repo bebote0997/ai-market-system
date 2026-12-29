@@ -4,7 +4,8 @@
 
 - Si el SL del libro ya es el previsto y solo cambia el TP a 2R, el Fix no reemplaza la protección. El TP enviado en la orden de mercado sigue siendo 2R del SL. El SL, el riesgo y el tamaño no cambian.
 - `replace_protection` no cancela el `sltp` anterior salvo que una lectura fresca muestre un `sltp` nuevo con otro order id. El `operation_id` del ACK no cuenta como ese id. Si el nuevo no aparece, el anterior se queda.
-- Tras un replace, si la relectura no ve stop, se vuelve a colocar el `sltp` en el mismo paso.
+- Tras un replace, el reintento del mismo paso solo ocurre si la lectura trae `orders` y no hay ningún `sltp` ligado a la posición. Si falta `orders`, no se reintenta.
+- Los ids del `sltp` anterior se guardan en el flag store. En un manage posterior, cuando aparece un order id nuevo, se cancelan los anteriores y queda exactamente un `sltp`.
 - Los logs de protección llevan ticket, cuenta (`cuenta1`/`cuenta2`) y precio del stop, y separan `ack=` de `verified=yes|no`. Los nombres de evento se mantienen.
 - Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`. Sin cambio de flags, env, estrategia, riesgo ni tamaños.
 
