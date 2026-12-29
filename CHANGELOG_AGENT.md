@@ -1,5 +1,13 @@
 # Agent Changelog
 
+## 2026-12-29 — el replace de SL/TP no deja la posición sin stop
+
+- Si el SL del libro ya es el previsto y solo cambia el TP a 2R, el Fix no reemplaza la protección. El TP enviado en la orden de mercado sigue siendo 2R del SL. El SL, el riesgo y el tamaño no cambian.
+- `replace_protection` no cancela el `sltp` anterior salvo que una lectura fresca muestre un `sltp` nuevo con otro order id. El `operation_id` del ACK no cuenta como ese id. Si el nuevo no aparece, el anterior se queda.
+- Tras un replace, si la relectura no ve stop, se vuelve a colocar el `sltp` en el mismo paso.
+- Los logs de protección llevan ticket, cuenta (`cuenta1`/`cuenta2`) y precio del stop, y separan `ack=` de `verified=yes|no`. Los nombres de evento se mantienen.
+- Sin merge, sin deploy, sin cambio de `render.yaml` ni de `runtime/paper_contracts.py`. Sin cambio de flags, env, estrategia, riesgo ni tamaños.
+
 ## 2026-12-22 — límites REST en paralelo y falso «Sin conexión» de la cuenta 2
 
 - El swing CADJPY reconstruía 160 sesiones D1 desde M5 en cada sondeo (~53 GET de velas). Esas barras cerradas no cambian hasta las 17:00 NY; ahora se reutilizan hasta ese corte. Un fallo no se guarda.

@@ -782,36 +782,63 @@ class ExnessBroker:
         if not self.note_link():
             return ModifyResult(REJECTED, client_id, reason="quote_stale")
         previous = _sltp_ids(book, position_ref)
-        sent = self._send(Command(f"modify-{position_ref}-{client_id}", "MODIFY", "", stop=stop_r, target=target_r,
-                                 position_ref=str(position_ref)), client_id, ModifyResult)
+        sent = self._send_sltp(position_ref, stop_r, target_r, client_id)
         if getattr(sent, "status", None) == "REJECTED":
             self._alert("EXNESS_SLTP_REJECTED", {"reason": "sltp_rejected", "severity": "HIGH",
                                                  "symbol": match.symbol})
             return sent
-        self._drop_previous_sltp(position_ref, client_id, previous, getattr(sent, "broker_ref", None))
+        self._drop_previous_sltp(position_ref, client_id, previous)
+        # ACK is not a fill. If the fresh book still has no stop, place the sltp again in this step.
+        if not self._stop_visible(position_ref):
+            retry_id = f"{client_id}-same"
+            try:
+                again = self._read(fresh=True)
+            except BrokerUnavailable:
+                return sent
+            previous_again = _sltp_ids(again, position_ref)
+            retried = self._send_sltp(position_ref, stop_r, target_r, retry_id)
+            if getattr(retried, "status", None) == "REJECTED":
+                self._alert("EXNESS_SLTP_REJECTED", {"reason": "sltp_rejected", "severity": "HIGH",
+                                                     "symbol": match.symbol})
+                return sent
+            self._drop_previous_sltp(position_ref, retry_id, previous_again)
+            return retried
         return sent
 
-    def _drop_previous_sltp(self, position_ref, client_id, previous, new_order_id):
-        """Cancel the sltp orders that existed before this replace. Keep the new order's id.
+    def _send_sltp(self, position_ref, stop_r, target_r, client_id):
+        return self._send(Command(f"modify-{position_ref}-{client_id}", "MODIFY", "", stop=stop_r, target=target_r,
+                                 position_ref=str(position_ref)), client_id, ModifyResult)
 
-        A snapshot order that is not that id is not kept: the last row in the book is not the new order.
+    def _stop_visible(self, position_ref):
+        """True only when a fresh read shows a stop on ``position_ref``. A failed read is not a missing stop."""
+        try:
+            book = self._read(fresh=True)
+        except BrokerUnavailable:
+            return True
+        match = next((row for row in book.positions if row.ticket == str(position_ref)), None)
+        stop = getattr(match, "stop", None) if match is not None else None
+        return isinstance(stop, Decimal) and stop.is_finite() and stop > 0
+
+    def _drop_previous_sltp(self, position_ref, client_id, previous):
+        """Cancel previous sltp orders only when a fresh read shows a new, different sltp order id.
+
+        The Exness ACK ``broker_ref`` is the operation_id, not the new order id, so it is never used as keep.
+        If no new sltp is visible, the previous orders stay and follow-up handles the rest.
         """
-        keep = str(new_order_id) if new_order_id else None
-        if keep == str(position_ref):
-            keep = None
-        doomed = [order_id for order_id in previous if order_id != keep]
-        if keep:
-            try:
-                book = self._read(fresh=True)
-            except BrokerUnavailable:
-                book = None
-            if book is not None:
-                for order_id in _sltp_ids(book, position_ref):
-                    if order_id != keep and order_id not in doomed:
-                        doomed.append(order_id)
-        for order_id in doomed:
-            self._send(Command(f"cancel-sltp-{order_id}-{client_id}", "CANCEL", "", position_ref=str(order_id)),
-                       client_id, ModifyResult)
+        try:
+            book = self._read(fresh=True)
+        except BrokerUnavailable:
+            return
+        current = _sltp_ids(book, position_ref)
+        previous_set = {str(order_id) for order_id in previous}
+        new_ids = [order_id for order_id in current if order_id not in previous_set]
+        if not new_ids:
+            return
+        current_set = set(current)
+        for order_id in previous:
+            if str(order_id) in current_set:
+                self._send(Command(f"cancel-sltp-{order_id}-{client_id}", "CANCEL", "", position_ref=str(order_id)),
+                           client_id, ModifyResult)
 
     def connectivity_report(self):
         book = self._read()
