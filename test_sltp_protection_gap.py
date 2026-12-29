@@ -118,14 +118,34 @@ def _original_sltp(fake, ticket):
     return f"sltp-{ticket}"
 
 
+def _main_paper_contracts():
+    """Bytes of ``runtime/paper_contracts.py`` on main. CI checkouts often lack ``origin/main``."""
+    for ref in ("origin/main", "main", "ae013505"):
+        shown = subprocess.run(
+            ["git", "show", f"{ref}:runtime/paper_contracts.py"],
+            cwd=ROOT, capture_output=True)
+        if shown.returncode == 0 and shown.stdout:
+            return shown.stdout
+    fetched = subprocess.run(
+        ["git", "fetch", "--depth=1", "origin", "main"],
+        cwd=ROOT, capture_output=True)
+    if fetched.returncode == 0:
+        for ref in ("origin/main", "FETCH_HEAD"):
+            shown = subprocess.run(
+                ["git", "show", f"{ref}:runtime/paper_contracts.py"],
+                cwd=ROOT, capture_output=True)
+            if shown.returncode == 0 and shown.stdout:
+                return shown.stdout
+    return None
+
+
 class PaperContractsUnchangedTests(unittest.TestCase):
     def test_paper_contracts_are_byte_identical_to_origin_main(self):
         current = (ROOT / "runtime" / "paper_contracts.py").read_bytes()
-        shown = subprocess.run(
-            ["git", "show", "origin/main:runtime/paper_contracts.py"],
-            cwd=ROOT, capture_output=True, check=True)
-        self.assertEqual(hashlib.sha256(current).hexdigest(), hashlib.sha256(shown.stdout).hexdigest())
-        self.assertEqual(current, shown.stdout)
+        baseline = _main_paper_contracts()
+        self.assertIsNotNone(baseline, "main paper_contracts.py is unavailable for the hash compare")
+        self.assertEqual(hashlib.sha256(current).hexdigest(), hashlib.sha256(baseline).hexdigest())
+        self.assertEqual(current, baseline)
 
 
 class FixSkipReplaceTests(unittest.TestCase):
