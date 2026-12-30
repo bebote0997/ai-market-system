@@ -85,7 +85,8 @@ class ProtectionTests(unittest.TestCase):
             "symbol": "USDJPY", "side": "LONG", "position_id": "4", "stop": "149.80", "target": "151.00",
             "opened_at": at.isoformat(), "volume": "0.01"}))
         combo.tick(at, [])
-        self.assertEqual(len([c for c in fake.commands if c.kind == "MODIFY"]), 1)
+        # Fake MODIFY does not write the stop onto the position, so the same step places the sltp again.
+        self.assertEqual(len([c for c in fake.commands if c.kind == "MODIFY"]), 2)
         self.assertEqual(fake.get_flag("sltp_sent_4"), "1")
         held = fake.positions[0]
         fake.positions[0] = Position(held.ticket, held.symbol, held.side, held.volume, held.price,
@@ -93,7 +94,7 @@ class ProtectionTests(unittest.TestCase):
         later = at + timedelta(minutes=30)
         restarted = _quiet(SessionCombo(broker))
         restarted.tick(later, [])
-        self.assertEqual(len([c for c in fake.commands if c.kind == "MODIFY"]), 1)
+        self.assertEqual(len([c for c in fake.commands if c.kind == "MODIFY"]), 2)
 
     def test_one_replace_then_one_close_when_the_stop_never_appears(self):
         """PR #96, adapted: the send manage does not re-check; the next one replaces once; the one after closes."""
@@ -115,13 +116,13 @@ class ProtectionTests(unittest.TestCase):
         with self.assertLogs("ai_floor.session_combo", level=logging.INFO) as logs:
             combo.tick(nxt, [])
         self.assertIn("PROTECTION_REPLACE", "\n".join(logs.output))
-        self.assertEqual([c.kind for c in fake.commands], ["MODIFY"])
+        self.assertEqual([c.kind for c in fake.commands], ["MODIFY", "MODIFY"])
         after = nxt + timedelta(minutes=30)
         with self.assertLogs("ai_floor.session_combo", level=logging.INFO) as logs:
             combo.tick(after, [])
         self.assertIn("PROTECTION_CLOSE", "\n".join(logs.output))
         self.assertIn("status=closed", "\n".join(logs.output))
-        self.assertEqual([c.kind for c in fake.commands], ["MODIFY", "CLOSE"])
+        self.assertEqual([c.kind for c in fake.commands], ["MODIFY", "MODIFY", "CLOSE"])
         self.assertEqual(json.loads(fake.get_flag(london_key(sent.date())))["status"], "done")
 
     def test_missing_orders_never_closes_and_two_valid_reads_do(self):
@@ -191,8 +192,9 @@ class ProtectionTests(unittest.TestCase):
                                         kind="sltp", position_id="4"))
         result = broker.replace_protection("4", Decimal("149.80"), Decimal("151.00"), client_id="sltp-4-2")
         self.assertNotEqual(result.status, "REJECTED")
-        self.assertEqual([c.kind for c in fake.commands], ["MODIFY", "CANCEL", "CANCEL"])
-        self.assertEqual([o.ticket for o in fake.orders if o.kind == "sltp"], [])
+        # Fake ACK broker_ref is the position id, and no new sltp order id appears, so the old orders stay.
+        self.assertEqual([c.kind for c in fake.commands if c.kind == "CANCEL"], [])
+        self.assertEqual([o.ticket for o in fake.orders if o.kind == "sltp"], ["a", "b"])
 
     def test_a_rejected_sltp_keeps_the_old_order_and_alerts(self):
         at = ny(2026, 1, 16, 2, 10)

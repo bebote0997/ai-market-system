@@ -1041,6 +1041,10 @@ class SessionCombo:
         if reason:
             _log("SIZE_SKIP", symbol=symbol, reason=reason)
             return None, None
+        # TP stays 2R of the SL being sent, so the market order already carries that target.
+        two_r = target_at_two_r(entry, stop, side)
+        if two_r is not None:
+            target = two_r
         result = self._broker.open_market(symbol=symbol, side=side, quantity=lots, entry=entry, stop=stop,
                                            target=target, client_id=client_id,
                                            source_run_id=f"session-combo-{day}", risk_fraction=RISK_FRACTION_CAP)
@@ -1132,8 +1136,20 @@ class SessionCombo:
         state["stop"] = format(stop, "f")
         state["target"] = format(target, "f")
 
+    def _account_role(self):
+        """cuenta2 only when the existing role env is exactly that; otherwise cuenta1."""
+        env = getattr(self._broker, "_env", None) or {}
+        return "cuenta2" if str(env.get("AI_FLOOR_ACCOUNT_ROLE") or "") == "cuenta2" else "cuenta1"
+
+    def _protection_fields(self, state, ticket, stop):
+        price = stop if isinstance(stop, Decimal) else _as_decimal(stop)
+        return {"symbol": None if state is None else state.get("symbol"),
+                "ticket": ticket, "account": self._account_role(),
+                "stop": None if price is None else format(price, "f")}
+
     def _ensure_protection(self, state, row):
-        """Coloca el sltp si falta el stop o el TP. En el Fix el TP se reenvía si el SL cambió."""
+        """Coloca el sltp si falta el stop. Un SL ya correcto no se reemplaza solo porque el TP no es 2R."""
+        planned_stop = _as_decimal(state.get("stop"))
         self._retarget_fix(state, row)
         stop = _as_decimal(state.get("stop"))
         target = _as_decimal(state.get("target"))
@@ -1143,6 +1159,8 @@ class SessionCombo:
         seen_stop = getattr(row, "stop", None) if row is not None else None
         seen_target = getattr(row, "target", None) if row is not None else None
         fix = str(state.get("client_id") or "").startswith("combo-fix-")
+        if seen_stop is not None and planned_stop is not None and _same_price(seen_stop, planned_stop):
+            return
         if seen_stop is not None and target is None:
             return
         if seen_stop is not None and seen_target is not None and (not fix or _same_price(seen_target, target)):
@@ -1160,16 +1178,22 @@ class SessionCombo:
         except Exception:  # noqa: BLE001
             return
         status = getattr(result, "status", None)
+        verified = self._protection_on_book(ticket)
+        fields = self._protection_fields(state, ticket, stop)
         if status == "UNKNOWN":
-            if self._protection_on_book(ticket):
-                _log("PROTECTION_VERIFIED", symbol=state.get("symbol"), ticket=ticket, status="UNKNOWN")
+            if verified:
+                _log("PROTECTION_VERIFIED", ack=status, verified="yes", **fields)
             else:
-                self._high_alert("EXNESS_PROTECTION_UNKNOWN", "replace_unknown", state.get("symbol"), ticket)
+                self._high_alert("EXNESS_PROTECTION_UNKNOWN", "replace_unknown", state.get("symbol"), ticket,
+                                 account=fields["account"], stop=fields["stop"])
                 # Keep going: ``protection_after`` is what lets ``_protect_followup`` retry and close.
+        elif verified:
+            _log("PROTECTION_VERIFIED", ack=status or "UNKNOWN", verified="yes", **fields)
         if status != "REJECTED":
             if fix and target is not None:
                 state["sltp_target"] = format(target, "f")
             self._remember_sltp(state, ticket)
+            self._reconcile_sltp(row if row is not None else ticket)
 
     def _sltp_remembered(self, ticket):
         """True when this process, or a previous one, already accepted an ``sltp`` for ``ticket``."""
@@ -1254,6 +1278,17 @@ class SessionCombo:
         side = state.get("side") or getattr(row, "side", None)
         _log("ORPHAN_ADOPTED", ticket=ticket, symbol=symbol, side=side)
 
+    def _reconcile_sltp(self, row_or_ticket):
+        """Ask the broker to drop leftover sltp ids once a new order id is on the book."""
+        ticket = row_or_ticket if isinstance(row_or_ticket, str) else getattr(row_or_ticket, "ticket", None)
+        reconcile = getattr(self._broker, "reconcile_sltp", None)
+        if not ticket or not callable(reconcile):
+            return
+        try:
+            reconcile(ticket)
+        except Exception:  # noqa: BLE001 - a failed cleanup never removes the live stop
+            return
+
     def _protection_on_book(self, ticket):
         """True when a fresh book read shows a stop on ``ticket``. A failed read is not a verification."""
         if not ticket:
@@ -1267,9 +1302,9 @@ class SessionCombo:
         stop = getattr(found, "stop", None) if found is not None else None
         return isinstance(stop, Decimal) and stop.is_finite() and stop > 0
 
-    def _high_alert(self, kind, reason, symbol=None, ticket=None):
+    def _high_alert(self, kind, reason, symbol=None, ticket=None, account=None, stop=None):
         """Immediate operator alert. The broker sink delivers it when alerts are on."""
-        _log(kind, severity="HIGH", reason=reason, symbol=symbol, ticket=ticket)
+        _log(kind, severity="HIGH", reason=reason, symbol=symbol, ticket=ticket, account=account, stop=stop)
         alert = getattr(self._broker, "_alert", None)
         if not callable(alert):
             return
@@ -1312,27 +1347,31 @@ class SessionCombo:
             stop = _as_decimal(state.get("stop"))
             if stop is None:
                 return
-            _log("PROTECTION_MISSING", symbol=state.get("symbol"))
+            fields = self._protection_fields(state, ticket, stop)
+            _log("PROTECTION_MISSING", **fields)
             try:
                 result = self._broker.replace_protection(
                     ticket, stop, _as_decimal(state.get("target")), client_id=f"sltp-retry-{ticket}")
             except Exception:  # noqa: BLE001
                 result = None
             status = getattr(result, "status", None)
-            _log("PROTECTION_REPLACE", symbol=state.get("symbol"), status=status,
-                 reason=getattr(result, "reason", None))
+            verified = self._protection_on_book(ticket)
+            _log("PROTECTION_REPLACE", ack=status or "UNKNOWN", verified="yes" if verified else "no",
+                 status=status, reason=getattr(result, "reason", None), **fields)
+            self._reconcile_sltp(ticket)
             verified = self._protection_on_book(ticket)
             if verified:
                 state["protection_retry_done"] = True
                 state["protection_unknown"] = False
                 state["protection_miss_reads"] = 0
-                _log("PROTECTION_VERIFIED", symbol=state.get("symbol"), ticket=ticket, status=status or "UNKNOWN")
+                _log("PROTECTION_VERIFIED", ack=status or "UNKNOWN", verified="yes", **fields)
                 return
             if status == "UNKNOWN" or result is None:
                 state["protection_unknown"] = True
                 retries = int(state.get("protection_unknown_retries") or 0) + 1
                 state["protection_unknown_retries"] = retries
-                self._high_alert("EXNESS_PROTECTION_UNKNOWN", "replace_unknown", state.get("symbol"), ticket)
+                self._high_alert("EXNESS_PROTECTION_UNKNOWN", "replace_unknown", state.get("symbol"), ticket,
+                                 account=fields["account"], stop=fields["stop"])
                 # One more replace on the next manage. After that the miss streak may close.
                 state["protection_retry_done"] = retries >= 2
                 return
@@ -1408,6 +1447,7 @@ class SessionCombo:
                 except Exception:  # noqa: BLE001
                     if not state.get("position_id"):
                         state["position_id"] = row.ticket
+                self._reconcile_sltp(row)
                 self._ensure_protection(state, row)
                 self._protect_followup(key, state, row, at, asked)
                 if state.get("exited"):

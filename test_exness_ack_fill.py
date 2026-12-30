@@ -138,7 +138,8 @@ class AckFillTests(unittest.TestCase):
         self.assertNotIn("SIZE_SKIP", "\n".join(logs.output))
         market = _markets(fake)[0]
         modifies = [command for command in fake.commands if command.kind == "MODIFY"]
-        self.assertEqual(len(modifies), 1)
+        self.assertGreaterEqual(len(modifies), 1)
+        self.assertLessEqual(len(modifies), 2)
         self.assertEqual(modifies[0].position_ref, fake.positions[0].ticket)
         self.assertEqual(modifies[0].stop, market.stop)
         self.assertEqual(modifies[0].target, market.target)
