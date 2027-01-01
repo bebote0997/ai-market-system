@@ -3,6 +3,7 @@ from contextvars import ContextVar
 import logging
 import os
 import re
+import sys
 
 
 ROLE = "AI_FLOOR_ACCOUNT_ROLE"
@@ -13,6 +14,18 @@ _UNSAFE = re.compile(
     r"(https?://|www\.|://|token|api[_-]?key|bearer\s|password|secret|"
     r"account[_-]?id|[A-Za-z0-9.-]+\.(?:com|net|org|io|local)\b)",
     re.IGNORECASE)
+
+
+def in_dashboard_process(argv=None):
+    """True in the Streamlit panel process. That process has no single account role."""
+    args = [str(item) for item in (sys.argv if argv is None else argv)]
+    if not args:
+        return False
+    head = args[0].replace("\\", "/").lower()
+    if head.endswith("/streamlit") or head.endswith("/streamlit/__main__.py") or head == "streamlit":
+        return True
+    lowered = [item.lower() for item in args]
+    return "streamlit" in lowered and "run" in lowered
 
 
 def account_role(env=None, broker=None):
@@ -61,6 +74,11 @@ class AccountFilter(logging.Filter):
         except Exception:  # noqa: BLE001 - a bad record still logs
             return True
         if "account=" in message:
+            return True
+        # Least invasive panel fix: leave the line untagged. The dashboard can
+        # show cuenta 1 or cuenta 2, so cuenta1/cuenta2/panel would all be wrong
+        # or would rewrite every panel line.
+        if in_dashboard_process():
             return True
         record.msg = "%s account=%s" % (message, account_role())
         record.args = ()

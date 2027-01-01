@@ -241,6 +241,21 @@ class SwingEvalLogTests(unittest.TestCase):
         self._run(SWING_ON, broker, now)
         self.assertEqual(len(_swing_lines(self.capture.lines)), 1)
 
+    def test_same_status_and_signal_with_new_evaluated_emits_again(self):
+        broker = _SwingProbe((), issue="empty")
+        morning = datetime(2026, 12, 18, 10, 0, tzinfo=NY)
+        evening = datetime(2026, 12, 18, 18, 5, tzinfo=NY)
+        self._run(SWING_ON, broker, morning)
+        self._run(SWING_ON, broker, evening)
+        lines = _swing_lines(self.capture.lines)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("status=no_data", lines[0])
+        self.assertIn("signal=none", lines[0])
+        self.assertIn("evaluated=false", lines[0])
+        self.assertIn("status=no_data", lines[1])
+        self.assertIn("signal=none", lines[1])
+        self.assertIn("evaluated=true", lines[1])
+
     def test_maybe_swing_results_and_broker_calls_stay_the_same_with_logging(self):
         now = datetime(2026, 12, 18, 18, 5, tzinfo=NY)
         broker = _SwingProbe(_flat_bars(110))
@@ -299,6 +314,43 @@ class HistoryBackfillAccountTests(unittest.TestCase):
         self.assertNotIn("example.invalid", text)
         self.assertNotIn("abcd1234", text)
         self.assertNotIn("gw.example", text)
+
+
+class DashboardAccountFilterTests(unittest.TestCase):
+    def test_dashboard_process_leaves_history_view_lines_untagged(self):
+        from unittest.mock import patch
+        from execution.account_log import install_account_filter
+        install_account_filter()
+        log = logging.getLogger("ai_floor.session_combo")
+        lines = (
+            "component=session_combo event=HISTORY_VIEW rows=0 tickets= curve_points=0 "
+            "range_30=0 range_90=0 range_365=0 range_all=0 source=exness_flags",
+            "component=session_combo event=HISTORY_DEALS_MERGE added=0",
+            "component=session_combo event=LIVE_HISTORY_MERGE added=0",
+        )
+        with patch("execution.account_log.in_dashboard_process", return_value=True):
+            with self.assertLogs("ai_floor.session_combo", level=logging.INFO) as panel:
+                for line in lines:
+                    log.info(line)
+        panel_text = "\n".join(panel.output)
+        for event in ("HISTORY_VIEW", "HISTORY_DEALS_MERGE", "LIVE_HISTORY_MERGE"):
+            self.assertIn("event=%s" % event, panel_text)
+        self.assertNotIn("account=cuenta1", panel_text)
+        self.assertNotIn("account=cuenta2", panel_text)
+        self.assertNotIn("account=panel", panel_text)
+        with patch("execution.account_log.in_dashboard_process", return_value=False):
+            with self.assertLogs("ai_floor.session_combo", level=logging.INFO) as trading:
+                log.info(lines[0])
+        self.assertIn("account=cuenta1", trading.output[0])
+
+    def test_streamlit_argv_is_the_dashboard_process(self):
+        from execution.account_log import in_dashboard_process
+        self.assertTrue(in_dashboard_process(
+            ["/usr/bin/python", "-m", "streamlit", "run", "ui/asgi_app.py"]))
+        self.assertTrue(in_dashboard_process(
+            ["/home/ubuntu/.local/lib/python3.12/site-packages/streamlit/__main__.py",
+             "run", "ui/asgi_app.py"]))
+        self.assertFalse(in_dashboard_process(["python", "-m", "unittest", "discover"]))
 
 
 if __name__ == "__main__":

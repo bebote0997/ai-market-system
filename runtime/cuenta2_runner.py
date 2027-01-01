@@ -209,7 +209,7 @@ def _emit_swing_eval(now, *, flag, bars, last_bar, source, evaluated, signal, st
     """INFO SWING_EVAL. Identical consecutive cycles stay silent. Logging never raises."""
     try:
         day = _ny_day(now)
-        snapshot = (day, flag, status, signal, reason, source, len(tuple(bars or ())), last_bar)
+        snapshot = (day, flag, status, signal, evaluated, reason, source, len(tuple(bars or ())), last_bar)
         if _SWING_EVAL_LAST.get("cuenta2") == snapshot:
             return
         _SWING_EVAL_LAST["cuenta2"] = snapshot
