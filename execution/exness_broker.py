@@ -153,7 +153,15 @@ class ExnessBroker:
         self._cache_reads = False
         self._read_cache = None
         self._daily_bars_cache = None
+        self._daily_bars_source = "none"
+        self._daily_bars_issue = None
         _install_redaction(env)
+        try:
+            from execution.account_log import install_account_filter, set_account_context
+            set_account_context(env)
+            install_account_filter()
+        except Exception:  # noqa: BLE001 - logging must not block the broker
+            pass
 
     def __repr__(self):
         return f"ExnessBroker(provider='exness', armed={real_execution_armed(self._env)!r})"
@@ -366,16 +374,28 @@ class ExnessBroker:
         Live bars are built from M5 and aligned to 17:00 America/New_York. A fake
         transport may supply ``daily_bars`` directly.
         """
+        self._daily_bars_source = "none"
+        self._daily_bars_issue = None
         if symbol not in self._allowed():
+            self._daily_bars_issue = "symbol_not_allowed"
             return ()
         getter = getattr(self._transport, "daily_bars", None)
         client = getattr(self._transport, "_client", None)
         if client is None:
+            self._daily_bars_source = "fetch"
             if callable(getter):
-                return tuple(getter(symbol) or ())
+                bars = tuple(getter(symbol) or ())
+                if not bars:
+                    self._daily_bars_issue = "empty"
+                return bars
             closes = getattr(self._transport, "daily_closes", None)
             if callable(closes):
-                return tuple(closes(symbol) or ())
+                bars = tuple(closes(symbol) or ())
+                if not bars:
+                    self._daily_bars_issue = "empty"
+                return bars
+            self._daily_bars_source = "none"
+            self._daily_bars_issue = "empty"
             return ()
         # Closed 17:00 NY sessions do not change until the next 17:00. Rebuilding 160 D1
         # bars from M5 is ~53 candle GETs; doing that every poll saturates the 2/s candle
@@ -384,10 +404,14 @@ class ExnessBroker:
         cached = self._daily_bars_cache
         if (cached is not None and cached[0] == symbol and cached[1] == count and cached[2] == stamp
                 and cached[3]):
+            self._daily_bars_source = "cache"
             return cached[3]
+        self._daily_bars_source = "fetch"
         bars = self._ny_daily_bars(client, symbol, count)
         if bars:
             self._daily_bars_cache = (symbol, count, stamp, bars)
+        elif self._daily_bars_issue is None:
+            self._daily_bars_issue = "empty"
         return bars
 
     def _closed_d1_session(self, now):
@@ -410,11 +434,13 @@ class ExnessBroker:
             try:
                 payload = client.get_json(path)
             except Exception as exc:  # noqa: BLE001
+                self._daily_bars_issue = "gap"
                 LOG.warning("component=exness event=D1_GAP symbol=%s error_type=%s detail=%s",
                             symbol, type(exc).__name__, safe_detail(exc))
                 return ()
             parsed, reason = parse_candle_payload(payload, symbol)
             if reason:
+                self._daily_bars_issue = "parse"
                 return ()
             found.extend(parsed)
         found.sort(key=lambda bar: bar.open_time)

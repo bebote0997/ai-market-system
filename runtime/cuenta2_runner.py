@@ -18,6 +18,9 @@ from execution.manual_close import (clear_operator_stop, drain_one, flatten_open
 
 
 LOG = logging.getLogger("ai_floor.cuenta2")
+_SWING_EVAL_LAST = {}
+_SWING_ENTERED = frozenset({"ACCEPTED", "UNKNOWN", "sent", "entered"})
+_SWING_EXITED = frozenset({"ACCEPTED", "UNKNOWN", "sent", "closed", "exit"})
 
 
 def poll_seconds(now):
@@ -104,10 +107,130 @@ def _refresh_link(session, broker):
         LOG.warning("component=cuenta2 event=LINK_REFRESH_FAILED error_type=%s", type(exc).__name__)
 
 
+def reset_swing_eval_log():
+    """Drop the last SWING_EVAL snapshot. Tests use this so cycles stay independent."""
+    _SWING_EVAL_LAST.clear()
+
+
+def _ny_day(now):
+    from execution.cadjpy_swing import NY
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        return "unknown"
+    return now.astimezone(NY).date().isoformat()
+
+
+def _last_bar_label(bars):
+    if not bars:
+        return "none"
+    last = bars[-1]
+    stamp = getattr(last, "open_time", None)
+    if stamp is None and isinstance(last, dict):
+        stamp = last.get("open_time")
+    if stamp is None:
+        return "none"
+    try:
+        from execution.cadjpy_swing import NY
+        if hasattr(stamp, "astimezone") and getattr(stamp, "tzinfo", None) is not None:
+            return stamp.astimezone(NY).date().isoformat()
+    except Exception:  # noqa: BLE001
+        pass
+    if hasattr(stamp, "date"):
+        try:
+            return stamp.date().isoformat()
+        except Exception:  # noqa: BLE001
+            return "none"
+    text = str(stamp)
+    return text[:10] if text else "none"
+
+
+def _bars_source(broker, bars):
+    source = getattr(broker, "_daily_bars_source", None)
+    if source in ("cache", "fetch", "none"):
+        return source
+    return "fetch" if bars else "none"
+
+
+def _in_swing_window(now):
+    from execution.cadjpy_swing import NY, in_rollover
+    if not isinstance(now, datetime) or now.tzinfo is None:
+        return False
+    if in_rollover(now):
+        return False
+    return now.astimezone(NY).hour >= 18
+
+
+def _swing_signal_label(bars, closes):
+    from execution.cadjpy_swing import swing_signal
+    prices = closes
+    if bars:
+        extracted = []
+        for bar in bars:
+            close = getattr(bar, "close", None)
+            if close is None and isinstance(bar, dict):
+                close = bar.get("close")
+            if close is None:
+                extracted = None
+                break
+            extracted.append(close)
+        if extracted:
+            prices = extracted
+    try:
+        side = swing_signal(prices)
+    except Exception:  # noqa: BLE001 - a bad series is logged as no signal
+        return "none"
+    return side if side in ("LONG", "SHORT") else "none"
+
+
+def _swing_eval_status(flag, issue, bars, enter_status, exit_status):
+    if flag == "off":
+        return "off", None
+    if issue == "symbol_not_allowed":
+        return "error:symbol_not_allowed", "symbol_not_allowed"
+    if issue == "parse":
+        return "error:parse", "parse"
+    if issue == "gap":
+        return "no_data", "gap"
+    rows = tuple(bars or ())
+    if not rows or issue == "empty":
+        return "no_data", "empty"
+    if exit_status in _SWING_EXITED:
+        return "exit", None
+    if enter_status in _SWING_ENTERED:
+        return "entered", None
+    if enter_status == "no_setup":
+        return "no_setup", "short_bars" if len(rows) < 100 else None
+    if enter_status:
+        reason = "short_bars" if enter_status in ("wait", "rollover") and len(rows) < 100 else None
+        return str(enter_status), reason
+    return "no_data", None
+
+
+def _emit_swing_eval(now, *, flag, bars, last_bar, source, evaluated, signal, status, reason=None):
+    """INFO SWING_EVAL. Identical consecutive cycles stay silent. Logging never raises."""
+    try:
+        day = _ny_day(now)
+        snapshot = (day, flag, status, signal, evaluated, reason, source, len(tuple(bars or ())), last_bar)
+        if _SWING_EVAL_LAST.get("cuenta2") == snapshot:
+            return
+        _SWING_EVAL_LAST["cuenta2"] = snapshot
+        extra = "" if not reason else " reason=%s" % reason
+        LOG.info(
+            "component=cuenta2 event=SWING_EVAL account=cuenta2 symbol=CADJPY flag=%s bars=%s "
+            "last_bar=%s source=%s evaluated=%s signal=%s status=%s%s",
+            flag, len(tuple(bars or ())), last_bar, source,
+            "true" if evaluated else "false", signal, status, extra)
+    except Exception:  # noqa: BLE001 - a log miss must not change the swing
+        return
+
+
 def _maybe_swing(env, broker, now):
     """CADJPY swing. Flag off returns before any quote or order."""
     from execution.account2_controls import swing_enabled
-    if not swing_enabled(env):
+    flag_on = swing_enabled(env)
+    flag = "on" if flag_on else "off"
+    if not flag_on:
+        _emit_swing_eval(now, flag=flag, bars=(), last_bar="none", source="none",
+                         evaluated=False, signal="none", status="off")
         return {"status": "off"}
     from execution.cadjpy_swing import maybe_enter, maybe_exit, sync_swing_ticket
     sync_swing_ticket(broker)
@@ -118,11 +241,23 @@ def _maybe_swing(env, broker, now):
             bars = reader("CADJPY") or ()
         except Exception as exc:  # noqa: BLE001
             LOG.warning("component=cuenta2 event=SWING_BARS_FAILED error_type=%s", type(exc).__name__)
+            _emit_swing_eval(now, flag=flag, bars=(), last_bar="none",
+                             source=_bars_source(broker, ()), evaluated=_in_swing_window(now),
+                             signal="none", status="error:%s" % type(exc).__name__)
             return {"status": "no_data"}
+    source = _bars_source(broker, bars)
+    issue = getattr(broker, "_daily_bars_issue", None)
+    last_bar = _last_bar_label(bars)
+    evaluated = _in_swing_window(now)
+    closes = tuple(getattr(bar, "close", bar) for bar in bars)
+    signal = _swing_signal_label(bars, closes) if evaluated and bars else "none"
+    exit_result = None
     try:
-        maybe_exit(env, broker, bars, now)
+        exit_result = maybe_exit(env, broker, bars, now)
     except Exception as exc:  # noqa: BLE001
         LOG.warning("component=cuenta2 event=SWING_EXIT_FAILED error_type=%s", type(exc).__name__)
+        _emit_swing_eval(now, flag=flag, bars=bars, last_bar=last_bar, source=source,
+                         evaluated=evaluated, signal=signal, status="error:%s" % type(exc).__name__)
     equity = None
     try:
         book = broker._read()
@@ -130,12 +265,21 @@ def _maybe_swing(env, broker, now):
     except Exception:  # noqa: BLE001
         equity = None
     day = now.date().isoformat() if hasattr(now, "date") else "unknown"
-    closes = tuple(getattr(bar, "close", bar) for bar in bars)
     try:
-        return maybe_enter(env, broker, closes, day, equity=equity, now=now, bars=bars)
+        result = maybe_enter(env, broker, closes, day, equity=equity, now=now, bars=bars)
     except Exception as exc:  # noqa: BLE001
         LOG.warning("component=cuenta2 event=SWING_FAILED error_type=%s", type(exc).__name__)
+        _emit_swing_eval(now, flag=flag, bars=bars, last_bar=last_bar, source=source,
+                         evaluated=evaluated, signal=signal, status="error:%s" % type(exc).__name__)
         return {"status": "failed"}
+    enter_status = None if not isinstance(result, dict) else result.get("status")
+    exit_status = None if not isinstance(exit_result, dict) else exit_result.get("status")
+    status, reason = _swing_eval_status(flag, issue, bars, enter_status, exit_status)
+    if enter_status in _SWING_ENTERED and result.get("side") in ("LONG", "SHORT"):
+        signal = result.get("side")
+    _emit_swing_eval(now, flag=flag, bars=bars, last_bar=last_bar, source=source,
+                     evaluated=evaluated, signal=signal, status=status, reason=reason)
+    return result
 
 
 def _consume_signal(env, session, broker, now, order_for):
@@ -258,6 +402,12 @@ def main(environ=None, *, transport=None, clock=None, sleep=None, cycles=None):
     """Cuenta 2 loop. ``exits`` keeps cycling without new entries. A stop file flattens and ends the loop."""
     logging.basicConfig(level=logging.INFO, stream=__import__("sys").stdout, force=True)
     env = os.environ if environ is None else environ
+    try:
+        from execution.account_log import install_account_filter, set_account_context
+        set_account_context(env)
+        install_account_filter()
+    except Exception:  # noqa: BLE001 - logging must not block the loop
+        pass
     if env.get("AI_FLOOR_ACCOUNT_ROLE") != "cuenta2":
         raise RuntimeError("cuenta2 runner")
     try:  # Opt-in Account 2 launch reset. Unset token: no-op. Never touches Account 1.

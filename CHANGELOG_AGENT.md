@@ -1,5 +1,11 @@
 # Agent Changelog
 
+## 2027-01-01 — logs SWING_EVAL y detalle de HISTORY_BACKFILL
+
+- La cuenta 2 emite `SWING_EVAL` (INFO, `ai_floor.cuenta2`) en la primera evaluación, cuando cambia el estado o la señal, y ante falta de datos o fallo silencioso. No se repite en ciclos idénticos de 30 s. Cubre flag off, wait, rollover, `no_setup` (incluye `reason=short_bars` si hay menos de 100 barras), entrada, salida, serie vacía, parseo y símbolo no permitido. `daily_bars` sigue devolviendo lo mismo; la fuente `cache|fetch|none` queda en el broker.
+- `refresh_cycle_deals` anota `cycle_deals_unread` con `error_type`, `error` sanitizado (sin URL, host, token ni id de cuenta) y `account=cuenta1|cuenta2`. El resto de líneas `HISTORY_BACKFILL` también llevan la cuenta. Un filtro añade `account=` a combo, protección y frenos cuando falta.
+- Sin merge, sin deploy, sin cambio de `render.yaml`, flags, env, estrategia, riesgo, sizing, órdenes ni `runtime/paper_contracts.py`.
+
 ## 2026-12-29 — el replace de SL/TP no deja la posición sin stop
 
 - Si el SL del libro ya es el previsto y solo cambia el TP a 2R, el Fix no reemplaza la protección. El TP enviado en la orden de mercado sigue siendo 2R del SL. El SL, el riesgo y el tamaño no cambian.

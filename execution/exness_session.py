@@ -37,6 +37,12 @@ class ExnessSession:
     def __init__(self, broker, *, env, clock=None):
         self.broker = broker
         self._env = env
+        try:
+            from execution.account_log import install_account_filter, set_account_context
+            set_account_context(env)
+            install_account_filter()
+        except Exception:  # noqa: BLE001 - logging must not block the session
+            pass
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self.on_alert = None
         self._combo = SessionCombo(broker) if combo_enabled(env) else None
@@ -444,8 +450,10 @@ class ExnessSession:
             if result.get("pending") == 0:
                 self._history_backfill_done = True
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("component=session_combo event=HISTORY_BACKFILL status=failed error_type=%s",
-                        type(exc).__name__)
+            account = "cuenta2" if self._is_cuenta2() else "cuenta1"
+            LOG.warning("component=session_combo event=HISTORY_BACKFILL status=failed error_type=%s "
+                        "account=%s",
+                        type(exc).__name__, account)
 
     def _reconcile_live_history(self):
         """Direct deals GET when ``AI_FLOOR_LIVE_HISTORY`` is exactly ``1``.

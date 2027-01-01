@@ -12,11 +12,13 @@ import json
 import logging
 import sys
 
+from execution.account_log import account_role, install_account_filter, safe_error_text, set_account_context
 from execution.exness_client import safe_detail
 from execution.session_combo import LONDON_SYMBOL
 
 
 LOG = logging.getLogger("ai_floor.session_combo")
+install_account_filter()
 HISTORY_START = date(2026, 11, 18)
 # Eight pages of 200 is the read cap. A further page still waiting is not a complete history.
 DEAL_PAGE_CAP = 8
@@ -58,7 +60,14 @@ _DEAL_KEYS = ("type", "position_id", "price", "profit", "instrument", "direction
               "volume", "create_time", "event_time")
 
 
+def _bind_account(broker=None):
+    set_account_context(broker=broker)
+    return account_role(broker=broker)
+
+
 def _log(status, **detail):
+    if "account" not in detail:
+        detail["account"] = account_role()
     parts = " ".join(f"{key}={value}" for key, value in detail.items() if value is not None)
     LOG.info("component=session_combo event=HISTORY_BACKFILL status=%s%s%s",
              status, " " if parts else "", parts)
@@ -749,8 +758,9 @@ def _correct(key, field, old, new):
         return
     if not _present(old):
         return
-    LOG.warning("component=session_combo event=HISTORY_BACKFILL status=correct key=%s field=%s old=%s new=%s",
-                key, field, old, new)
+    LOG.warning("component=session_combo event=HISTORY_BACKFILL status=correct key=%s field=%s old=%s new=%s "
+                "account=%s",
+                key, field, old, new, account_role())
 
 
 def _pending_line(key, state):
@@ -760,12 +770,12 @@ def _pending_line(key, state):
     """
     LOG.info(
         "component=session_combo event=HISTORY_BACKFILL status=pending key=%s flag=%s exited=%s "
-        "side=%s symbol=%s has_ticket=%s has_pnl=%s opened_at=%s",
+        "side=%s symbol=%s has_ticket=%s has_pnl=%s opened_at=%s account=%s",
         key, (state or {}).get("status"), (state or {}).get("exited"),
         (state or {}).get("side") or "none", (state or {}).get("symbol") or "none",
         "no" if _no_ticket(state) else "yes",
         "yes" if _present((state or {}).get("pnl")) else "no",
-        (state or {}).get("opened_at") or "none")
+        (state or {}).get("opened_at") or "none", account_role())
 
 
 def _row_ticket(row):
@@ -797,6 +807,7 @@ def _row_side(row):
 
 def open_rows(broker):
     """Posiciones abiertas, o None si el libro no se pudo leer."""
+    _bind_account(broker)
     reader = getattr(broker, "open_trades", None)
     if not callable(reader):
         return None
@@ -886,6 +897,7 @@ def settle_flat_leg(state, key, broker, deals=None, rows=None):
     """
     if not _filled_open(state):
         return False
+    _bind_account(broker)
     if rows is None:
         rows = open_rows(broker)
     if rows is None or _still_held(state, rows):
@@ -899,7 +911,8 @@ def settle_flat_leg(state, key, broker, deals=None, rows=None):
             ended = datetime.now(timezone.utc) + timedelta(hours=1)
             deals = fetch_deals(client, opened, ended)
         except Exception as exc:  # noqa: BLE001
-            _log("failed", reason="read_failed", error_type=type(exc).__name__)
+            _log("failed", reason="read_failed", error_type=type(exc).__name__,
+                 error=safe_error_text(exc), account=_bind_account(broker))
             return False
     ticket = resolve_closed_ticket(state, key, deals, rows)
     if ticket and not str(state.get("position_id") or "").strip():
@@ -1217,6 +1230,7 @@ def reconcile_absent_combos(broker, phase, leg, put):
     """
     if not isinstance(phase, dict) or not callable(leg) or not callable(put):
         return 0
+    _bind_account(broker)
     client = history_client(broker)
     if client is None:
         return 0
@@ -1235,7 +1249,8 @@ def reconcile_absent_combos(broker, phase, leg, put):
     try:
         deals = fetch_deals(client, start, now + timedelta(hours=1))
     except Exception as exc:  # noqa: BLE001
-        _log("failed", reason="read_failed", error_type=type(exc).__name__)
+        _log("failed", reason="read_failed", error_type=type(exc).__name__,
+             error=safe_error_text(exc), account=_bind_account(broker))
         return 0
     open_ids = {_row_ticket(row) for row in rows}
     grouped = _group_deals(deals)
@@ -1290,6 +1305,7 @@ def remember_exit(state, ticket=None, *, key=None, broker=None, deals=None, get_
     """Fill missing exit fields on a just-closed leg. Swallows a failed deals read."""
     if ticket and not state.get("position_id"):
         state["position_id"] = ticket
+    _bind_account(broker)
     if deals is None and broker is not None and state.get("position_id"):
         try:
             client = history_client(broker)
@@ -1297,7 +1313,8 @@ def remember_exit(state, ticket=None, *, key=None, broker=None, deals=None, get_
             ended = datetime.now(timezone.utc) + timedelta(hours=1)
             deals = fetch_deals(client, opened, ended, get_json=get_json)
         except Exception as exc:  # noqa: BLE001
-            _log("failed", reason="read_failed", error_type=type(exc).__name__)
+            _log("failed", reason="read_failed", error_type=type(exc).__name__,
+                 error=safe_error_text(exc), account=_bind_account(broker))
             deals = ()
     return fill_state_from_deals(state, deals or (), key=key)
 
@@ -1349,6 +1366,7 @@ def refresh_cycle_deals(broker, now):
     A truncated or failed read is stamped incomplete and does not replace the cache
     with a partial set. Returns True only when a complete read was stored.
     """
+    account = _bind_account(broker)
     store = getattr(broker, "flag_store", None)
     client = history_client(broker)
     if store is None or client is None or not isinstance(now, datetime) or now.tzinfo is None:
@@ -1357,7 +1375,8 @@ def refresh_cycle_deals(broker, now):
         rows = fetch_deals(client, cache_deals_from(), now + timedelta(hours=1), keep_cash=True,
                            strict=True, now=now)
     except Exception as exc:  # noqa: BLE001 - the host stays out of the log
-        _log("skip", reason="cycle_deals_unread", error_type=type(exc).__name__)
+        _log("skip", reason="cycle_deals_unread", error_type=type(exc).__name__,
+             error=safe_error_text(exc), account=account)
         _stamp_deals(store, now, incomplete=True)
         return False
     if rows is None:
@@ -1577,6 +1596,7 @@ def extra_rows_from_deals(flags, shown, now):
 def backfill_combo_history(broker, *, now=None, get_json=None):
     """Idempotent GET-only backfill of closed combo flags. Never raises to the caller."""
     result = {"updated": 0, "pending": 0, "fetched": False}
+    _bind_account(broker)
     try:
         store = getattr(broker, "flag_store", None)
         if store is None or not callable(getattr(store, "get_flag", None)):
@@ -1686,9 +1706,11 @@ def backfill_combo_history(broker, *, now=None, get_json=None):
                 cached = fetch_deals(client, cache_deals_from(), now + timedelta(hours=1), get_json=get_json)
                 store_closed_deals(store, cached)
         except Exception as exc:  # noqa: BLE001 - the panel keeps the previous cache
-            _log("skip", reason="cache_unread", error_type=type(exc).__name__)
+            _log("skip", reason="cache_unread", error_type=type(exc).__name__,
+                 error=safe_error_text(exc), account=account_role(broker=broker))
         return result
     except Exception as exc:  # noqa: BLE001 - a history miss must not break the session
         _log("failed", reason="read_failed", error_type=type(exc).__name__,
-             detail=safe_detail(exc))
+             detail=safe_detail(exc), error=safe_error_text(exc),
+             account=account_role(broker=broker))
         return result
