@@ -49,6 +49,11 @@ from execution.live_book import explicit_non_combo, live_open_positions, positio
 
 
 LOG = logging.getLogger("ai_floor.session_combo")
+try:
+    from execution.account_log import install_account_filter
+    install_account_filter()
+except Exception:  # noqa: BLE001 - logging must not block the combo
+    pass
 NY = ZoneInfo("America/New_York")
 LONDON = ZoneInfo("Europe/London")
 FLAG = "AI_FLOOR_SESSION_COMBO"
@@ -666,7 +671,8 @@ class SessionCombo:
             from execution.combo_history import remember_exit
             remember_exit(state, ticket, key=key, broker=self._broker)
         except Exception:  # noqa: BLE001
-            _log("HISTORY_BACKFILL", status="failed", reason="read_failed")
+            _log("HISTORY_BACKFILL", status="failed", reason="read_failed",
+                 account=self._account_role())
         self._put(key, state)
 
     def _reconcile_submitted(self):

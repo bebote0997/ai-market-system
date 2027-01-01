@@ -20,6 +20,11 @@ from execution.daily_loss_limit import day_key, trading_pnl
 
 LOG = logging.getLogger("ai_floor.exness")
 BRAKE_LOG = logging.getLogger("ai_floor.exness_brakes")
+try:
+    from execution.account_log import install_account_filter
+    install_account_filter()
+except Exception:  # noqa: BLE001 - logging must not block the brakes
+    pass
 DAILY_ENV, DRAWDOWN_ENV = "AI_FLOOR_EXNESS_DAILY_LOSS_USD", "AI_FLOOR_EXNESS_MAX_DRAWDOWN_USD"
 START_ENV = "AI_FLOOR_EXNESS_START_BALANCE"
 DEFAULT_DAILY, DEFAULT_DRAWDOWN = Decimal("10"), Decimal("50")
